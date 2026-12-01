@@ -94,8 +94,10 @@ def test_ask_and_show_use_the_same_old_source_after_update(
         else:
             actions = []
             contract = prompt["response_contract"]
+            primary = next(iter(contract["citation_catalog"]))
+            secondary = next(iter(contract["supplemental_catalog"]))
             answer = {
-                "text": "現行手順では確認を待ちます。",
+                "text": f"現行手順では確認を待ちます。[{primary}] 補足。[{secondary}]",
                 "citations": list(contract["citation_catalog"]),
                 "supplemental_citations": list(contract["supplemental_catalog"]),
             }
@@ -135,7 +137,7 @@ def test_ask_and_show_use_the_same_old_source_after_update(
 
     assert main(flags + ["--execute"]) == 0
     output = capsys.readouterr().out
-    assert output.splitlines()[0] == "現行手順では確認を待ちます。"
+    assert output.splitlines()[0] == "現行手順では確認を待ちます。[1] 補足。[2]"
     assert f"[1] Primary · {CURRENT}" in output
     assert f"[2] Supplemental · {DRAFT}" in output
     assert f"line 2: {OLD_TEXT}" in output
@@ -147,6 +149,7 @@ def test_ask_and_show_use_the_same_old_source_after_update(
     reopened = ["knowledge", "ontology", "show-answer", str(run), "--citation", "1"]
     assert main(reopened + ["--json"]) == 0
     shown = json.loads(capsys.readouterr().out)
+    assert "[ref_" in shown["answer"]["text"]
     assert shown["target_sources"][0]["snapshot_id"] == old
     assert shown["citations"][0]["passages"][0]["text"] == OLD_TEXT
     assert shown["usage"] == {"input_tokens": 300, "output_tokens": 30}
@@ -161,7 +164,9 @@ def test_ask_and_show_use_the_same_old_source_after_update(
     # The archived answer can display its saved text with no SQLite file at all.
     db.rename(tmp_path / "moved.sqlite")
     assert main(reopened) == 0
-    assert f"line 2: {OLD_TEXT}" in capsys.readouterr().out
+    text = capsys.readouterr().out
+    assert "確認を待ちます。[1] 補足。[2]" in text
+    assert f"line 2: {OLD_TEXT}" in text
 
 
 def test_ask_refusal_retains_receipt_and_stops(tmp_path, monkeypatch, capsys):

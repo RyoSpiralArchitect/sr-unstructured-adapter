@@ -3,9 +3,10 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 
 from .local_ontology import read_ontology_source
-from .ontology_response import source_scope
+from .ontology_response import citation_catalog, source_scope
 from .tables import canonical_json
 
 
@@ -47,14 +48,7 @@ def _passages(reference, value):
     return sorted(passages, key=lambda p: (p["package_id"], p["unit_order"]))
 
 
-def read_ontology_answer(run, *, citation=None, database=None, source_out=None):
-    """Read saved inspection text, or export one exact archived source to a new file."""
-    root = Path(run).expanduser().resolve()
-    if source_out is not None and (citation is None or database is None):
-        raise ValueError("Export requires a citation number and a database")
-    receipt = json.loads((root / "receipt.json").read_bytes())
-    if receipt.get("version") != 1:
-        raise ValueError("Unsupported answer receipt version")
+def _numbered_citations(receipt):
     entries = []
     seen = set()
     for role, key in (
@@ -67,6 +61,18 @@ def read_ontology_answer(run, *, citation=None, database=None, source_out=None):
                 continue
             seen.add(identity)
             entries.append({"number": len(entries) + 1, "role": role, "reference": ref})
+    return entries
+
+
+def read_ontology_answer(run, *, citation=None, database=None, source_out=None):
+    """Read saved inspection text, or export one exact archived source to a new file."""
+    root = Path(run).expanduser().resolve()
+    if source_out is not None and (citation is None or database is None):
+        raise ValueError("Export requires a citation number and a database")
+    receipt = json.loads((root / "receipt.json").read_bytes())
+    if receipt.get("version") != 1:
+        raise ValueError("Unsupported answer receipt version")
+    entries = _numbered_citations(receipt)
     if citation is not None:
         if type(citation) is not int or not 1 <= citation <= len(entries):
             raise ValueError("Citation number is outside this answer")
@@ -117,7 +123,22 @@ def format_ontology_answer(result, *, full_passages=False):
     """Print answer text first, with compact, stable citation numbers."""
     lines = []
     if result.get("answer", {}).get("text"):
-        lines.append(result["answer"]["text"].strip())
+        numbers = {
+            next(iter(citation_catalog([entry]))): entry["number"]
+            for entry in _numbered_citations(result)
+        }
+
+        def replace_handle(match):
+            number = numbers.get(match[1])
+            return f"[{number}]" if number is not None else match[0]
+
+        lines.append(
+            re.sub(
+                r"\[(ref_[0-9a-f]{64})\]",
+                replace_handle,
+                result["answer"]["text"].strip(),
+            )
+        )
     else:
         lines.append(
             "Ready to ask."

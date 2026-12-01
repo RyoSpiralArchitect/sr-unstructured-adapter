@@ -20,6 +20,7 @@ or contacting the provider. Execute with `OPENAI_API_KEY` to use
 `gpt-6-luna`. The answer shows numbered citations, excerpts and saved page,
 line or paragraph locations when available. `--json` emits the structured
 answer, citation roles, selected snapshot IDs and actual token usage when known.
+The terminal renders linked inline handles as the displayed citation numbers.
 The run retains requests, provider responses and the inspections used for the
 answer. A provider refusal stops the run and keeps its request ID.
 
