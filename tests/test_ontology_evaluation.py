@@ -12,6 +12,7 @@ from sr_adapter.ontology_evaluation import (
     run_evaluation_cell,
     score_evaluation,
 )
+from sr_adapter.ontology_response import source_scope
 from test_local_ontology import saved as saved_fixture, narrative  # noqa: F401
 
 saved = saved_fixture
@@ -89,6 +90,132 @@ def envelope(response, usage=True):
 
 def final(refs):
     return {"actions": [], "answer": {"text": "Fixture answer", "citations": refs}}
+
+
+@pytest.mark.parametrize("mode", ["all_evidence", "retrieval"])
+def test_scope_comparison_routes_primary_and_supplemental_evidence(
+    saved, prepared, tmp_path, mode
+):
+    db = tmp_path / "scope.sqlite"
+    import_ontology(saved[1], db, name="target.pdf")
+    import_ontology(saved[1], db, name="other.docx")
+    primary, other = [
+        search_ontology(db, name=name, kind="claim")["hits"][0]["reference"]
+        for name in ("target.pdf", "other.docx")
+    ]
+    _, _, _, suite = prepared
+    suite["corpus"] = [
+        {
+            "name": entry["name"],
+            "snapshot_id": entry["snapshot_id"],
+            "source_sha256": entry["sources"][0]["source_sha256"],
+        }
+        for entry in list_ontologies(db)["entries"]
+    ]
+    question = suite["questions"][0]
+    question["target_sources"] = [source_scope(primary)]
+    question["evidence_groups"] = [
+        {"label": role, "source_unit": "X1", "acceptable_references": [ref]}
+        for role, ref in [("target", primary), ("other", other)]
+    ]
+    # Both arms receive the same observed question and evidence. Only the
+    # scoped arm requires a target citation plus a separate supplemental slot.
+    suite.update(version=2, compare_scope=mode, questions=[question])
+    path = tmp_path / "scope-suite.json"
+    path.write_text(json.dumps(suite), encoding="utf-8")
+    root = tmp_path / "scope"
+    plan = prepare_evaluation(db, path, root)
+    assert plan["cells"] == 2
+    assert plan["max_model_calls"] == (2 if mode == "all_evidence" else 12)
+
+    for arm in (mode, f"{mode}_scoped"):
+        scoped = arm.endswith("_scoped")
+
+        def complete(wire):
+            request = wire["input"]
+            contract = request["response_contract"]
+            assert contract["target_sources"] == (
+                question["target_sources"] if scoped else None
+            )
+            assert "GOLD_SENTINEL" not in json.dumps(wire)
+            if request["tools"] and not request["history"]:
+                return envelope(
+                    {
+                        "actions": [
+                            {
+                                "name": "search_ontology",
+                                "arguments": {
+                                    "collection": "default",
+                                    "name": ref["name"],
+                                    "kind": "claim",
+                                    "query": "",
+                                },
+                            }
+                            for ref in (primary, other)
+                        ],
+                        "answer": None,
+                    }
+                )
+            if request["tools"] and not request["evidence"]["entries"]:
+                return envelope(
+                    {
+                        "actions": [
+                            step["result"]["hits"][0]["inspect"]
+                            for step in request["history"]
+                        ],
+                        "answer": None,
+                    }
+                )
+            catalog = contract["citation_catalog"]
+            if scoped:
+                assert all(ref["name"] == "target.pdf" for ref in catalog.values())
+                supplemental = contract["supplemental_catalog"]
+                wrong = next(
+                    handle for handle, ref in supplemental.items() if ref == other
+                )
+                # A valid handle from the wrong file cannot fill the primary
+                # slot. The separately supplied supplemental reference survives.
+                response = final([wrong])
+                response["answer"]["supplemental_citations"] = [wrong]
+                return envelope(response)
+            assert any(ref == primary for ref in catalog.values())
+            wrong = next(handle for handle, ref in catalog.items() if ref == other)
+            return envelope(final([wrong]))
+
+        receipt = run_evaluation_cell(
+            root, plan["protocol_id"], question["id"], arm, complete=complete
+        )
+        result = receipt["result"]
+        assert result["status"] == ("needs_review" if scoped else "complete")
+        assert result["answer"]["text"] == "Fixture answer"
+        if scoped:
+            assert result["linked_citations"] == []
+            assert result["supplemental_citations"] == [other]
+            assert {i["code"] for i in result["citation_issues"]} == {
+                "primary_outside_target",
+                "target_source_not_cited",
+            }
+    scores = score_evaluation(root, plan["protocol_id"])
+    assert set(scores["arms"]) == {mode, f"{mode}_scoped"}
+    for row in scores["cells"]:
+        scope = row["scope_coverage"]
+        assert scope["required_targets"] == 1
+        assert scope["cited_targets"] == scope["cited_primary_reference_groups"] == 0
+        assert scope["cited_supplemental_reference_groups"] == 1
+    assert scores["pairs"][0]["scoped_minus_unscoped_tokens"] is None
+
+
+def test_scope_comparison_rejects_unpinned_targets(prepared, tmp_path):
+    frozen, _, refs, suite = prepared
+    question = suite["questions"][0]
+    question["target_sources"] = [{**source_scope(refs[0]), "snapshot_id": "0" * 64}]
+    suite.update(version=2, compare_scope="all_evidence", questions=[question])
+    path = tmp_path / "stale-scope.json"
+    path.write_text(json.dumps(suite), encoding="utf-8")
+    root = tmp_path / "rejected"
+    with pytest.raises(ValueError, match="pinned in the corpus"):
+        prepare_evaluation(frozen / "ontology.sqlite", path, root)
+    assert not root.exists()
 
 
 @pytest.mark.parametrize("use_handles", [False, True])

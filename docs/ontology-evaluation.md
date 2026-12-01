@@ -80,7 +80,8 @@ remaining budgets. It returns:
 ```
 
 This example's empty citations deliberately do not qualify as a linked answer.
-Use actual five-field references for linked answers. The host must use the
+Use citation handles from the response contract, or exact five-field references
+for legacy callbacks. The host must use the
 frozen model/settings, retain the raw provider envelope, parse its unique final
 assistant message, and report actual usage. Missing usage is unknown, not zero.
 The callback must not retry internally. Raise `ProviderRefusal` on a provider
@@ -138,7 +139,32 @@ pairs where both answers completed, passed all reviewed criteria and have known
 usage. Failed/unknown pairs remain in the 12-pair denominator and are never
 silently dropped. Known token subtotals are labelled lower bounds if usage is missing.
 
-## Previous failure and current execution boundary
+## Compare source scoping within a retrieval mode
+
+A version 2 suite uses the same preparation and report commands. Set
+`compare_scope` to `all_evidence` or `retrieval` and include one to twelve
+questions. Each question declares its `target_sources` explicitly as a list of
+exact collection, name and snapshot scopes from the pinned corpus. These scopes
+are request inputs from the task, independent of the gold reference labels.
+Use the same question text in both arms.
+
+The frozen protocol pairs the selected mode with its `_scoped` variant.
+Both arms use the same corpus, guidance and per-cell budget. Only the scoped
+arm receives target scopes and requires primary citations from each target.
+Both retain access to other sources. In the scoped arm, cite those sources
+via the supplemental catalog and `supplemental_citations`. Validating
+an answer never silently moves a citation from one role to another.
+
+The report counts target coverage, exact primary and supplemental reference
+groups, and citation issues. A reference group cannot mix target and
+supplemental alternatives. In the unscoped arm, a valid outside-target link
+can satisfy a supplemental evidence group through the ordinary citation
+list. Manual review still checks whether the answer uses that evidence and
+preserves its qualifications. A matching handle establishes provenance only.
+For quality-matched pairs, `scoped_minus_unscoped_tokens` records separate
+input and output deltas. The original version 1 comparison remains available.
+
+## Previous failure and execution boundary
 
 The 2026-11-13 composite question reached eight inspections in its first run but
 failed to select one final message from a multi-phase response. The parser fix
@@ -146,8 +172,7 @@ is covered by the existing question-loop tests. A second run was rejected with
 provider `invalid_prompt` on its fifth request. That rejection does not identify
 which prompt content caused it and is not evidence of retrieval accuracy.
 
-This PR prepares the new benchmark and verifies execution/scoring with scripted
-callbacks. It does not resubmit the rejected request or claim new live-Luna
-results. Preparation against the retained corpus verifies six original source
-hashes and 53 claim inspections. Live completion, semantic accuracy and token
-savings remain unmeasured until a separately recorded, permitted provider run.
+Preparation against the retained corpus verifies six original source hashes and
+53 claim inspections. Frozen evaluation and scripted callbacks verify the local
+contracts. Live completion, semantic accuracy and token use require separately
+recorded provider responses.
