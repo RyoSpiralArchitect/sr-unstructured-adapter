@@ -1,0 +1,167 @@
+"""Read a saved answer and its original citation evidence without a model."""
+
+import hashlib
+import json
+from pathlib import Path
+
+from .local_ontology import read_ontology_source
+from .ontology_response import source_scope
+from .tables import canonical_json
+
+
+def _passages(reference, value):
+    if reference["kind"] != "claim":
+        return []
+    claim = next(c for c in value["claims"] if c["id"] == reference["id"])
+    bound = set(claim["evidence"])
+    pages = {
+        (row["package_id"], row["unit_id"]): int(row["value_text"])
+        for row in value["source_context"].get("locations", [])
+        if row["path"] == "/page" and row["value_type"] == "integer"
+    }
+    passages = []
+    for source in value["source_records"]:
+        if source["node_id"] not in bound or source["table"] != "evidence":
+            continue
+        row = source["record"]
+        location = {
+            key: row[key]
+            for key in ("line_start", "line_end", "paragraph", "slide")
+            if row.get(key) is not None
+        }
+        page = pages.get((row["package_id"], row["unit_id"]))
+        if page is not None:
+            location["page"] = page
+        passages.append(
+            {
+                "node_id": source["node_id"],
+                "package_id": row["package_id"],
+                "source_name": row["source_name"],
+                "source_sha256": row["source_sha256"],
+                "unit_order": row["unit_order"],
+                "grounding": row["grounding"],
+                "location": location,
+                "text": row["text"],
+            }
+        )
+    return sorted(passages, key=lambda p: (p["package_id"], p["unit_order"]))
+
+
+def read_ontology_answer(run, *, citation=None, database=None, source_out=None):
+    """Read saved inspection text, or export one exact archived source to a new file."""
+    root = Path(run).expanduser().resolve()
+    if source_out is not None and (citation is None or database is None):
+        raise ValueError("Export requires a citation number and a database")
+    receipt = json.loads((root / "receipt.json").read_bytes())
+    if receipt.get("version") != 1:
+        raise ValueError("Unsupported answer receipt version")
+    entries = []
+    seen = set()
+    for role, key in (
+        ("primary", "linked_citations"),
+        ("supplemental", "supplemental_citations"),
+    ):
+        for ref in receipt.get(key, []):
+            identity = (role, canonical_json(ref))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            entries.append({"number": len(entries) + 1, "role": role, "reference": ref})
+    if citation is not None:
+        if type(citation) is not int or not 1 <= citation <= len(entries):
+            raise ValueError("Citation number is outside this answer")
+        entries = [entries[citation - 1]]
+    if entries:
+        data = (root / "inspections.json").read_bytes()
+        expected = receipt.get("inspections_sha256")
+        if expected is not None and hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError("Saved citation inspections have changed")
+        inspections = {canonical_json(v["reference"]): v for v in json.loads(data)}
+        for entry in entries:
+            ref = entry["reference"]
+            inspection = inspections[canonical_json(ref)]
+            entry["passages"] = _passages(ref, inspection["value"])
+    result = {**receipt, "run": str(root), "citations": entries}
+    if source_out is not None:
+        entry = entries[0]
+        packages = {p["package_id"]: p["source_sha256"] for p in entry["passages"]}
+        if len(packages) != 1:
+            raise ValueError("This citation does not identify one original source")
+        package, expected = next(iter(packages.items()))
+        original = read_ontology_source(
+            database, **source_scope(entry["reference"]), package_id=package
+        )
+        if original["sha256"] != expected:
+            raise ValueError("Archived source differs from the saved citation")
+        target = Path(source_out).expanduser().absolute()
+        with target.open("xb") as stream:
+            stream.write(original.pop("data"))
+        result["exported_source"] = {**original, "path": str(target)}
+    return result
+
+
+def _location(location):
+    if "page" in location:
+        return f"page {location['page']}"
+    if "line_start" in location:
+        first = location["line_start"]
+        last = location.get("line_end", first)
+        return f"line {first}" if first == last else f"lines {first}–{last}"
+    for key in ("paragraph", "slide"):
+        if key in location:
+            return f"{key} {location[key]}"
+    return "saved passage"
+
+
+def format_ontology_answer(result, *, full_passages=False):
+    """Print answer text first, with compact, stable citation numbers."""
+    lines = []
+    if result.get("answer", {}).get("text"):
+        lines.append(result["answer"]["text"].strip())
+    else:
+        lines.append(
+            "Ready to ask."
+            if result["status"] == "prepared"
+            else "No answer was returned."
+        )
+    if result["status"] != "complete":
+        text = result.get("reason", result["status"])
+        lines.append(f"Status: {text}")
+    if result.get("reason") == "target_unavailable":
+        lines.append(
+            "Check the exact document names in the selected collection with ontology list."
+        )
+    if result.get("reason") == "credential_unavailable":
+        lines.append("Set OPENAI_API_KEY to execute the question.")
+    for issue in result.get("citation_issues", []):
+        if issue["code"] == "target_source_not_cited":
+            lines.append(f"Missing target citation: {issue['source']['name']}")
+    if result.get("provider_request_id"):
+        lines.append(f"Provider request ID: {result['provider_request_id']}")
+    if result["status"] == "prepared":
+        lines.append(
+            f"Model: {result['model']} (up to {result['max_model_calls']} calls)"
+        )
+        for source in result["target_sources"]:
+            lines.append(f"Target: {source['name']} @ {source['snapshot_id'][:12]}")
+    for citation in result.get("citations", []):
+        ref, passages = citation["reference"], citation["passages"]
+        title = (
+            f"[{citation['number']}] {citation['role'].capitalize()} · {ref['name']}"
+        )
+        lines.append(f"\n{title} @ {ref['snapshot_id'][:12]} · {ref['id']}")
+        if not passages:
+            lines.append("  No direct text passage in the saved citation.")
+        for passage in passages:
+            text, where = passage["text"].strip(), _location(passage["location"])
+            if not full_passages and len(text) > 240:
+                text = text[:240] + "…"
+            if passage["grounding"] == "ocr_unverified":
+                where += " (saved OCR reading)"
+            lines.append(f"  {where}: {text}")
+    if result.get("exported_source"):
+        lines.append(f"\nOriginal source: {result['exported_source']['path']}")
+    if result.get("run"):
+        lines.append(f"\nSaved answer: {result['run']}")
+    text = "\n".join(lines)
+    return "".join(c for c in text if c.isprintable() or c in "\n\t")

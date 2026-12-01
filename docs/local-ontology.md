@@ -42,6 +42,9 @@ Versions already used in answers remain readable by their exact search reference
 An entry with the same filename is never silently overwritten. Reusing the same
 term label or IRI in two documents does not merge their identities or conclusions.
 
+[Ask by document name](ontology-question-loop.md#ask-by-document-name) to get a
+saved answer with numbered citations and reopen the cited version later.
+
 | Input | Reading before semantic proposal | Model requests |
 | --- | --- | --- |
 | TXT / Markdown | Local text units | 1 |

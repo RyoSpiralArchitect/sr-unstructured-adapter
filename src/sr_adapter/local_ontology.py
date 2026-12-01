@@ -265,6 +265,23 @@ def list_ontologies(database, *, collection="default"):
     return {**_receipt(collection), "entries": entries}
 
 
+def pin_ontology_targets(database, *, collection, names):
+    """Resolve exact entry names to their active snapshots in one read transaction."""
+    names = tuple(names)
+    if not 1 <= len(names) <= MAX_SELECTED_ENTRIES:
+        raise ValueError("Select at least one target entry within the catalog limit")
+    for name in names:
+        _name(name)
+    if len(set(names)) != len(names):
+        raise ValueError("Target names must be distinct")
+    with _reader(database) as connection:
+        return [
+            {"collection": collection, "name": name,
+             "snapshot_id": next(_selected(connection, collection, name))[2]}
+            for name in names
+        ]
+
+
 def search_ontology(database, *, collection="default", query="", kind="all", name=None,
                     snapshot_id=None, status=None, modality=None, limit=20, offset=0):
     """Literal Unicode keyword search over claims and vocabulary, without identity joins."""

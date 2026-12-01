@@ -1,5 +1,45 @@
 # Question-driven SQLite evidence retrieval
 
+## Ask by document name
+
+```bash
+sr-adapt knowledge ontology ask --database work.sqlite \
+  --target refresh-current.md --out answers/refresh-30 --execute \
+  "Can the queue restart without confirmation at exactly 30 minutes?"
+```
+
+Use the exact entry name from `ontology list`. Repeat `--target` to ask about
+multiple documents in the same collection. The command defaults to the
+`default` collection and saves to a new `ontology-answers/<id>` directory if
+`--out` is omitted. It resolves the active versions on the same private SQLite
+copy used for search and inspection. Other documents in that collection can
+still appear as supplemental evidence.
+
+Omit `--execute` to preview the current target snapshots without creating a run
+or contacting the provider. Execute with `OPENAI_API_KEY` to use
+`gpt-6-luna`. The answer shows numbered citations, excerpts and saved page,
+line or paragraph locations when available. `--json` emits the structured
+answer, citation roles, selected snapshot IDs and actual token usage when known.
+The run retains requests, provider responses and the inspections used for the
+answer. A provider refusal stops the run and keeps its request ID.
+
+```bash
+sr-adapt knowledge ontology show-answer answers/refresh-30 --citation 1
+sr-adapt knowledge ontology show-answer answers/refresh-30 --citation 1 \
+  --database work.sqlite --source-out refresh-current-original.md
+```
+
+`show-answer` reads saved passages offline, even if the database has been moved.
+`--citation` expands the selected passage. Exporting the original file requires
+the SQLite database with that snapshot intact. Export resolves the saved
+citation, verifies the original bytes and creates a new file. After an update,
+it still exports the version cited by the answer. OCR excerpts are saved
+readings. The original file can be opened to check the text against the page.
+Readable answers with incomplete citations stay available with
+`needs_review`. They return a nonzero exit code, as do failed runs.
+
+## Call the question loop from Python
+
 `answer_ontology_question` in `sr_adapter.ontology_question` accepts a trusted
 `complete(request)` model callback, a SQLite path, allowed collections, a question
 and an exclusive output directory. The callback receives tool definitions,
