@@ -26,7 +26,8 @@ _SCHEMA = {
     "sro_entries": "CREATE TABLE sro_entries (collection TEXT NOT NULL, name TEXT NOT NULL, active_snapshot_id TEXT NOT NULL, PRIMARY KEY (collection, name))",
     "sro_members": "CREATE TABLE sro_members (collection TEXT NOT NULL, name TEXT NOT NULL, snapshot_id TEXT NOT NULL, PRIMARY KEY (collection, name, snapshot_id))",
 }
-MAX_SELECTED_ENTRIES = 50
+MAX_TARGET_NAMES = 50
+DEFAULT_LIST_LIMIT = 50
 GUIDANCE = (
     "Stored ontologies are source-bound interpretations, not verified facts. Preserve whole expressions, "
     "conditions, negation, modality, attribution, time scope, dissent and original evidence. Equal IRIs or "
@@ -106,7 +107,7 @@ def _read_semantics(connection, snapshot):
     return compiled, semantic
 
 
-def _selected(connection, collection, name=None, snapshot_id=None):
+def _selected(connection, collection, name=None, snapshot_id=None, *, limit=-1, offset=0):
     _collection(collection)
     if name is not None:
         _name(name)
@@ -114,16 +115,22 @@ def _selected(connection, collection, name=None, snapshot_id=None):
         _snapshot(snapshot_id)
         if name is None:
             raise ValueError("A historical snapshot requires an entry name")
-    entries = connection.execute("SELECT name, active_snapshot_id FROM sro_entries WHERE collection=? "
-        "AND (? IS NULL OR name=?) ORDER BY name LIMIT ?", (collection, name, name, MAX_SELECTED_ENTRIES + 1)).fetchall()
-    if not entries or len(entries) > MAX_SELECTED_ENTRIES:
-        raise ValueError("Select an existing collection/entry with at most 50 entries")
+    sql = "SELECT name, active_snapshot_id FROM sro_entries WHERE collection=?"
+    params = [collection]
+    if name is not None:
+        sql += " AND name=?"
+        params.append(name)
+    entries = connection.execute(sql + " ORDER BY name LIMIT ? OFFSET ?", (*params, limit, offset))
+    found = False
     for entry, active in entries:
+        found = True
         selected = active if snapshot_id is None else snapshot_id
         if connection.execute("SELECT 1 FROM sro_members WHERE collection=? AND name=? AND snapshot_id=?",
                               (collection, entry, selected)).fetchone() is None:
             raise ValueError("Snapshot does not belong to this collection entry")
         yield entry, active, selected
+    if not found and offset == 0:
+        raise ValueError("Select an existing collection or entry")
 
 
 def _archive_files(bundle):
@@ -253,22 +260,32 @@ def _claim_search_text(semantics, claim):
     return "\n".join(parts), predicates
 
 
-def list_ontologies(database, *, collection="default"):
+def list_ontologies(database, *, collection="default", limit=DEFAULT_LIST_LIMIT, offset=0):
+    """Return one ordered catalog page, with a count from the same read transaction."""
+    _collection(collection)
+    if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or not 0 <= offset <= 2**63 - 1:
+        raise ValueError("Use limit 1..100 and a nonnegative SQLite offset")
     with _reader(database) as connection:
+        total = connection.execute(
+            "SELECT count(*) FROM sro_entries WHERE collection=?", (collection,)
+        ).fetchone()[0]
+        if not total:
+            raise ValueError("Select an existing collection")
         entries = []
-        for name, active, snapshot in _selected(connection, collection):
+        for name, _, snapshot in _selected(connection, collection, limit=limit, offset=offset):
             compiled, semantic = _read_semantics(connection, snapshot)
             entries.append({"name": name, "snapshot_id": snapshot, "profile": semantic.profile,
                 "source_snapshot_id": compiled.source.snapshot, "author": compiled.model.author,
                 "term_count": len(compiled.terms), "claim_count": len(compiled.claims),
                 "sources": list(compiled.source.sources.values())})
-    return {**_receipt(collection), "entries": entries}
+    return {**_receipt(collection), "entries": entries, "total": total,
+            "limit": limit, "offset": offset, "has_more": offset + limit < total}
 
 
 def pin_ontology_targets(database, *, collection, names):
     """Resolve exact entry names to their active snapshots in one read transaction."""
     names = tuple(names)
-    if not 1 <= len(names) <= MAX_SELECTED_ENTRIES:
+    if not 1 <= len(names) <= MAX_TARGET_NAMES:
         raise ValueError("Select at least one target entry within the catalog limit")
     for name in names:
         _name(name)
@@ -282,8 +299,63 @@ def pin_ontology_targets(database, *, collection, names):
         ]
 
 
+def _search_rows(semantics, *, claims=True, terms=True):
+    if claims:
+        for key in sorted(semantics.claims):
+            claim = semantics.claims[key]
+            text, predicates = _claim_search_text(semantics, claim)
+            yield ("claim", key, text.casefold(), {
+                "id": key, "expression_id": claim.expression_id, "status": claim.status,
+                "modality": claim.modality, "attributed_to": claim.attributed_to,
+                "context": claim.context, "predicates": predicates, "scope_included": False,
+            })
+    if terms:
+        for key in sorted(semantics.terms):
+            term = semantics.terms[key]
+            summary = term.model_dump()
+            summary["term_kind"] = summary.pop("kind")
+            summary["declarations_included"] = False
+            yield ("term", key, "\n".join([term.iri, term.label, term.description]).casefold(), summary)
+
+
+class _PinnedSearchCache:
+    """Keep compact search rows only for one private, read-only question copy."""
+
+    def __init__(self, max_bytes=8 * 1024 * 1024):
+        self._remaining = max_bytes
+        self._payloads = {}
+
+    def rows(self, connection, snapshot):
+        if snapshot in self._payloads:
+            return json.loads(self._payloads[snapshot])
+        semantics, _ = _read_semantics(connection, snapshot)
+        if self._remaining < 2:
+            return _search_rows(semantics)
+        # Buffer at most the remaining serialized budget. If a large entry
+        # cannot fit, yield its rows without retaining them for later rounds.
+        return self._capture(snapshot, _search_rows(semantics))
+
+    def _capture(self, snapshot, rows):
+        buffered = bytearray(b"[")
+        for row in rows:
+            if buffered is not None:
+                encoded = canonical_json(row)
+                separator = b"," if len(buffered) > 1 else b""
+                if len(buffered) + len(separator) + len(encoded) + 1 > self._remaining:
+                    buffered = None
+                else:
+                    buffered.extend(separator)
+                    buffered.extend(encoded)
+            yield row
+        if buffered is not None:
+            buffered.extend(b"]")
+            self._payloads[snapshot] = bytes(buffered)
+            self._remaining -= len(buffered)
+
+
 def search_ontology(database, *, collection="default", query="", kind="all", name=None,
-                    snapshot_id=None, status=None, modality=None, limit=20, offset=0):
+                    snapshot_id=None, status=None, modality=None, limit=20, offset=0,
+                    _pinned_cache=None):
     """Literal Unicode keyword search over claims and vocabulary, without identity joins."""
     if not isinstance(query, str) or len(query) > 4096 or kind not in {"all", "claim", "term"}:
         raise ValueError("Use a query up to 4096 characters and all/claim/term kind")
@@ -293,31 +365,39 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
     if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
         raise ValueError("Use limit 1..100 and a nonnegative offset")
     hits, selected = [], []
+    total = scanned = 0
+    needle = query.casefold()
+    claims = kind != "term"
+    terms = kind != "claim" and status is None and modality is None
     with _reader(database) as connection:
         for entry, active, snapshot in _selected(connection, collection, name, snapshot_id):
-            semantics, _ = _read_semantics(connection, snapshot)
-            selected.append({"name": entry, "snapshot_id": snapshot, "active_snapshot_id": active})
-            def add(record_kind, identity, text, summary):
-                if query.casefold() in text.casefold():
+            scanned += 1
+            if _pinned_cache is None or name is not None:
+                selected.append({"name": entry, "snapshot_id": snapshot, "active_snapshot_id": active})
+            if _pinned_cache is None:
+                semantics, _ = _read_semantics(connection, snapshot)
+                rows = _search_rows(semantics, claims=claims, terms=terms)
+            else:
+                rows = _pinned_cache.rows(connection, snapshot)
+            for record_kind, identity, text, summary in rows:
+                if record_kind == "claim":
+                    if not claims or (status is not None and summary["status"] != status) or (
+                        modality is not None and summary["modality"] != modality
+                    ):
+                        continue
+                elif not terms:
+                    continue
+                if needle not in text:
+                    continue
+                if offset <= total < offset + limit:
                     hits.append({"kind": record_kind, **summary, "reference": {"collection": collection,
                         "name": entry, "snapshot_id": snapshot, "kind": record_kind, "id": identity}})
-            if kind != "term":
-                for claim in semantics.claims.values():
-                    if (status is None or claim.status == status) and (modality is None or claim.modality == modality):
-                        text, predicates = _claim_search_text(semantics, claim)
-                        add("claim", claim.id, text, {"id": claim.id, "expression_id": claim.expression_id,
-                            "status": claim.status, "modality": claim.modality, "attributed_to": claim.attributed_to,
-                            "context": claim.context, "predicates": predicates, "scope_included": False})
-            if kind != "claim" and status is None and modality is None:
-                for term in semantics.terms.values():
-                    summary = term.model_dump()
-                    summary["term_kind"] = summary.pop("kind")
-                    summary["declarations_included"] = False
-                    add("term", term.iri, "\n".join([term.iri, term.label, term.description]), summary)
-    hits.sort(key=lambda hit: (hit["reference"]["name"], hit["kind"], hit["reference"]["id"]))
-    return {**_receipt(collection), "query": query, "match_mode": "literal_casefold", "selected": selected,
+                total += 1
+    scope = {"selected": selected} if _pinned_cache is None or name is not None else {}
+    return {**_receipt(collection), **scope, "query": query, "match_mode": "literal_casefold",
+        "scanned_documents": scanned,
         "query_guidance": "Use one literal substring, not a list of keywords. Empty query browses all matching records.",
-        "total": len(hits), "limit": limit, "offset": offset, "has_more": offset + limit < len(hits), "hits": hits[offset:offset + limit]}
+        "total": total, "limit": limit, "offset": offset, "has_more": offset + limit < total, "hits": hits}
 
 
 def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocabulary_offset=0):
