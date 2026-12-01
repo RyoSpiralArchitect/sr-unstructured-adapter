@@ -1,7 +1,7 @@
 """Self-contained SQLite ontology memory with source-bound, read-only retrieval.
 
-Import replays portable semantic/proposal bundles. Retrieval reconstructs scalar
-tables from SQLite, never Parquet, external folders, a model, or a cloud service.
+Import replays portable semantic/proposal bundles. Search and inspection reuse
+SQLite, with no Parquet, external folders, model, or cloud service.
 """
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import sqlite3
+from unicodedata import unidata_version
 
 from .knowledge import sha256
 from .ontology_vocabulary import inspect_vocabulary
@@ -26,6 +27,12 @@ _SCHEMA = {
     "sro_entries": "CREATE TABLE sro_entries (collection TEXT NOT NULL, name TEXT NOT NULL, active_snapshot_id TEXT NOT NULL, PRIMARY KEY (collection, name))",
     "sro_members": "CREATE TABLE sro_members (collection TEXT NOT NULL, name TEXT NOT NULL, snapshot_id TEXT NOT NULL, PRIMARY KEY (collection, name, snapshot_id))",
 }
+_SEARCH_INDEX_SQL = (
+    "CREATE TABLE sro_search_index (snapshot_id TEXT PRIMARY KEY NOT NULL, format TEXT NOT NULL, "
+    "payload BLOB NOT NULL, digest TEXT NOT NULL)"
+)
+_SEARCH_INDEX_FORMAT = f"literal_casefold/1/{unidata_version}"
+_MAX_INDEX_BYTES = 8 * 1024 * 1024
 MAX_TARGET_NAMES = 50
 DEFAULT_LIST_LIMIT = 50
 GUIDANCE = (
@@ -53,6 +60,11 @@ def _schema(connection, *, create=False):
             connection.execute(sql)
         elif existing[name] != (sql,):
             raise ValueError("Unsupported local ontology catalog schema")
+
+
+def _search_index_schema(connection):
+    row = connection.execute("SELECT sql FROM sqlite_master WHERE name='sro_search_index'").fetchone()
+    return row[0] if row is not None else None
 
 
 @contextmanager
@@ -203,7 +215,12 @@ def import_ontology(bundle, database, *, collection="default", name=None, expect
         saved_files = dict(connection.execute("SELECT path, data FROM sro_files WHERE archive_id=?", (archive,)))
         if saved_files != files:
             raise ValueError("Stored ontology archive bytes differ")
-        _read_semantics(connection, snapshot)
+        compiled, _ = _read_semantics(connection, snapshot)
+        index_schema = _search_index_schema(connection)
+        if index_schema is None:
+            connection.execute(_SEARCH_INDEX_SQL)
+        if index_schema in (None, _SEARCH_INDEX_SQL):
+            _write_search_index(connection, snapshot, compiled)
         connection.execute("INSERT OR IGNORE INTO sro_members VALUES (?, ?, ?)", (collection, name, snapshot))
         if current is None:
             connection.execute("INSERT INTO sro_entries VALUES (?, ?, ?)", (collection, name, snapshot))
@@ -318,6 +335,80 @@ def _search_rows(semantics, *, claims=True, terms=True):
             yield ("term", key, "\n".join([term.iri, term.label, term.description]).casefold(), summary)
 
 
+def _append_search_row(buffer, row, budget):
+    encoded = canonical_json(row)
+    separator = b"," if buffer else b""
+    if len(buffer) + len(separator) + len(encoded) + 2 > budget:
+        return False
+    buffer.extend(separator)
+    buffer.extend(encoded)
+    return True
+
+
+def _search_digest(snapshot, payload):
+    return sha256(f"{_SEARCH_INDEX_FORMAT}\n{snapshot}\n".encode("ascii") + payload)
+
+
+def _write_search_index(connection, snapshot, semantics):
+    buffer = bytearray()
+    for row in _search_rows(semantics):
+        if not _append_search_row(buffer, row, _MAX_INDEX_BYTES):
+            connection.execute("DELETE FROM sro_search_index WHERE snapshot_id=?", (snapshot,))
+            return 0
+    payload = b"[" + buffer + b"]"
+    connection.execute(
+        "INSERT INTO sro_search_index VALUES (?, ?, ?, ?) ON CONFLICT(snapshot_id) DO UPDATE "
+        "SET format=excluded.format, payload=excluded.payload, digest=excluded.digest "
+        "WHERE (format, payload, digest) IS NOT (excluded.format, excluded.payload, excluded.digest)",
+        (snapshot, _SEARCH_INDEX_FORMAT, payload, _search_digest(snapshot, payload)),
+    )
+    return len(payload)
+
+
+def build_ontology_search_index(database):
+    """Backfill the disposable search index for active and historical snapshots."""
+    uri = Path(database).resolve().as_uri() + "?mode=rw"
+    indexed = skipped = size = 0
+    with closing(sqlite3.connect(uri, uri=True, timeout=30)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        _schema(connection)
+        schema = _search_index_schema(connection)
+        if schema is None:
+            connection.execute(_SEARCH_INDEX_SQL)
+        elif schema != _SEARCH_INDEX_SQL:
+            raise ValueError("Unsupported local ontology search index schema")
+        connection.execute("DELETE FROM sro_search_index")
+        for (snapshot,) in connection.execute("SELECT snapshot_id FROM sro_snapshots ORDER BY snapshot_id"):
+            semantics, _ = _read_semantics(connection, snapshot)
+            index_size = _write_search_index(connection, snapshot, semantics)
+            indexed += index_size > 0
+            skipped += index_size == 0
+            size += index_size
+    return {"status": "complete", "index_format": _SEARCH_INDEX_FORMAT,
+            "indexed_snapshots": indexed, "skipped_snapshots": skipped, "payload_bytes": size}
+
+
+def _indexed_search_rows(connection, snapshot, encoded_needle):
+    _snapshot(snapshot)
+    saved = connection.execute(
+        "SELECT payload, digest FROM sro_search_index JOIN sro_snapshots USING (snapshot_id) "
+        "WHERE snapshot_id=? AND format=? AND typeof(payload)='blob' AND length(payload)<=? "
+        "AND typeof(digest)='text' AND length(digest)=64",
+        (snapshot, _SEARCH_INDEX_FORMAT, _MAX_INDEX_BYTES),
+    ).fetchone()
+    if saved is None:
+        return None
+    payload, digest = saved
+    if digest != _search_digest(snapshot, payload):
+        return None
+    # JSON escapes a string character by character. A literal substring must
+    # occur somewhere in the JSON bytes, including when it contains escapes.
+    # The exact row-level check still handles matches elsewhere in the payload.
+    if encoded_needle not in payload:
+        return ()
+    return json.loads(payload)
+
+
 class _PinnedSearchCache:
     """Keep compact search rows only for one private, read-only question copy."""
 
@@ -336,21 +427,15 @@ class _PinnedSearchCache:
         return self._capture(snapshot, _search_rows(semantics))
 
     def _capture(self, snapshot, rows):
-        buffered = bytearray(b"[")
+        buffered = bytearray()
         for row in rows:
-            if buffered is not None:
-                encoded = canonical_json(row)
-                separator = b"," if len(buffered) > 1 else b""
-                if len(buffered) + len(separator) + len(encoded) + 1 > self._remaining:
-                    buffered = None
-                else:
-                    buffered.extend(separator)
-                    buffered.extend(encoded)
+            if buffered is not None and not _append_search_row(buffered, row, self._remaining):
+                buffered = None
             yield row
         if buffered is not None:
-            buffered.extend(b"]")
-            self._payloads[snapshot] = bytes(buffered)
-            self._remaining -= len(buffered)
+            payload = b"[" + buffered + b"]"
+            self._payloads[snapshot] = payload
+            self._remaining -= len(payload)
 
 
 def search_ontology(database, *, collection="default", query="", kind="all", name=None,
@@ -367,18 +452,25 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
     hits, selected = [], []
     total = scanned = 0
     needle = query.casefold()
+    try:
+        encoded_needle = canonical_json(needle)[1:-1]
+    except UnicodeEncodeError:
+        encoded_needle = b""
     claims = kind != "term"
     terms = kind != "claim" and status is None and modality is None
     with _reader(database) as connection:
+        indexed = _search_index_schema(connection) == _SEARCH_INDEX_SQL
         for entry, active, snapshot in _selected(connection, collection, name, snapshot_id):
             scanned += 1
             if _pinned_cache is None or name is not None:
                 selected.append({"name": entry, "snapshot_id": snapshot, "active_snapshot_id": active})
-            if _pinned_cache is None:
-                semantics, _ = _read_semantics(connection, snapshot)
-                rows = _search_rows(semantics, claims=claims, terms=terms)
-            else:
-                rows = _pinned_cache.rows(connection, snapshot)
+            rows = _indexed_search_rows(connection, snapshot, encoded_needle) if indexed else None
+            if rows is None:
+                if _pinned_cache is None:
+                    semantics, _ = _read_semantics(connection, snapshot)
+                    rows = _search_rows(semantics, claims=claims, terms=terms)
+                else:
+                    rows = _pinned_cache.rows(connection, snapshot)
             for record_kind, identity, text, summary in rows:
                 if record_kind == "claim":
                     if not claims or (status is not None and summary["status"] != status) or (
