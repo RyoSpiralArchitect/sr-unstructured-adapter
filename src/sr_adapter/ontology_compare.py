@@ -46,7 +46,7 @@ def _primary(inspection):
     return claim, selected, [t for t in value["terms"] if t["iri"] in symbols]
 
 
-def compare_ontology_claims(database, *, left, right, include_evidence=True):
+def compare_ontology_claims(database, *, left, right, include_evidence=True, _connect=None):
     """Expose differences for a selected pair. This is not contradiction detection."""
     for reference in (left, right):
         if (
@@ -57,7 +57,7 @@ def compare_ontology_claims(database, *, left, right, include_evidence=True):
             raise ValueError("Compare two exact pinned claim references")
     if type(include_evidence) is not bool:
         raise ValueError("Use a boolean evidence selection")
-    inspections = [inspect_ontology(database, **ref) for ref in (left, right)]
+    inspections = [inspect_ontology(database, _connect=_connect, **ref) for ref in (left, right)]
     claims, expressions, terms = zip(*(_primary(value) for value in inspections))
     same_entry = (left["collection"], left["name"]) == (
         right["collection"],

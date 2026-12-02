@@ -6,6 +6,7 @@ SQLite, with no Parquet, external folders, model, or cloud service.
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from functools import cache
 import json
 from pathlib import Path
 import sqlite3
@@ -68,7 +69,10 @@ def _search_index_schema(connection):
 
 
 @contextmanager
-def _reader(database):
+def _reader(database, *, _connect=None):
+    if _connect is not None:
+        yield _connect()
+        return
     uri = Path(database).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=30)) as connection, connection:
         connection.execute("BEGIN")
@@ -76,7 +80,14 @@ def _reader(database):
         yield connection
 
 
-def _read_dataset(connection, snapshot):
+def _dataset_schemas(connection):
+    # Looking up names individually scans sqlite_master once for each table.
+    return dict(connection.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name GLOB 'srd_*'"
+    ))
+
+
+def _read_dataset(connection, snapshot, *, schemas):
     """Reconstruct and hash-check scalar SQL rows without importing Arrow."""
     _snapshot(snapshot)
     saved = connection.execute("SELECT profile, descriptor FROM sr_relation_datasets WHERE snapshot_id=?", (snapshot,)).fetchone()
@@ -89,8 +100,7 @@ def _read_dataset(connection, snapshot):
     for name, spec in descriptor["tables"].items():
         shape = RelationTable(name, tuple(Column(**column) for column in spec["columns"]), tuple(spec["primary_key"]), ())
         sql_name = f"srd_{snapshot}_{name}"
-        schema = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (sql_name,)).fetchone()
-        if schema != (_create_sql(sql_name, shape),):
+        if schemas.get(sql_name) != _create_sql(sql_name, shape):
             raise ValueError("Ontology SQL schema differs from its descriptor")
         sizes = "+".join(f'COALESCE(length(CAST("{column.name}" AS BLOB)),0)' for column in shape.columns)
         count, size = connection.execute(f'SELECT count(*), COALESCE(sum({sizes}),0) FROM "{sql_name}"').fetchone()
@@ -106,13 +116,20 @@ def _read_dataset(connection, snapshot):
     return dataset
 
 
-def _read_semantics(connection, snapshot):
+def _read_semantics(connection, snapshot, *, schemas=None):
     _snapshot(snapshot)
     saved = connection.execute("SELECT source_snapshot_id, overlay FROM sro_snapshots WHERE snapshot_id=?", (snapshot,)).fetchone()
     if saved is None or len(saved[1].encode("utf-8")) > 4 * 1024 * 1024:
         raise ValueError("Missing or oversized semantic declaration")
-    source = _read_dataset(connection, saved[0])
-    semantic = _read_dataset(connection, snapshot)
+    if schemas is None:
+        _snapshot(saved[0])
+        # A single inspection only needs the table definitions for these two versions.
+        schemas = dict(connection.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='table' AND (name GLOB ? OR name GLOB ?)",
+            (f"srd_{saved[0]}_*", f"srd_{snapshot}_*"),
+        ))
+    source = _read_dataset(connection, saved[0], schemas=schemas)
+    semantic = _read_dataset(connection, snapshot, schemas=schemas)
     compiled = _Semantics(source, json.loads(saved[1]))
     if compiled.project() != semantic or canonical_json(compiled.data).decode() != saved[1]:
         raise ValueError("Ontology differs from its saved source and declaration")
@@ -277,20 +294,21 @@ def _claim_search_text(semantics, claim):
     return "\n".join(parts), predicates
 
 
-def list_ontologies(database, *, collection="default", limit=DEFAULT_LIST_LIMIT, offset=0):
+def list_ontologies(database, *, collection="default", limit=DEFAULT_LIST_LIMIT, offset=0, _connect=None):
     """Return one ordered catalog page, with a count from the same read transaction."""
     _collection(collection)
     if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or not 0 <= offset <= 2**63 - 1:
         raise ValueError("Use limit 1..100 and a nonnegative SQLite offset")
-    with _reader(database) as connection:
+    with _reader(database, _connect=_connect) as connection:
         total = connection.execute(
             "SELECT count(*) FROM sro_entries WHERE collection=?", (collection,)
         ).fetchone()[0]
         if not total:
             raise ValueError("Select an existing collection")
         entries = []
+        schemas = _dataset_schemas(connection) if min(total - offset, limit) > 1 else None
         for name, _, snapshot in _selected(connection, collection, limit=limit, offset=offset):
-            compiled, semantic = _read_semantics(connection, snapshot)
+            compiled, semantic = _read_semantics(connection, snapshot, schemas=schemas)
             entries.append({"name": name, "snapshot_id": snapshot, "profile": semantic.profile,
                 "source_snapshot_id": compiled.source.snapshot, "author": compiled.model.author,
                 "term_count": len(compiled.terms), "claim_count": len(compiled.claims),
@@ -299,7 +317,7 @@ def list_ontologies(database, *, collection="default", limit=DEFAULT_LIST_LIMIT,
             "limit": limit, "offset": offset, "has_more": offset + limit < total}
 
 
-def pin_ontology_targets(database, *, collection, names):
+def pin_ontology_targets(database, *, collection, names, _connect=None):
     """Resolve exact entry names to their active snapshots in one read transaction."""
     names = tuple(names)
     if not 1 <= len(names) <= MAX_TARGET_NAMES:
@@ -308,7 +326,7 @@ def pin_ontology_targets(database, *, collection, names):
         _name(name)
     if len(set(names)) != len(names):
         raise ValueError("Target names must be distinct")
-    with _reader(database) as connection:
+    with _reader(database, _connect=_connect) as connection:
         return [
             {"collection": collection, "name": name,
              "snapshot_id": next(_selected(connection, collection, name))[2]}
@@ -378,8 +396,9 @@ def build_ontology_search_index(database):
         elif schema != _SEARCH_INDEX_SQL:
             raise ValueError("Unsupported local ontology search index schema")
         connection.execute("DELETE FROM sro_search_index")
+        schemas = _dataset_schemas(connection)
         for (snapshot,) in connection.execute("SELECT snapshot_id FROM sro_snapshots ORDER BY snapshot_id"):
-            semantics, _ = _read_semantics(connection, snapshot)
+            semantics, _ = _read_semantics(connection, snapshot, schemas=schemas)
             index_size = _write_search_index(connection, snapshot, semantics)
             indexed += index_size > 0
             skipped += index_size == 0
@@ -416,10 +435,10 @@ class _PinnedSearchCache:
         self._remaining = max_bytes
         self._payloads = {}
 
-    def rows(self, connection, snapshot):
+    def rows(self, connection, snapshot, *, load_schemas):
         if snapshot in self._payloads:
             return json.loads(self._payloads[snapshot])
-        semantics, _ = _read_semantics(connection, snapshot)
+        semantics, _ = _read_semantics(connection, snapshot, schemas=load_schemas())
         if self._remaining < 2:
             return _search_rows(semantics)
         # Buffer at most the remaining serialized budget. If a large entry
@@ -440,7 +459,7 @@ class _PinnedSearchCache:
 
 def search_ontology(database, *, collection="default", query="", kind="all", name=None,
                     snapshot_id=None, status=None, modality=None, limit=20, offset=0,
-                    _pinned_cache=None):
+                    _pinned_cache=None, _connect=None):
     """Literal Unicode keyword search over claims and vocabulary, without identity joins."""
     if not isinstance(query, str) or len(query) > 4096 or kind not in {"all", "claim", "term"}:
         raise ValueError("Use a query up to 4096 characters and all/claim/term kind")
@@ -458,8 +477,13 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
         encoded_needle = b""
     claims = kind != "term"
     terms = kind != "claim" and status is None and modality is None
-    with _reader(database) as connection:
+    with _reader(database, _connect=_connect) as connection:
         indexed = _search_index_schema(connection) == _SEARCH_INDEX_SQL
+
+        @cache
+        def load_schemas():
+            return _dataset_schemas(connection) if name is None else None
+
         for entry, active, snapshot in _selected(connection, collection, name, snapshot_id):
             scanned += 1
             if _pinned_cache is None or name is not None:
@@ -467,10 +491,10 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
             rows = _indexed_search_rows(connection, snapshot, encoded_needle) if indexed else None
             if rows is None:
                 if _pinned_cache is None:
-                    semantics, _ = _read_semantics(connection, snapshot)
+                    semantics, _ = _read_semantics(connection, snapshot, schemas=load_schemas())
                     rows = _search_rows(semantics, claims=claims, terms=terms)
                 else:
-                    rows = _pinned_cache.rows(connection, snapshot)
+                    rows = _pinned_cache.rows(connection, snapshot, load_schemas=load_schemas)
             for record_kind, identity, text, summary in rows:
                 if record_kind == "claim":
                     if not claims or (status is not None and summary["status"] != status) or (
@@ -492,14 +516,14 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
         "total": total, "limit": limit, "offset": offset, "has_more": offset + limit < total, "hits": hits}
 
 
-def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocabulary_offset=0):
+def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocabulary_offset=0, _connect=None):
     """Use the exact search reference, retaining the whole claim and its dissent."""
     _snapshot(snapshot_id)
     if type(vocabulary_offset) is not int or not 0 <= vocabulary_offset <= 9223372036854775807:
         raise ValueError("Use a nonnegative vocabulary archive offset")
     if kind not in {"claim", "term"} or not isinstance(id, str) or not 1 <= len(id) <= 256:
         raise ValueError("Use a claim/term reference returned by search")
-    with _reader(database) as connection:
+    with _reader(database, _connect=_connect) as connection:
         _, active, snapshot = next(_selected(connection, collection, name, snapshot_id))
         semantics, _ = _read_semantics(connection, snapshot)
         if kind == "claim":

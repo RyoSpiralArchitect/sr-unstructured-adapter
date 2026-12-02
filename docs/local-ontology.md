@@ -219,6 +219,8 @@ work to a known document.
 New imports store a compact search index keyed by the immutable snapshot in the
 same SQLite file. To populate it for existing databases, run this local command
 once. It verifies and indexes active and historical snapshots in one transaction.
+The build reads the stored table definitions once for that transaction and
+checks each dataset against those definitions before indexing it.
 
 ```bash
 sr-adapt knowledge ontology index --database ontology.sqlite
@@ -235,8 +237,9 @@ per-snapshot index budget. Search is read-only and the index survives restarts.
 other documents' ontology details. The CLI and local API default to 50 entries
 per page. Model-facing tools advertise smaller pages and provide `next_list`
 or `next_search` actions when more rows are available. Within `ontology ask`,
-successive searches can also reuse compact records for unindexed snapshots in
-memory on the same private database copy. Collection-wide scans retain the
+target selection and tool calls share a read-only connection on the question's
+private copy of the database. Successive searches can also reuse compact records
+for unindexed snapshots in memory. Collection-wide scans retain the
 number of documents checked and the precise references of their hits. The
 trusted search API continues to report the selected scopes.
 
