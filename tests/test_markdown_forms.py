@@ -237,3 +237,47 @@ def test_fence_ends_on_container_exit_and_reprocesses_first_top_level_line(ontol
     source, ids = source_and_ids(ontology, {"boundary.md": example + gap + "Name | Owner\n--- | ---\nA | B"})
     line = example.count("\n") + len(gap) + 3
     assert set(markdown_forms(source)) == {ids["boundary.md", line]}
+
+
+@pytest.mark.parametrize("prefix", ["> Draft", "- Draft"])
+def test_lazy_paragraph_continuations_cannot_introduce_top_level_tables(ontology, prefix):
+    source, ids = source_and_ids(ontology, {"draft.md": f"{prefix}\nName|Owner\n---|---\nA|B\n\nReal|Owner\n---|---\nA|B"})
+    assert set(markdown_forms(source)) == {ids["draft.md", 8]}
+
+
+@pytest.mark.parametrize("list_line", ["-", "-     example"])
+def test_indented_mermaid_in_list_uses_the_list_items_content_indent(ontology, list_line):
+    src = f"{list_line}\n  ```mermaid\n  flowchart LR\n  A --> B\n  ```\n\n```mermaid\ngraph LR\nC --> D\n```"
+    source, ids = source_and_ids(ontology, {"diagrams.md": src})
+    assert set(markdown_forms(source)) == {ids["diagrams.md", 9]}
+
+
+@pytest.mark.parametrize("marker", ["---o", "---x"])
+def test_mermaid_circle_and_cross_invalidate_only_the_redeclared_target(ontology, marker):
+    src = f"```mermaid\ngraph LR\nA[Old]\nB[Related]\nX{marker}A[New]\nA --> B\n```"
+    source, ids = source_and_ids(ontology, {"shapes.md": src})
+    edge_line = ids["shapes.md", 6]
+    forms = markdown_forms(source)
+    assert set(forms) == {edge_line}
+    edge, = forms[edge_line]["edges"]
+    assert (edge["source_id"], edge["source_label"], edge["source_label_node_id"]) == ("A", "A", edge_line)
+    assert (edge["target_label"], edge["target_label_node_id"]) == ("Related", ids["shapes.md", 4])
+
+
+def test_sparse_line_numbers_preserve_original_positions_and_bound_parser_input(ontology, monkeypatch):
+    from markdown_it.parser_block import ParserBlock
+
+    inputs = []
+    parse = ParserBlock.parse
+
+    def observe(parser, src, *args):
+        inputs.append(src)
+        return parse(parser, src, *args)
+
+    monkeypatch.setattr(ParserBlock, "parse", observe)
+    documents = {"sparse.md": "\n" * 4_000 + "Note" + "\n" * 8_000 + "Name|Owner\n---|---\nA|B\n\n"}
+    source, ids = source_and_ids(ontology, documents)
+    forms = markdown_forms(source)
+    assert set(forms) == {ids["sparse.md", 12003]}
+    assert forms[ids["sparse.md", 12003]]["header_line"] == 12001
+    assert inputs == ["Note\n\n\nName|Owner\n---|---\nA|B"]

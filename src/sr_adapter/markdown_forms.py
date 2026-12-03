@@ -12,6 +12,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 import re
 
+from markdown_it import MarkdownIt
+
 from .tables import canonical_json
 
 
@@ -46,15 +48,13 @@ class _DocumentForms:
 
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})([^\n]*)")
-_QUOTE = re.compile(r" {0,3}> ?")
-_LIST = re.compile(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)]) +")
-_HEADING = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
+_LIST_LIKE_DELIMITER = re.compile(r"( {0,3})-(?=[ \t])")
 _PIPE_TOKENS = re.compile(r"\\[\\|]|\||[^\\|]+|\\")
 _DELIMITER = re.compile(r":?-+:?")
 
 
 def _pipe_cells(text):
-    if text.startswith("    ") or text.lstrip(" ").startswith("\t") or _HEADING.match(text):
+    if text.startswith("    ") or text.lstrip(" ").startswith("\t"):
         return None
     cells, fragments = [], []
     for match in _PIPE_TOKENS.finditer(text.strip()):
@@ -139,7 +139,7 @@ def _statement(text):
 
 # In unsupported statements only identify possible redeclarations. Skip quoted
 # text, edge labels and nested shapes so words inside labels stay literal.
-_MERMAID_TOKENS = re.compile(r'"[^"]*"|\|[^|]*\||(?P<node>\w+(?:-\w+)*)|[\[({\])}]')
+_MERMAID_TOKENS = re.compile(r'"[^"]*"|\|[^|]*\||(?:-{2,}|={2,}|-\.+-)(?:[ox](?=\w))?|(?P<node>\w+(?:-\w+)*)|[\[({\])}]')
 _SHAPE_START = re.compile(r"\s*(?:[\[({>]|@\{)")
 
 
@@ -198,104 +198,47 @@ def _mermaid_forms(lines, forms):
             in zip(endpoints, endpoints[1:], labels)))
 
 
-_RAW_HTML = re.compile(r"<(pre|script|style|textarea)(?=[\s>]|$)", re.IGNORECASE)
-_HTML_TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?=[\s/>]|$)")
-
-
-def _html_terminator(text):
-    # Raw HTML and comments can contain complete examples of Markdown syntax.
-    # Ordinary HTML block tags extend to a blank physical line.
-    raw = _RAW_HTML.match(text)
-    if raw:
-        return f"</{raw[1].lower()}>"
-    if "<!--" in text:
-        return "-->"
-    if text.startswith("<![CDATA["):
-        return "]]>"
-    if text.startswith("<?"):
-        return "?>"
-    if text.startswith("<!"):
-        return ">"
-    if _HTML_TAG.match(text):
-        return ""
-    return None
-
-
 def _document_forms(lines, forms):
-    prose, diagram = [], []
-    marker, mermaid = None, False
-    # A quote continues with a quote marker; a list item continues at its
-    # content indentation. A fence ends when any enclosing container ends.
-    containers = []
-    html_end = None
-    previous = 0
-    for line in lines:
-        text = line.text.expandtabs(4)
-        gap = line.number > previous + 1
-        previous = line.number
-        pos = 0
-        for depth, indent in enumerate(containers):
-            if indent is None:
-                quote = _QUOTE.match(text, pos)
-                if quote and not gap:
-                    pos = quote.end()
-                    continue
-            elif text.startswith(" " * indent, pos):
-                pos += indent
-                continue
-            del containers[depth:]
-            marker = None
-            break
-        if marker is not None:
-            fence = _FENCE.fullmatch(text, pos)
-            if fence and fence[1].startswith(marker) and not fence[2].strip():
-                if mermaid:
-                    _mermaid_forms(diagram, forms)
-                diagram = []
-                marker = None
-            elif mermaid:
-                diagram.append(line)
+    if not lines:
+        return
+    # Keep one entry per source line plus at most two blank lines per physical
+    # gap. This preserves block separation (including empty list items) without
+    # allocating in proportion to an external line number.
+    locations, text = [], []
+    for i, line in enumerate(lines):
+        if i:
+            gap = min(2, line.number - lines[i - 1].number - 1)
+            locations.extend([None] * gap)
+            text.extend([""] * gap)
+        raw = line.text
+        marker = _LIST_LIKE_DELIMITER.match(raw)
+        if marker and i and line.number == lines[i - 1].number + 1:
+            # Our explicit table grammar accepts "- | -" as a delimiter.
+            # Supply an outer pipe for block classification so its first dash
+            # cannot start a list. Read all actual cells and IDs from the source.
+            cells = _pipe_cells(raw)
+            header = _pipe_cells(lines[i - 1].text)
+            if (cells and header and all(header) and len(cells) == len(header)
+                    and all(_DELIMITER.fullmatch(c) for c in cells)):
+                raw = raw[:marker.end(1)] + "|" + raw[marker.end(1):]
+        locations.append(line)
+        text.append(raw)
+
+    parser = MarkdownIt("commonmark")
+    tokens = []
+    parser.block.parse("\n".join(text), parser, {}, tokens)
+    for token in tokens:
+        if token.level or token.map is None:
             continue
-        if html_end == "" and gap:
-            html_end = None
-        if html_end is not None:
-            if html_end and html_end in text.lower():
-                html_end = None
-            continue
-        while True:
-            quote = _QUOTE.match(text, pos)
-            item = _LIST.match(text, pos)
-            if quote:
-                containers.append(None)
-                pos = quote.end()
-            elif item:
-                # A table delimiter such as "- | -" takes precedence over
-                # a new list when it immediately follows a matching header.
-                if (not containers and prose and line.number == prose[-1].number + 1
-                        and text[pos:].startswith("-")):
-                    cells = _pipe_cells(line.text)
-                    headings = _pipe_cells(prose[-1].text)
-                    if cells and headings and len(cells) == len(headings) and all(_DELIMITER.fullmatch(c) for c in cells):
-                        break
-                containers.append(item.end() - pos)
-                pos = item.end()
-            else:
-                break
-        if not containers:
-            html_end = _html_terminator(text.lstrip())
-            if html_end is not None:
-                if html_end and html_end in text.lower():
-                    html_end = None
-                continue
-        fence = _FENCE.fullmatch(text, pos)
-        if fence and not (fence[1][0] == "`" and "`" in fence[2]):
-            _table_forms(prose, forms)
-            prose = []
-            marker = fence[1]
-            mermaid = not containers and fence[2].strip().casefold() == "mermaid"
-        elif not containers:
-            prose.append(line)
-    _table_forms(prose, forms)
+        start, end = token.map
+        if token.type == "paragraph_open":
+            _table_forms([line for line in locations[start:end] if line is not None], forms)
+        elif token.type == "fence" and token.info.strip().casefold() == "mermaid" and end > start + 1:
+            # CommonMark also emits a fence token for unterminated examples.
+            last = locations[end - 1]
+            closing = _FENCE.fullmatch(last.text) if last is not None else None
+            if closing and closing[1].startswith(token.markup) and not closing[2].strip(" \t"):
+                _mermaid_forms([line for line in locations[start + 1:end - 1] if line is not None], forms)
 
 
 def markdown_forms(source, *, references=None):
