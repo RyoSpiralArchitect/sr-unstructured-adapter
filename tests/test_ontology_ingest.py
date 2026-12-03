@@ -3,6 +3,7 @@ import base64
 from contextlib import closing
 import io
 import json
+import os
 import sqlite3
 
 import httpx
@@ -221,9 +222,13 @@ def test_ingestion_reuses_ledger_and_commits_before_host_callback(tmp_path, monk
             handle.execute("SELECT 1")
 
 
-@pytest.mark.parametrize("boundary", ["host", "http", "ocr"])
+@pytest.mark.parametrize("boundary", ["host", "http", "ocr", "render", "render_error", "write"])
 @pytest.mark.parametrize("keep_run", [True, False])
-def test_external_call_can_replace_database_with_a_sqlite_backup(tmp_path, boundary, keep_run):
+def test_checkpoints_follow_a_replaced_database(tmp_path, monkeypatch, boundary, keep_run):
+    from sr_adapter import ontology_ingest
+
+    if boundary in ("render", "render_error", "write") and os.name == "nt":
+        pytest.skip("Windows prevents replacement of an open SQLite file")
     source = tmp_path / ("policy.png" if boundary == "ocr" else "policy.txt")
     source.write_bytes(_image() if boundary == "ocr" else b"Request approval.")
     db, backup = tmp_path / "ontology.sqlite", tmp_path / "replacement.sqlite"
@@ -241,7 +246,7 @@ def test_external_call_can_replace_database_with_a_sqlite_backup(tmp_path, bound
 
     def complete(wire):
         proposals.append(True)
-        if boundary != "ocr":
+        if boundary in ("host", "http"):
             replace()
         return proposed(wire)
 
@@ -258,11 +263,37 @@ def test_external_call_can_replace_database_with_a_sqlite_backup(tmp_path, bound
             read.signature = {"engine": "fixture", "version": "1"}
             options.update(ocr="always", ocr_reader=read)
 
+    if boundary.startswith("render"):
+        render = ontology_ingest.render_semantic_proposal
+
+        def render_after_replace(*args, **kwargs):
+            replace()
+            if boundary == "render_error":
+                raise RuntimeError("Fixture interrupted local compilation")
+            return render(*args, **kwargs)
+
+        monkeypatch.setattr(ontology_ingest, "render_semantic_proposal", render_after_replace)
+
+    if boundary == "write":
+        save = ontology_ingest._save_run
+
+        def save_after_replace(connection, receipt, files=()):
+            if not replacements and any(path == "semantics-response.json" for path, _ in files):
+                replace()
+            save(connection, receipt, files)
+
+        monkeypatch.setattr(ontology_ingest, "_save_run", save_after_replace)
+
     if keep_run:
         receipt = ingest_ontology_source(source, db, model="fixture", execute=True, **options)
-        assert receipt["status"] == ontology_ingestion_status(db, receipt["run_id"])["status"] == "complete"
-        hit = search_ontology(db, kind="claim")["hits"][0]["reference"]
-        assert hit["snapshot_id"] == receipt["snapshot_id"]
+        stored = ontology_ingestion_status(db, receipt["run_id"])
+        if boundary == "render_error":
+            assert receipt["status"] == stored["status"] == "failed"
+            assert stored["stage"] == "semantics_validating" and stored["error_type"] == "RuntimeError"
+        else:
+            assert receipt["status"] == stored["status"] == "complete"
+            hit = search_ontology(db, kind="claim")["hits"][0]["reference"]
+            assert hit["snapshot_id"] == receipt["snapshot_id"]
     else:
         with pytest.raises(ValueError, match="ingestion receipt disappeared"):
             ingest_ontology_source(source, db, model="fixture", execute=True, **options)
