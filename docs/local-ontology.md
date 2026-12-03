@@ -212,19 +212,39 @@ host code chooses the database and collection allowlist. The model cannot submit
 SQL, select paths, ingest content, change active versions or call a provider.
 Search uses a literal, case-insensitive Unicode substring: it discovers vocabulary
 and claims, with filters for claim status/modality, stable paging and pinned
-references. With no `name` it scans the whole allowed collection and returns an
-exact hit count with one page of matching records. Supply `name` to restrict
-work to a known document. A rare term or a search with no matches still
-requires checking every selected document on the first scan.
+references. With no `name` it checks the whole allowed collection and returns
+an exact hit count with one page of matching records. Supply `name` to restrict
+work to a known document.
+
+New imports store a compact search index keyed by the immutable snapshot in the
+same SQLite file when it fits the 8 MiB per-snapshot budget. Imports commit
+oversized snapshots without indexing them. To populate the index for existing
+databases, run this local command. It verifies active and historical snapshots
+and indexes those within budget in one transaction.
+
+```bash
+sr-adapt knowledge ontology index --database ontology.sqlite
+```
+
+Search checks each available index checksum and looks for the literal query in
+the stored bytes before decoding candidate rows. It applies the same Unicode
+substring test as unindexed search. For missing, oversized, damaged or
+incompatible index entries, search verifies and reads the ontology tables.
+When a search uses the index for any document, its receipt reports
+`index_checked_documents` and sets `readback_verified` to `false` because
+index checksums cover the cached search rows. Inspection verifies the underlying
+ontology for the selected reference. The index build receipt reports how many
+snapshots were indexed or exceeded the budget. Search is read-only and the index
+survives restarts.
 
 `ontology list --limit 25 --offset 50` opens a catalog page without loading the
 other documents' ontology details. The CLI and local API default to 50 entries
 per page. Model-facing tools advertise smaller pages and provide `next_list`
 or `next_search` actions when more rows are available. Within `ontology ask`,
-successive searches reuse compact verified records in memory on the same
-private database copy. Collection-wide scans retain the number of documents
-checked and the precise references of their hits; the trusted search API
-continues to report the selected scopes.
+successive searches can also reuse compact records for unindexed snapshots in
+memory on the same private database copy. Collection-wide scans retain the
+number of documents checked and the precise references of their hits. The
+trusted search API continues to report the selected scopes.
 
 Search summaries deliberately do not contain the whole logical scope. Inspect
 the returned reference before answering: it returns the complete linked claim
@@ -259,7 +279,7 @@ to 32 MiB of archive metadata per page, and the model tool response budget also
 applies. Earlier strict proposal archives and explicit semantic overlays retain
 their own provenance.
 
-Each read checks descriptor/schema hashes, source rows and the semantic projection
+Inspection checks descriptor/schema hashes, source rows and the semantic projection
 inside a read-only SQLite transaction. A changed active version cannot silently
 redirect a saved reference. Tool responses are capped at 256 KiB by default
 (host-configurable from 1 KiB to 1 MiB). An oversized scope returns

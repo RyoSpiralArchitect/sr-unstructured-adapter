@@ -54,6 +54,8 @@ def add_parser(commands):
         if name == "call":
             command.add_argument("tool")
             command.add_argument("--arguments", type=Path, required=True, help="JSON object of tool arguments")
+    index = sub.add_parser("index", help="Build or refresh the local search index")
+    index.add_argument("--database", required=True, type=Path)
     ask = sub.add_parser("ask", help="Ask Luna about named documents and save the answer")
     ask.add_argument("question")
     ask.add_argument("--database", type=Path, required=True)
@@ -72,7 +74,13 @@ def add_parser(commands):
 
 
 def handle(args):
-    from .local_ontology import import_ontology, inspect_ontology, list_ontologies, search_ontology
+    from .local_ontology import (
+        build_ontology_search_index,
+        import_ontology,
+        inspect_ontology,
+        list_ontologies,
+        search_ontology,
+    )
     from .ontology_tools import OntologyTools
     command = args.ontology_command
     if command == "ask":
@@ -104,6 +112,8 @@ def handle(args):
             name=args.name, expected_snapshot=args.expected_snapshot)
     if command == "list":
         return list_ontologies(args.database, collection=args.collection, limit=args.limit, offset=args.offset)
+    if command == "index":
+        return build_ontology_search_index(args.database)
     if command == "search":
         return search_ontology(args.database, **{key: getattr(args, key) for key in
             ("collection", "query", "name", "snapshot_id", "kind", "status", "modality", "limit", "offset")})
