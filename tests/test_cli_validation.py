@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import subprocess
 import sys
 
@@ -22,7 +23,8 @@ except SystemExit as result:
     assert result.code == 0
 assert "sr_adapter.pipeline" not in sys.modules
 """
-    subprocess.run([sys.executable, "-c", probe], check=True, capture_output=True)
+    subprocess.run([sys.executable, "-c", probe], cwd=Path(__file__).resolve().parents[1],
+                   check=True, capture_output=True)
 
 
 @pytest.mark.parametrize("stream", [False, True])
