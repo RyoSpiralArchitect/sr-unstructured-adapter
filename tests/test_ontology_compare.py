@@ -1,8 +1,9 @@
+import weakref
 from copy import deepcopy
 
 import pytest
 
-from sr_adapter import local_ontology
+from sr_adapter import local_ontology, ontology_compare
 from sr_adapter.local_ontology import import_ontology, search_ontology
 from sr_adapter.ontology_compare import (
     compare_ontology_claims,
@@ -113,7 +114,8 @@ def test_comparison_readback_is_shared_within_each_pair(saved, tmp_path, monkeyp
     assert reads[0][0] is not reads[1][0]
 
 
-def test_versions_and_shared_names_never_choose_winner(saved, tmp_path):
+@pytest.fixture
+def versioned_claims(saved, tmp_path):
     base, bundle, _, overlay = saved
     db = tmp_path / "db"
     old = import_ontology(bundle, db)
@@ -124,11 +126,44 @@ def test_versions_and_shared_names_never_choose_winner(saved, tmp_path):
     export_relation_semantics(base, tmp_path / "new", overlay=changed)
     import_ontology(tmp_path / "new", db, expected_snapshot=old["snapshot_id"])
     right = search_ontology(db, kind="claim")["hits"][0]["reference"]
+    return db, left, right
+
+
+def test_versions_and_shared_names_never_choose_winner(versioned_claims):
+    db, left, right = versioned_claims
     result = compare_ontology_claims(db, left=left, right=right)
     assert result["scope_relation"] == "same_entry_versions"
     assert any(not row["declarations_equal"] for row in result["shared_labels"])
     assert result["precedence"] == "unresolved"
     assert any(d["field"] == "context" for d in result["scope_differences"])
+
+
+def test_comparison_releases_snapshots_before_reloading_and_packing(
+    versioned_claims, monkeypatch
+):
+    db, left, right = versioned_claims
+    snapshots = []
+    loaded = []
+    read_semantics = local_ontology._read_semantics
+    pack = ontology_compare.pack_ontology_context
+
+    def read(connection, snapshot):
+        assert all(ref() is None for ref in loaded)
+        snapshots.append(snapshot)
+        result = read_semantics(connection, snapshot)
+        loaded.extend(weakref.ref(obj) for obj in result)
+        return result
+
+    def pack_after_release(inspections):
+        assert snapshots == [left["snapshot_id"], right["snapshot_id"]]
+        assert all(ref() is None for ref in loaded)
+        return pack(inspections)
+
+    monkeypatch.setattr(local_ontology, "_read_semantics", read)
+    monkeypatch.setattr(ontology_compare, "pack_ontology_context", pack_after_release)
+    result = compare_ontology_claims(db, left=left, right=right)
+    receipts = unpack_ontology_context(result["evidence"])
+    assert [entry["reference"] for entry in receipts] == [left, right]
 
 
 def test_comparison_tool_is_allowlisted_and_bounded(saved, tmp_path):

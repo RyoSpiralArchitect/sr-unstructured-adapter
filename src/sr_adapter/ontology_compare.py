@@ -63,6 +63,8 @@ def compare_ontology_claims(database, *, left, right, include_evidence=True, _co
             inspect_ontology(database, _connect=lambda: connection, _load_semantics=load_semantics, **ref)
             for ref in (left, right)
         ]
+    # A standalone pair only needs its inspection receipts while packing evidence.
+    del load_semantics
     claims, expressions, terms = zip(*(_primary(value) for value in inspections))
     same_entry = (left["collection"], left["name"]) == (
         right["collection"],

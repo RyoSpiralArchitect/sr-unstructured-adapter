@@ -6,7 +6,7 @@ SQLite, with no Parquet, external folders, model, or cloud service.
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
-from functools import cache, lru_cache
+from functools import cache
 import json
 from pathlib import Path
 import sqlite3
@@ -561,7 +561,17 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
 
 def _inspection_loader():
     """Create a single-entry semantic readback cache for one pinned read transaction."""
-    return lru_cache(maxsize=1)(_read_semantics)
+    loaded = {}
+
+    def load(connection, snapshot):
+        key = (connection, snapshot)
+        if key not in loaded:
+            # Release the previous full snapshot before reconstructing the next.
+            loaded.clear()
+            loaded[key] = _read_semantics(connection, snapshot)
+        return loaded[key]
+
+    return load
 
 
 def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocabulary_offset=0,
