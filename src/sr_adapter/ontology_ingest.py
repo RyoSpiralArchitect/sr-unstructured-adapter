@@ -34,7 +34,7 @@ _RUN_SCHEMA = {
 
 
 class _IngestionLedger:
-    """Reuse a SQLite connection between checkpoints during a local processing stage."""
+    """Reuse a local handle only for POSIX databases using the default DELETE journal."""
 
     def __init__(self, database):
         self.database = database
@@ -48,8 +48,7 @@ class _IngestionLedger:
             return None
         return stat.st_dev, stat.st_ino
 
-    @property
-    def connection(self):
+    def _current_connection(self):
         identity = self._file_identity()
         if self._connection is None or identity != self._identity:
             self.close()
@@ -57,22 +56,44 @@ class _IngestionLedger:
             self._identity = identity or self._file_identity()
         return self._connection
 
-    def save(self, receipt, files=()):
-        files = tuple(files)
-        connection = self.connection
+    def _can_reuse(self, connection):
+        if os.name == "nt":
+            return False  # An open database cannot be replaced on Windows.
+        # BEGIN IMMEDIATE refreshed this handle's view even if another writer
+        # changed the journal mode since the preceding checkpoint. Release WAL
+        # handles so old sidecars cannot be replayed over a subsequent restore.
         try:
-            _save_run(connection, receipt, files)
-        except sqlite3.OperationalError as error:
-            # SQLite can detect a rename after the stat but before its write.
-            # Replay only this rolled-back local transaction, never the provider.
-            error_name = getattr(error, "sqlite_errorname", None)
-            moved = error_name == "SQLITE_READONLY_DBMOVED"
-            if error_name is None:  # Python 3.10 has no extended SQLite error codes.
-                moved = str(error) == "attempt to write a readonly database" and self._file_identity() != self._identity
-            if not moved or connection.in_transaction:
-                raise
-            self.close()
-            _save_run(self.connection, receipt, files)
+            return connection.execute("PRAGMA main.journal_mode").fetchone() == ("delete",)
+        except sqlite3.Error:
+            return False  # The checkpoint is already committed.
+
+    def _checkpoint(self, operation, *args):
+        for attempt in range(2):
+            connection = self._current_connection()
+            reuse = False
+            try:
+                result = operation(connection, *args)
+            except sqlite3.OperationalError as error:
+                # Retry only a rolled-back local transaction if SQLite detected
+                # a rename between the identity check and the write.
+                error_name = getattr(error, "sqlite_errorname", None)
+                moved = error_name == "SQLITE_READONLY_DBMOVED"
+                if error_name is None:  # Python 3.10 has no extended SQLite error codes.
+                    moved = str(error) == "attempt to write a readonly database" and self._file_identity() != self._identity
+                if attempt or not moved or connection.in_transaction:
+                    raise
+            else:
+                reuse = self._can_reuse(connection)
+                return result
+            finally:
+                if not reuse:
+                    self.close()
+
+    def reserve(self, receipt, fingerprint, expected_snapshot, source_bytes=None):
+        return self._checkpoint(_reserve_ingestion, receipt, fingerprint, expected_snapshot, source_bytes)
+
+    def save(self, receipt, files=()):
+        self._checkpoint(_save_run, receipt, tuple(files))
 
     def close(self):
         if self._connection is not None:
@@ -314,7 +335,7 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
                 [] if plan is not None else ["Image readings and regions are unverified model candidates."] if visual else reading["warnings"]), "stages": []}
         if plan is not None:
             receipt.update(ocr_plan=plan, ocr_pages_read=0, rendered_pages=0)
-        reused = _reserve_ingestion(ledger.connection, receipt, fingerprint, expected_snapshot, data)
+        reused = ledger.reserve(receipt, fingerprint, expected_snapshot, data)
         if reused is not None:
             return reused
         first_stage = "visual" if visual else "semantics"

@@ -1,6 +1,5 @@
 """Recover archived source names independently of the host filesystem's name rules."""
 from contextlib import closing
-import os
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
@@ -62,7 +61,6 @@ def test_recovery_rejects_names_outside_the_source_reader_contract(tmp_path, mon
         assert connection.execute("SELECT count(*) FROM sro_entries").fetchone() == (0,)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows prevents replacement of an open SQLite file")
 def test_recovery_writes_to_database_replaced_during_compilation(tmp_path, monkeypatch):
     db, failed = legacy_failure_with_source_name(tmp_path, monkeypatch, "source.txt")
     original = ontology_ingestion_status(db, failed["run_id"])

@@ -180,23 +180,34 @@ def test_concurrent_activation_keeps_completed_response_without_overwriting(tmp_
     assert "semantics-response.json" in {f["path"] for f in ontology_ingestion_status(db, result["run_id"])["stored_files"]}
 
 
+@pytest.mark.parametrize("journal", ["delete", "wal"])
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_ingestion_reuses_ledger_and_commits_before_host_callback(tmp_path, monkeypatch, interrupted):
+def test_ingestion_reuses_ledger_and_commits_before_host_callback(tmp_path, monkeypatch, interrupted, journal):
     from sr_adapter import ontology_ingest
 
     source, db = tmp_path / "policy.txt", tmp_path / "ontology.sqlite"
     source.write_text("Request approval.", encoding="utf-8")
-    handles = set()
+    with closing(sqlite3.connect(db)) as setup:
+        assert setup.execute(f"PRAGMA journal_mode={journal}").fetchone() == (journal,)
+    handles = []
+    reuse = journal == "delete" and os.name != "nt"
     save_run = ontology_ingest._save_run
+    reserve = ontology_ingest._reserve_ingestion
 
-    def track_save(ledger, receipt, files=()):
-        handles.add(ledger)
-        save_run(ledger, receipt, files)
+    def track_reserve(connection, *args):
+        handles.append(connection)
+        return reserve(connection, *args)
+
+    def track_save(connection, receipt, files=()):
+        handles.append(connection)
+        save_run(connection, receipt, files)
 
     monkeypatch.setattr(ontology_ingest, "_save_run", track_save)
+    monkeypatch.setattr(ontology_ingest, "_reserve_ingestion", track_reserve)
 
     def complete(wire):
-        assert len(handles) == 1
+        assert len(handles) == 3
+        assert len(set(handles)) == (1 if reuse else len(handles))
         for handle in handles:
             with pytest.raises(sqlite3.ProgrammingError):
                 handle.execute("SELECT 1")
@@ -216,7 +227,7 @@ def test_ingestion_reuses_ledger_and_commits_before_host_callback(tmp_path, monk
     assert result["status"] == ("unknown" if interrupted else "complete")
     if interrupted:
         assert result["error_type"] == "RuntimeError"
-    assert len(handles) == 2
+    assert len(set(handles)) == (2 if reuse else len(handles))
     for handle in handles:
         with pytest.raises(sqlite3.ProgrammingError):
             handle.execute("SELECT 1")
@@ -227,7 +238,7 @@ def test_ingestion_reuses_ledger_and_commits_before_host_callback(tmp_path, monk
 def test_checkpoints_follow_a_replaced_database(tmp_path, monkeypatch, boundary, keep_run):
     from sr_adapter import ontology_ingest
 
-    if boundary in ("render", "render_error", "write") and os.name == "nt":
+    if boundary == "write" and os.name == "nt":
         pytest.skip("Windows prevents replacement of an open SQLite file")
     source = tmp_path / ("policy.png" if boundary == "ocr" else "policy.txt")
     source.write_bytes(_image() if boundary == "ocr" else b"Request approval.")
@@ -302,6 +313,48 @@ def test_checkpoints_follow_a_replaced_database(tmp_path, monkeypatch, boundary,
                 assert connection.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
     assert len(replacements) == 1
     assert len(proposals) == int(keep_run or boundary != "ocr")
+
+
+@pytest.mark.parametrize("start_in_wal", [False, True])
+def test_local_compilation_restore_preserves_wal_backup_changes(tmp_path, monkeypatch, start_in_wal):
+    from sr_adapter import ontology_ingest
+
+    source, db, replacement = tmp_path / "policy.txt", tmp_path / "ontology.sqlite", tmp_path / "backup.sqlite"
+    source.write_text("Request approval.", encoding="utf-8")
+    if start_in_wal:
+        with closing(sqlite3.connect(db)) as setup:
+            assert setup.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    else:
+        save = ontology_ingest._save_run
+
+        def switch_before_validating(connection, receipt, files=()):
+            if receipt["stage"] == "semantics_validating":
+                with closing(sqlite3.connect(db)) as other:
+                    assert other.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            save(connection, receipt, files)
+
+        monkeypatch.setattr(ontology_ingest, "_save_run", switch_before_validating)
+
+    render = ontology_ingest.render_semantic_proposal
+    observed_after_replace = []
+
+    def restore_then_render(*args, **kwargs):
+        with closing(sqlite3.connect(db)) as current, closing(sqlite3.connect(replacement)) as restored:
+            current.backup(restored)
+            with restored:
+                restored.execute("UPDATE sro_ingestions SET collection='restored'")
+        replacement.replace(db)
+        with closing(sqlite3.connect(db)) as reader:
+            observed_after_replace.append(reader.execute("SELECT collection FROM sro_ingestions").fetchone())
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(ontology_ingest, "render_semantic_proposal", restore_then_render)
+    result = ingest_ontology_source(source, db, model="fixture", complete=proposed, adapter_id="fixture", execute=True)
+    assert observed_after_replace == [("restored",)]
+    stored = ontology_ingestion_status(db, result["run_id"])
+    assert result["status"] == stored["status"] == "complete" and stored["submitted_requests"] == 1
+    with closing(sqlite3.connect(db)) as reader:
+        assert reader.execute("SELECT collection FROM sro_ingestions").fetchone() == ("restored",)
 
 
 def test_missing_host_adapter_identity_or_credential_does_not_submit(tmp_path, monkeypatch):

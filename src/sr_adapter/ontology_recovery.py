@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from .knowledge import sha256
 from .local_ontology import _collection, _name, _reader, _snapshot
-from .ontology_ingest import (_IngestionLedger, _finish_proposal, _request_key, _reserve_ingestion, _runs,
+from .ontology_ingest import (_IngestionLedger, _finish_proposal, _request_key, _runs,
                               _source_bundle, _validate_run_id)
 from .proposal_vocabulary import REGISTRY
 from .relation_dataset_store import _load_dataset, _save_snapshot, export_relation_dataset
@@ -120,7 +120,7 @@ def recover_ontology_ingestion(database, run_id, *, expected_snapshot=None):
         if plan is not None:
             receipt.update(ocr_plan=plan, ocr_pages_read=0, rendered_pages=0)
         with closing(_IngestionLedger(database)) as ledger:
-            reused = _reserve_ingestion(ledger.connection, receipt, key, expected_snapshot)
+            reused = ledger.reserve(receipt, key, expected_snapshot)
             if reused is not None:
                 return reused
             try:

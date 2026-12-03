@@ -337,10 +337,18 @@ abstention is retained as `abstained` with its coverage report; no empty success
 ontology is invented. A transport interruption remains `unknown` because a remote
 execution may have occurred. Process termination may leave a `running` stage:
 inspect the saved receipt before explicitly starting another run. There is no
-automatic retry or background resume.
+automatic model retry or background resume.
 Rendered OCR pages and received readings are saved incrementally before semantic
 generation. A local OCR failure therefore retains the source, plan and completed
 page records without activating a partial ontology or spending a model call.
+
+Each receipt checkpoint commits independently. On POSIX, adjacent local
+checkpoints can reuse a connection while the database file identity is unchanged
+and SQLite uses the default DELETE journal. Ingestion releases its connection
+before model and OCR calls. On Windows and with WAL or other journal modes, it
+closes the ledger connection after each checkpoint, including the initial
+reservation. If SQLite detects a file move during a rolled-back checkpoint,
+ingestion can repeat that local write once.
 
 Source/semantic SQL rows, archive, document activation and successful ingestion
 receipt commit together. An entry changed during model execution makes activation
