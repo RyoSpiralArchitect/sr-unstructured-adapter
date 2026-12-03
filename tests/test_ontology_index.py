@@ -50,12 +50,22 @@ def test_index_backfill_preserves_order_counts_and_scope(saved, tmp_path, monkey
     original = db.read_bytes()
     with monkeypatch.context() as patch:
         patch.setattr(ontology, "_read_semantics", unexpected)
-        assert [ontology.search_ontology(db, **p) for p in probes] == expected
+        assert [ontology.search_ontology(db, **p) for p in probes] == [
+            {**result, "readback_verified": False, "index_checked_documents": result["scanned_documents"]}
+            for result in expected
+        ]
     assert db.read_bytes() == original
     old_hit = ontology.search_ontology(db, name="policy", snapshot_id=old["snapshot_id"], kind="claim")["hits"][0]
     trace = ontology.inspect_ontology(db, **old_hit["reference"])
     assert trace["active_snapshot_id"] == new["snapshot_id"]
     assert all(c["context"] != overlay["claims"][0]["context"] for c in trace["value"]["claims"])
+
+    ontology.import_ontology(bundle, db, name="legacy")
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("DELETE FROM sro_search_index WHERE snapshot_id=?", (old["snapshot_id"],))
+    mixed = ontology.search_ontology(db, query="Handle", kind="claim")
+    assert mixed["scanned_documents"] == 3 and mixed["index_checked_documents"] == 2
+    assert mixed["total"] == 6 and mixed["readback_verified"] is False
 
 
 @pytest.mark.parametrize("change", [
@@ -68,10 +78,32 @@ def test_unavailable_index_never_hides_hits(saved, tmp_path, change):
     db = tmp_path / "onto.sqlite"
     ontology.import_ontology(saved[1], db)
     expected = ontology.search_ontology(db, query="Handle")
-    assert expected["total"] > 0
+    assert expected["total"] > 0 and expected.pop("index_checked_documents") == 1
+    assert expected["readback_verified"] is False
     with closing(sqlite3.connect(db)) as connection, connection:
         connection.execute(change)
-    assert ontology.search_ontology(db, query="Handle") == expected
+    assert ontology.search_ontology(db, query="Handle") == {**expected, "readback_verified": True}
+
+
+def test_index_receipt_does_not_verify_the_ontology_rows(saved, tmp_path):
+    db = tmp_path / "onto.sqlite"
+    ontology.import_ontology(saved[1], db)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("UPDATE sro_snapshots SET overlay='{}'")
+
+    for query, total in (("Handle", 2), ("no matching text", 0)):
+        result = ontology.search_ontology(db, query=query, kind="claim")
+        assert result["status"] == "complete" and result["total"] == total
+        assert result["readback_verified"] is False and result["index_checked_documents"] == 1
+        if total:
+            reference = result["hits"][0]["reference"]
+            with pytest.raises(ValueError):
+                ontology.inspect_ontology(db, **reference)
+
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("DROP TABLE sro_search_index")
+    with pytest.raises(ValueError):
+        ontology.search_ontology(db, query="Handle", kind="claim")
 
 
 def test_oversized_search_index_keeps_snapshot_searchable(saved, tmp_path, monkeypatch):
@@ -81,6 +113,30 @@ def test_oversized_search_index_keeps_snapshot_searchable(saved, tmp_path, monke
     receipt = ontology.build_ontology_search_index(db)
     assert receipt["indexed_snapshots"] == 0 and receipt["skipped_snapshots"] == 1
     assert ontology.search_ontology(db, query="Handle", kind="claim")["total"] == 2
+
+
+def test_repeated_source_text_is_capped_before_index_encoding(saved, tmp_path, monkeypatch):
+    base, _, _, overlay = saved
+    approved = next(expression for expression in overlay["expressions"] if expression["id"] == "approved")
+    evidence_node = overlay["claims"][0]["evidence"][0]
+    approved["arguments"] = [{
+        "role": approved["arguments"][0]["role"],
+        "value": {"kind": "source", "node_id": evidence_node},
+    }] * 100
+    bundle = tmp_path / "repeated-evidence"
+    export_relation_semantics(base, bundle, overlay=overlay)
+    monkeypatch.setattr(ontology, "_MAX_INDEX_BYTES", 1024)
+
+    def unexpected(*args):
+        pytest.fail("oversized search text reached index encoding")
+
+    monkeypatch.setattr(ontology, "_append_search_row", unexpected)
+    db = tmp_path / "onto.sqlite"
+    assert ontology.import_ontology(bundle, db)["status"] == "committed"
+    receipt = ontology.build_ontology_search_index(db)
+    assert receipt["indexed_snapshots"] == 0 and receipt["skipped_snapshots"] == 1
+    result = ontology.search_ontology(db, query="Handle", kind="claim")
+    assert result["total"] == 2 and result["readback_verified"] is True
 
 
 def test_index_build_rolls_back_if_ontology_read_fails(saved, tmp_path, monkeypatch):

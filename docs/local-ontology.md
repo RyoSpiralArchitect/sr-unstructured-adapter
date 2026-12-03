@@ -217,21 +217,26 @@ an exact hit count with one page of matching records. Supply `name` to restrict
 work to a known document.
 
 New imports store a compact search index keyed by the immutable snapshot in the
-same SQLite file. To populate it for existing databases, run this local command
-once. It verifies and indexes active and historical snapshots in one transaction.
-The build reads the stored table definitions once for that transaction and
-checks each dataset against those definitions before indexing it.
+same SQLite file when it fits the 8 MiB per-snapshot budget. Imports commit
+oversized snapshots without indexing them. To populate the index for existing
+databases, run this local command. It verifies active and historical snapshots
+and indexes those within budget in one transaction. The build reads the stored
+table definitions once and checks each dataset against them before indexing it.
 
 ```bash
 sr-adapt knowledge ontology index --database ontology.sqlite
 ```
 
-Search checks each selected snapshot's index checksum and looks for the literal
-query in the stored bytes before decoding candidate rows. Matches are verified
-with the same Unicode substring test as unindexed search. For missing, oversized,
-damaged or incompatible index entries, search reads the verified ontology tables.
-The receipt reports how many snapshots were indexed or exceeded the 8 MiB
-per-snapshot index budget. Search is read-only and the index survives restarts.
+Search checks each available index checksum and looks for the literal query in
+the stored bytes before decoding candidate rows. It applies the same Unicode
+substring test as unindexed search. For missing, oversized, damaged or
+incompatible index entries, search verifies and reads the ontology tables.
+When a search uses the index for any document, its receipt reports
+`index_checked_documents` and sets `readback_verified` to `false` because
+index checksums cover the cached search rows. Inspection verifies the underlying
+ontology for the selected reference. The index build receipt reports how many
+snapshots were indexed or exceeded the budget. Search is read-only and the index
+survives restarts.
 
 `ontology list --limit 25 --offset 50` opens a catalog page without loading the
 other documents' ontology details. The CLI and local API default to 50 entries

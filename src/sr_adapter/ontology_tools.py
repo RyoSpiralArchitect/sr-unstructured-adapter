@@ -181,6 +181,7 @@ class OntologyTools(RelationEvidenceTools):
                     self.database,
                     _pinned_cache=self._pinned_cache,
                     _connect=self._connect,
+                    _include_selected=False,
                     **{"limit": min(5, self.max_results), **arguments},
                 )
                 if result["has_more"]:

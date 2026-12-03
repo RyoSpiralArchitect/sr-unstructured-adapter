@@ -254,9 +254,10 @@ def import_ontology(bundle, database, *, collection="default", name=None, expect
     return result
 
 
-def _receipt(collection):
+def _receipt(collection, *, readback_verified=True):
     return {"status": "complete", "ontology_contract_version": 1, "collection": collection,
-        "readback_verified": True, "semantic_validation": "not_performed", "inference_performed": False, "guidance": GUIDANCE}
+        "readback_verified": readback_verified, "semantic_validation": "not_performed",
+        "inference_performed": False, "guidance": GUIDANCE}
 
 
 def _reachable(semantics, expression_id):
@@ -269,7 +270,7 @@ def _reachable(semantics, expression_id):
     return [semantics.expressions[key] for key in sorted(seen)]
 
 
-def _claim_search_text(semantics, claim):
+def _claim_search_parts(semantics, claim):
     parts = [claim.id, claim.context, claim.attributed_to]
     predicates = []
     for expr in _reachable(semantics, claim.expression_id):
@@ -291,7 +292,7 @@ def _claim_search_text(semantics, claim):
                 parts.append(value.lexical)
             elif value.kind == "unknown":
                 parts.append(value.reason)
-    return "\n".join(parts), predicates
+    return parts, predicates
 
 
 def list_ontologies(database, *, collection="default", limit=DEFAULT_LIST_LIMIT, offset=0, _connect=None):
@@ -334,12 +335,27 @@ def pin_ontology_targets(database, *, collection, names, _connect=None):
         ]
 
 
-def _search_rows(semantics, *, claims=True, terms=True):
+class _SearchIndexTooLarge(Exception):
+    """The optional index cannot fit its per-snapshot budget."""
+
+
+def _fold_search_text(parts, max_text_chars):
+    # A claim can reference the same long source text many times. Check the
+    # expanded length while the parts still only hold references to that text.
+    if max_text_chars is not None and sum(map(len, parts)) + len(parts) - 1 > max_text_chars:
+        raise _SearchIndexTooLarge
+    text = "\n".join(parts).casefold()
+    if max_text_chars is not None and len(text) > max_text_chars:
+        raise _SearchIndexTooLarge
+    return text
+
+
+def _search_rows(semantics, *, claims=True, terms=True, max_text_chars=None):
     if claims:
         for key in sorted(semantics.claims):
             claim = semantics.claims[key]
-            text, predicates = _claim_search_text(semantics, claim)
-            yield ("claim", key, text.casefold(), {
+            parts, predicates = _claim_search_parts(semantics, claim)
+            yield ("claim", key, _fold_search_text(parts, max_text_chars), {
                 "id": key, "expression_id": claim.expression_id, "status": claim.status,
                 "modality": claim.modality, "attributed_to": claim.attributed_to,
                 "context": claim.context, "predicates": predicates, "scope_included": False,
@@ -350,7 +366,8 @@ def _search_rows(semantics, *, claims=True, terms=True):
             summary = term.model_dump()
             summary["term_kind"] = summary.pop("kind")
             summary["declarations_included"] = False
-            yield ("term", key, "\n".join([term.iri, term.label, term.description]).casefold(), summary)
+            text = _fold_search_text((term.iri, term.label, term.description), max_text_chars)
+            yield ("term", key, text, summary)
 
 
 def _append_search_row(buffer, row, budget):
@@ -369,10 +386,13 @@ def _search_digest(snapshot, payload):
 
 def _write_search_index(connection, snapshot, semantics):
     buffer = bytearray()
-    for row in _search_rows(semantics):
-        if not _append_search_row(buffer, row, _MAX_INDEX_BYTES):
-            connection.execute("DELETE FROM sro_search_index WHERE snapshot_id=?", (snapshot,))
-            return 0
+    try:
+        for row in _search_rows(semantics, max_text_chars=_MAX_INDEX_BYTES):
+            if not _append_search_row(buffer, row, _MAX_INDEX_BYTES):
+                raise _SearchIndexTooLarge
+    except _SearchIndexTooLarge:
+        connection.execute("DELETE FROM sro_search_index WHERE snapshot_id=?", (snapshot,))
+        return 0
     payload = b"[" + buffer + b"]"
     connection.execute(
         "INSERT INTO sro_search_index VALUES (?, ?, ?, ?) ON CONFLICT(snapshot_id) DO UPDATE "
@@ -459,7 +479,7 @@ class _PinnedSearchCache:
 
 def search_ontology(database, *, collection="default", query="", kind="all", name=None,
                     snapshot_id=None, status=None, modality=None, limit=20, offset=0,
-                    _pinned_cache=None, _connect=None):
+                    _pinned_cache=None, _connect=None, _include_selected=True):
     """Literal Unicode keyword search over claims and vocabulary, without identity joins."""
     if not isinstance(query, str) or len(query) > 4096 or kind not in {"all", "claim", "term"}:
         raise ValueError("Use a query up to 4096 characters and all/claim/term kind")
@@ -469,7 +489,7 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
     if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
         raise ValueError("Use limit 1..100 and a nonnegative offset")
     hits, selected = [], []
-    total = scanned = 0
+    total = scanned = index_checked_documents = 0
     needle = query.casefold()
     try:
         encoded_needle = canonical_json(needle)[1:-1]
@@ -477,6 +497,7 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
         encoded_needle = b""
     claims = kind != "term"
     terms = kind != "claim" and status is None and modality is None
+    include_scope = _include_selected or name is not None
     with _reader(database, _connect=_connect) as connection:
         indexed = _search_index_schema(connection) == _SEARCH_INDEX_SQL
 
@@ -486,7 +507,7 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
 
         for entry, active, snapshot in _selected(connection, collection, name, snapshot_id):
             scanned += 1
-            if _pinned_cache is None or name is not None:
+            if include_scope:
                 selected.append({"name": entry, "snapshot_id": snapshot, "active_snapshot_id": active})
             rows = _indexed_search_rows(connection, snapshot, encoded_needle) if indexed else None
             if rows is None:
@@ -495,6 +516,8 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
                     rows = _search_rows(semantics, claims=claims, terms=terms)
                 else:
                     rows = _pinned_cache.rows(connection, snapshot, load_schemas=load_schemas)
+            else:
+                index_checked_documents += 1
             for record_kind, identity, text, summary in rows:
                 if record_kind == "claim":
                     if not claims or (status is not None and summary["status"] != status) or (
@@ -509,8 +532,11 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
                     hits.append({"kind": record_kind, **summary, "reference": {"collection": collection,
                         "name": entry, "snapshot_id": snapshot, "kind": record_kind, "id": identity}})
                 total += 1
-    scope = {"selected": selected} if _pinned_cache is None or name is not None else {}
-    return {**_receipt(collection), **scope, "query": query, "match_mode": "literal_casefold",
+    scope = {"selected": selected} if include_scope else {}
+    if index_checked_documents:
+        scope["index_checked_documents"] = index_checked_documents
+    return {**_receipt(collection, readback_verified=index_checked_documents == 0),
+        **scope, "query": query, "match_mode": "literal_casefold",
         "scanned_documents": scanned,
         "query_guidance": "Use one literal substring, not a list of keywords. Empty query browses all matching records.",
         "total": total, "limit": limit, "offset": offset, "has_more": offset + limit < total, "hits": hits}
