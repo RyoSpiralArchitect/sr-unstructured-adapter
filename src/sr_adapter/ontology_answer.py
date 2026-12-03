@@ -180,6 +180,8 @@ def format_ontology_answer(result, *, full_passages=False):
         lines.append(
             "Check the exact document names in the selected collection with ontology list."
         )
+    if result.get("reason") == "wal_snapshot_unavailable":
+        lines.append("Use --snapshot-mode copy or select a local WAL database with a supported SQLite version.")
     if result.get("reason") == "target_limit":
         lines.append(f"Choose up to {result['max_targets']} target documents per question.")
     if result.get("reason") == "credential_unavailable":

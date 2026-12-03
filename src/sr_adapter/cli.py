@@ -14,8 +14,6 @@ import sys
 import tempfile
 import uuid
 
-from .pipeline import batch_convert, stream_convert
-from .writer import write_jsonl
 from .drivers import DriverManager
 from .normalizer import LLMNormalizer
 from .recipe import load_recipe
@@ -26,8 +24,6 @@ from .profiles import get_profile_store
 from .semantic import list_semantic_annotators
 from .sniff import detect_type
 from .version import get_adapter_version
-
-_BATCH_CONVERT_PARAMS = set(inspect.signature(batch_convert).parameters)
 
 
 def _nonnegative_int(value: str) -> int:
@@ -364,6 +360,8 @@ def main(argv: list[str] | None = None) -> int:
             if not args.no_llm:
                 print("--stream currently requires --no-llm (LLM escalation is not streamable)", file=sys.stderr)
                 return 2
+            from .pipeline import stream_convert
+
             out_path = Path(args.out).expanduser()
             out_path.parent.mkdir(parents=True, exist_ok=True)
             with out_path.open("w", encoding="utf-8") as handle:
@@ -418,22 +416,17 @@ def main(argv: list[str] | None = None) -> int:
                     handle.write(json.dumps(summary, ensure_ascii=False))
                     handle.write("\n")
             return 0
+        from .pipeline import batch_convert
+        from .writer import write_jsonl
+
+        batch_params = inspect.signature(batch_convert).parameters
         kwargs = {
             "recipe": args.recipe,
             "llm_ok": not args.no_llm,
         }
-        if "profile" in _BATCH_CONVERT_PARAMS:
-            kwargs["profile"] = args.profile
-        if "max_blocks" in _BATCH_CONVERT_PARAMS:
-            kwargs["max_blocks"] = args.max_blocks
-        if "concurrency" in _BATCH_CONVERT_PARAMS:
-            kwargs["concurrency"] = args.concurrency
-        if "backend" in _BATCH_CONVERT_PARAMS:
-            kwargs["backend"] = args.backend
-        if "dask_scheduler" in _BATCH_CONVERT_PARAMS:
-            kwargs["dask_scheduler"] = args.dask_scheduler
-        if "ray_address" in _BATCH_CONVERT_PARAMS:
-            kwargs["ray_address"] = args.ray_address
+        for name in ("profile", "max_blocks", "concurrency", "backend", "dask_scheduler", "ray_address"):
+            if name in batch_params:
+                kwargs[name] = getattr(args, name)
         documents = batch_convert(files, **kwargs)
         write_jsonl(documents, args.out)
         return 0

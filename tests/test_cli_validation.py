@@ -1,11 +1,30 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
 from sr_adapter.cli import _resolve_metadata, _resolve_prompt, main
 from sr_adapter.recipe import RecipeConfig
+
+
+def test_cli_search_help_does_not_import_document_conversion():
+    # Use a fresh interpreter since other CLI tests exercise the conversion pipeline.
+    probe = """
+import sys
+from sr_adapter.cli import main
+
+try:
+    main(["knowledge", "ontology", "search", "--help"])
+except SystemExit as result:
+    assert result.code == 0
+assert "sr_adapter.pipeline" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", probe], cwd=Path(__file__).resolve().parents[1],
+                   check=True, capture_output=True)
 
 
 @pytest.mark.parametrize("stream", [False, True])

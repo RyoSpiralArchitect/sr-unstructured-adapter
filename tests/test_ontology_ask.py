@@ -1,4 +1,6 @@
+from contextlib import closing
 import json
+import sqlite3
 from unittest.mock import Mock
 
 import httpx
@@ -51,9 +53,14 @@ def mock_openai(monkeypatch, respond):
     )
 
 
+@pytest.mark.parametrize("snapshot_mode", ["copy", "wal"])
 def test_ask_and_show_use_the_same_old_source_after_update(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, snapshot_mode
 ):
+    if snapshot_mode == "wal" and sqlite3.sqlite_version_info < (3, 51, 3) and (
+        sqlite3.sqlite_version_info not in {(3, 44, 6), (3, 50, 7)}
+    ):
+        pytest.skip("WAL snapshot tests require SQLite with the WAL-reset fix")
     db = tmp_path / "work.sqlite"
     current, draft = tmp_path / CURRENT, tmp_path / DRAFT
     old = ingest(current, db, OLD_TEXT)
@@ -72,6 +79,10 @@ def test_ask_and_show_use_the_same_old_source_after_update(
         str(run),
         "更新が30分遅れたら？",
     ]
+    if snapshot_mode == "wal":
+        with closing(sqlite3.connect(db)) as connection:
+            assert connection.execute("PRAGMA journal_mode=wal").fetchone()[0] == "wal"
+        flags += ["--snapshot-mode", "wal"]
     attempts = []
 
     def respond(request):
@@ -144,6 +155,7 @@ def test_ask_and_show_use_the_same_old_source_after_update(
     mock_openai(monkeypatch, respond)
     assert main(flags + ["--json"]) == 0
     preview = json.loads(capsys.readouterr().out)
+    assert preview.get("snapshot_mode", "copy") == snapshot_mode
     assert preview["target_sources"][0]["snapshot_id"] == old
     assert not run.exists() and not attempts
 
@@ -161,6 +173,7 @@ def test_ask_and_show_use_the_same_old_source_after_update(
     reopened = ["knowledge", "ontology", "show-answer", str(run), "--citation", "1"]
     assert main(reopened + ["--json"]) == 0
     shown = json.loads(capsys.readouterr().out)
+    assert shown.get("snapshot_mode", "copy") == snapshot_mode
     assert "[ref_" in shown["answer"]["text"]
     assert shown["target_sources"][0]["snapshot_id"] == old
     assert shown["citations"][0]["passages"][0]["text"] == OLD_TEXT
@@ -179,6 +192,31 @@ def test_ask_and_show_use_the_same_old_source_after_update(
     text = capsys.readouterr().out
     assert "確認を待ちます。[1] 補足。[2]" in text
     assert f"line 2: {OLD_TEXT}" in text
+
+
+def test_ask_wal_on_rollback_database_stops_preview_and_execution(tmp_path, monkeypatch, capsys):
+    db, run = tmp_path / "work.sqlite", tmp_path / "answer"
+    ingest(tmp_path / CURRENT, db, OLD_TEXT)
+    with closing(sqlite3.connect(db)) as connection:
+        assert connection.execute("PRAGMA journal_mode=delete").fetchone()[0] == "delete"
+    respond = Mock(side_effect=AssertionError("An unavailable WAL snapshot must not reach OpenAI"))
+    mock_openai(monkeypatch, respond)
+    args = [
+        "knowledge", "ontology", "ask", "--database", str(db), "--out", str(run),
+        "--target", CURRENT, "--snapshot-mode", "wal", "--json", "What changed?",
+    ]
+    assert main(args) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "failed", "reason": "wal_snapshot_unavailable", "model_calls": 0,
+    }
+    assert not run.exists()
+    assert main([arg for arg in args if arg != "--json"]) == 1
+    assert "--snapshot-mode copy" in capsys.readouterr().out
+    assert main(args + ["--execute"]) == 1
+    failed = json.loads(capsys.readouterr().out)
+    assert failed["reason"] == "wal_snapshot_unavailable" and failed["model_calls"] == 0
+    assert json.loads((run / "receipt.json").read_text())["reason"] == failed["reason"]
+    respond.assert_not_called()
 
 
 def test_ask_refusal_retains_receipt_and_stops(tmp_path, monkeypatch, capsys):
