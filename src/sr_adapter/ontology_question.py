@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from copy import deepcopy
 from functools import cache
 from pathlib import Path
@@ -42,6 +42,37 @@ def _key(reference):
     return canonical_json(reference)
 
 
+class _WalSnapshotUnavailable(Exception):
+    """The requested live read snapshot could not be established."""
+
+
+@contextmanager
+def _question_snapshot(database, mode):
+    if mode == "wal":
+        # SQLite's WAL-reset fix is in 3.51.3 and the two listed backports.
+        version = sqlite3.sqlite_version_info
+        if version < (3, 51, 3) and version not in {(3, 44, 6), (3, 50, 7)}:
+            raise _WalSnapshotUnavailable
+        # _reader begins the transaction and reads the catalog before yielding.
+        with _reader(database) as connection:
+            if connection.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                raise _WalSnapshotUnavailable
+            yield database, lambda: connection
+        return
+
+    with TemporaryDirectory(prefix="sr-question-") as temporary, ExitStack() as readers:
+        copied = Path(temporary) / "ontology.sqlite"
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as src:
+            with closing(sqlite3.connect(copied)) as dst:
+                src.backup(dst)
+
+        @cache
+        def connect():
+            return readers.enter_context(_reader(copied))
+
+        yield copied, connect
+
+
 def answer_ontology_question(
     database,
     *,
@@ -55,6 +86,7 @@ def answer_ontology_question(
     max_tool_calls=24,
     max_inspections=20,
     max_context_bytes=2 * 1024 * 1024,
+    snapshot_mode="copy",
 ):
     """The trusted host supplies a model callable; there are no implicit network calls.
 
@@ -62,8 +94,9 @@ def answer_ontology_question(
     evidence. It returns actions or a final answer. The exclusive destination
     preserves each request/response before validation. A private SQLite backup
     pins the entire session even if the live database is subsequently replaced.
-    Local lookups on the copy share one read transaction opened on demand.
-    For a single collection, target_names resolves active versions on that copy.
+    Opt-in WAL mode pins a read transaction on a local WAL database before
+    the first callback. The host owns the database and bounds callback time.
+    For a single collection, target_names resolves active versions in that view.
     """
     if (
         not isinstance(question, str)
@@ -74,6 +107,8 @@ def answer_ontology_question(
         raise ValueError(
             "Use a nonempty question up to 8192 characters and a model callable"
         )
+    if snapshot_mode not in ("copy", "wal"):
+        raise ValueError("Use copy or wal snapshot mode")
     for value, lower, upper in (
         (max_rounds, 1, 32),
         (max_tool_calls, 1, 100),
@@ -118,25 +153,13 @@ def answer_ontology_question(
     }
     atomic_json(root / "receipt.json", receipt)
     try:
-        with (
-            TemporaryDirectory(prefix="sr-question-") as temporary,
-            ExitStack() as readers,
-        ):
-            copied = Path(temporary) / "ontology.sqlite"
-            with closing(
-                sqlite3.connect(configured.database.as_uri() + "?mode=ro", uri=True)
-            ) as src:
-                with closing(sqlite3.connect(copied)) as dst:
-                    src.backup(dst)
-
-            @cache
-            def connect():
-                return readers.enter_context(_reader(copied))
-
+        with _question_snapshot(configured.database, snapshot_mode) as (read_database, connect):
+            if snapshot_mode == "wal":
+                receipt["snapshot_mode"] = "wal"
             if target_names is not None:
                 try:
                     target_sources = pin_ontology_targets(
-                        copied,
+                        read_database,
                         collection=collections[0],
                         names=target_names,
                         _connect=connect,
@@ -146,7 +169,7 @@ def answer_ontology_question(
                     raise
                 receipt["target_sources"] = target_sources
             tools = OntologyTools(
-                copied,
+                read_database,
                 configured.collections,
                 max_results=10,
                 max_response_bytes=1024 * 1024,
@@ -291,6 +314,8 @@ def answer_ontology_question(
                 atomic_json(root / "inspections.json", list(inspections.values()))
             else:
                 receipt.update(status="incomplete", reason="round_budget")
+    except _WalSnapshotUnavailable:
+        receipt.update(status="failed", reason="wal_snapshot_unavailable")
     except Exception as error:
         receipt.update(status="failed", error_type=type(error).__name__)
     atomic_json(root / "history.json", history)

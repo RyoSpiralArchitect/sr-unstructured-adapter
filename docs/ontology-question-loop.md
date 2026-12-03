@@ -59,6 +59,20 @@ inspections and request bytes; exhaustion returns `incomplete`, never silent
 truncation or automatic retries. Request/response files and successful tool
 results survive later failures. Host callbacks own credentials and network use.
 
+Trusted Python hosts can request `snapshot_mode="wal"` for an already-WAL
+database on a local filesystem. The loop starts one read transaction before its
+first callback and uses it for every target lookup and tool call. The receipt
+records `snapshot_mode: "wal"` once that read view is established. Target and
+citation references carry the exact snapshot IDs.
+
+The default `snapshot_mode="copy"` uses the private backup. WAL mode requires
+SQLite 3.51.3 or later, or the 3.44.6 or 3.50.7 backport. An unsupported runtime
+or journal mode fails with `wal_snapshot_unavailable` before the callback.
+Hosts choosing WAL arrange for patched SQLite in all processes using the database,
+a stable database path, sidecar access, and bounded callback times. A held read
+can delay checkpoint completion until the question ends.
+[SQLite WAL concurrency and release fixes](https://sqlite.org/wal.html)
+
 The opt-in `scripts/probe_ontology_question.py` fixes `gpt-6-luna`; without
 `--execute` it makes no calls. Provide `--database`, repeatable `--collection`,
 `--question`, `--out` and optionally `--max-rounds` (default six). It exits nonzero
