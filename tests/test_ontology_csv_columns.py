@@ -14,7 +14,6 @@ from sr_adapter.ontology_recovery import recover_ontology_ingestion
 from sr_adapter.proposal_vocabulary import REGISTRY
 from sr_adapter.relation_sources import read_source
 from sr_adapter.semantic_proposals import proposal_request, render_semantic_proposal
-from sr_adapter.tables import canonical_json
 from test_ontology_ingest import proposed
 
 
@@ -171,20 +170,20 @@ def test_recovery_checks_original_width_and_reuses_selected_columns(tmp_path, mo
     )
 
 
-def test_selection_preserves_prefeature_bundle_and_proposal_bytes(tmp_path):
+def test_default_csv_preserves_prefeature_context_and_snapshots(tmp_path):
     inputs = _source_bundle(b"Name,Value,Extra\r\nOne,002,x\r\n", "demo.csv", tmp_path)
     req = proposal_request(inputs, model="fixture", version=5)
     manifest, files = render_semantic_proposal(
         inputs, model="fixture", version=5, response=proposed(req), vocabulary_policy=REGISTRY
     )
 
-    def archive_hash(items):
-        return sha256(canonical_json({k: sha256(v) for k, v in items.items()}))
-
-    # Computed on 6034d24 before source column or encoding options existed.
-    assert archive_hash(inputs) == "b0b71c83bb3cf1684c278139e627c4aecd00e97d4cdd2f7a36f7e65ab1f02043"
-    assert archive_hash(files) == "be54a31659359573f8c42a0e0b1cfcc9510be6bf9b764b022443f8e31a534c39"
-    assert sha256(canonical_json(manifest)) == "b70f5f371c18c6655d6efdc4c6bfaffcb6f2ef2e2c4963f6ea4db7e680fe64c8"
+    # Reference values from 6034d24. Parquet bytes include the writer version;
+    # the logical snapshot IDs and the CSV evidence sent to the model are portable.
+    context = req["input"][1]["content"][0]["text"]
+    assert sha256(context.encode("utf-8")) == "e934b44715350de374b71615a81b1b8d0d97a419997e5cf87e1f80efe7bfd399"
+    assert manifest["source_snapshot_id"] == "e82aece1e74f6150f8cbb926412e1ea93b6c1c69872eb1a83c0ef8f83b0e47b6"
+    assert manifest["semantic_snapshot_id"] == "9c06b1d561c6bb36e13fe16d7b459e7e6e3c4ede356a0c38017057ad295127b2"
+    assert sha256(files["overlay.json"]) == "9dc5b7209a09a2f36ccded8cd0aef1df6272e86a978504aea45eb681b30a8780"
 
 
 def test_selected_read_keeps_source_unit_and_byte_limits():
