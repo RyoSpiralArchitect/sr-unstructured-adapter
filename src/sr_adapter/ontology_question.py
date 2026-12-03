@@ -253,8 +253,7 @@ def answer_ontology_question(
                 if receipt["tool_calls"] + len(actions) > max_tool_calls:
                     receipt.update(status="incomplete", reason="tool_budget")
                     break
-                # Keep one verified ontology for this group of actions; release it before the next callback.
-                load_semantics = _inspection_loader()
+                load_semantics = None
                 for action in actions:
                     if type(action) is not dict or set(action) != {"name", "arguments"}:
                         raise ValueError("Invalid tool action")
@@ -290,6 +289,12 @@ def answer_ontology_question(
                             "error": {"code": "inspection_budget"},
                         }
                     else:
+                        # Only consecutive inspections and comparisons share a full readback.
+                        # Discovery tools can reconstruct a snapshot independently.
+                        if name not in ("inspect_ontology", "compare_ontology_claims"):
+                            load_semantics = None
+                        elif load_semantics is None:
+                            load_semantics = _inspection_loader()
                         result = tools.call(name, args, _load_semantics=load_semantics)
                     if result.get("status") == "complete" and name == "search_ontology":
                         discovered.update(
