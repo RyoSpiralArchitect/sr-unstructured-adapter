@@ -9,41 +9,58 @@ from .ontology_response import source_scope
 from .tables import canonical_json
 
 
-def _passages(reference, value):
+def _bound_records(reference, value):
     if reference["kind"] != "claim":
         return []
     claim = next(c for c in value["claims"] if c["id"] == reference["id"])
     bound = set(claim["evidence"])
+    return [source for source in value["source_records"] if source["node_id"] in bound]
+
+
+def _passages(records, context):
     pages = {
         (row["package_id"], row["unit_id"]): int(row["value_text"])
-        for row in value["source_context"].get("locations", [])
+        for row in context.get("locations", [])
         if row["path"] == "/page" and row["value_type"] == "integer"
     }
     passages = []
-    for source in value["source_records"]:
-        if source["node_id"] not in bound or source["table"] != "evidence":
+    for source in records:
+        if source["table"] != "evidence":
             continue
         row = source["record"]
-        location = {
-            key: row[key]
-            for key in ("line_start", "line_end", "paragraph", "slide")
-            if row.get(key) is not None
+        passage = {
+            "node_id": source["node_id"],
+            "package_id": row["package_id"],
+            "source_name": row["source_name"],
         }
-        page = pages.get((row["package_id"], row["unit_id"]))
-        if page is not None:
-            location["page"] = page
-        passages.append(
-            {
-                "node_id": source["node_id"],
-                "package_id": row["package_id"],
-                "source_name": row["source_name"],
-                "source_sha256": row["source_sha256"],
-                "unit_order": row["unit_order"],
-                "grounding": row["grounding"],
-                "location": location,
-                "text": row["text"],
+        if "image_sha256" in row:
+            passage.update(
+                source_sha256=row["image_sha256"],
+                unit_order=row["evidence_order"],
+                reading_status=row["reading_status"],
+                location={
+                    "page_label": row["page_label"],
+                    "box": {key: row[key] for key in ("x0", "y0", "x1", "y1")},
+                },
+                text=row["label"],
+            )
+        else:
+            location = {
+                key: row[key]
+                for key in ("line_start", "line_end", "paragraph", "slide")
+                if row.get(key) is not None
             }
-        )
+            page = pages.get((row["package_id"], row["unit_id"]))
+            if page is not None:
+                location["page"] = page
+            passage.update(
+                source_sha256=row["source_sha256"],
+                unit_order=row["unit_order"],
+                grounding=row["grounding"],
+                location=location,
+                text=row["text"],
+            )
+        passages.append(passage)
     return sorted(passages, key=lambda p: (p["package_id"], p["unit_order"]))
 
 
@@ -79,17 +96,23 @@ def read_ontology_answer(run, *, citation=None, database=None, source_out=None):
         inspections = {canonical_json(v["reference"]): v for v in json.loads(data)}
         for entry in entries:
             ref = entry["reference"]
-            inspection = inspections[canonical_json(ref)]
-            entry["passages"] = _passages(ref, inspection["value"])
+            value = inspections[canonical_json(ref)]["value"]
+            records = _bound_records(ref, value)
+            entry["passages"] = _passages(records, value.get("source_context", {}))
     result = {**receipt, "run": str(root), "citations": entries}
     if source_out is not None:
-        entry = entries[0]
-        packages = {p["package_id"]: p["source_sha256"] for p in entry["passages"]}
+        ref = entries[0]["reference"]
+        value = inspections[canonical_json(ref)]["value"]
+        rows = (source["record"] for source in _bound_records(ref, value))
+        packages = {
+            (row["package_id"], row.get("source_sha256", row.get("image_sha256")))
+            for row in rows
+        }
         if len(packages) != 1:
             raise ValueError("This citation does not identify one original source")
-        package, expected = next(iter(packages.items()))
+        package, expected = next(iter(packages))
         original = read_ontology_source(
-            database, **source_scope(entry["reference"]), package_id=package
+            database, **source_scope(ref), package_id=package
         )
         if original["sha256"] != expected:
             raise ValueError("Archived source differs from the saved citation")
@@ -103,6 +126,8 @@ def read_ontology_answer(run, *, citation=None, database=None, source_out=None):
 def _location(location):
     if "page" in location:
         return f"page {location['page']}"
+    if "page_label" in location:
+        return f"image page {location['page_label']}"
     if "line_start" in location:
         first = location["line_start"]
         last = location.get("line_end", first)
@@ -131,6 +156,8 @@ def format_ontology_answer(result, *, full_passages=False):
         lines.append(
             "Check the exact document names in the selected collection with ontology list."
         )
+    if result.get("reason") == "target_limit":
+        lines.append(f"Choose up to {result['max_targets']} target documents per question.")
     if result.get("reason") == "credential_unavailable":
         lines.append("Set OPENAI_API_KEY to execute the question.")
     for issue in result.get("citation_issues", []):
@@ -156,8 +183,10 @@ def format_ontology_answer(result, *, full_passages=False):
             text, where = passage["text"].strip(), _location(passage["location"])
             if not full_passages and len(text) > 240:
                 text = text[:240] + "…"
-            if passage["grounding"] == "ocr_unverified":
+            if passage.get("grounding") == "ocr_unverified":
                 where += " (saved OCR reading)"
+            if passage.get("reading_status") == "model_proposed_unverified":
+                where += " (saved unverified image reading)"
             lines.append(f"  {where}: {text}")
     if result.get("exported_source"):
         lines.append(f"\nOriginal source: {result['exported_source']['path']}")

@@ -1,10 +1,20 @@
 import json
+from unittest.mock import Mock
 
 import httpx
 
 from sr_adapter.cli import main
+from sr_adapter.local_ontology import import_ontology
 from sr_adapter.ontology_ingest import ingest_ontology_source
+from sr_adapter.relation_dataset_store import (
+    export_relation_dataset,
+    export_relation_semantics,
+    verify_relation_dataset,
+)
+from sr_adapter.relation_views import project_relation_view
 from test_ontology_ingest import proposed
+from test_relation_dataset import source as source, visual as visual
+from test_relation_semantics import declaration
 
 CURRENT = "current.md"
 DRAFT = "draft.txt"
@@ -209,3 +219,104 @@ def test_ask_refusal_retains_receipt_and_stops(tmp_path, monkeypatch, capsys):
     assert len(attempts) == output["calls_with_unknown_usage"] == 1
     assert (run / "wire-00.response.json").is_file()
     assert b"fixture-key" not in (run / "wire-00.request.json").read_bytes()
+
+
+def test_ask_reopens_visual_citations_and_exports_archived_image(
+    source, visual, tmp_path, monkeypatch, capsys
+):
+    base, semantic = tmp_path / "base", tmp_path / "semantic"
+    export_relation_dataset([visual], base, profile="visual")
+    dataset = verify_relation_dataset(base)
+    overlay = declaration(dataset)
+    nodes = project_relation_view(dataset, view="graph").rows()["nodes"]
+    overlay["claims"][0]["evidence"] = [
+        next(node["node_id"] for node in nodes
+             if node["source_table"] == "evidence" and node["label"] == "HD 0%出資")
+    ]
+    overlay["claims"][1]["evidence"] = [
+        next(node["node_id"] for node in nodes if node["source_table"] == "items")
+    ]
+    export_relation_semantics(base, semantic, overlay=overlay)
+    run, db = tmp_path / "answer", tmp_path / "work.sqlite"
+    import_ontology(semantic, db)
+    original = source.read_bytes()
+    source.unlink()
+
+    def respond(request):
+        prompt = json.loads(json.loads(request.content)["input"][1]["content"])
+        history = prompt["history"]
+        if not history:
+            actions = [{
+                "name": "search_ontology",
+                "arguments": {"collection": "default", "query": "", "kind": "claim"},
+            }]
+            answer = None
+        elif len(history) == 1:
+            actions = [hit["inspect"] for hit in history[0]["result"]["hits"]]
+            answer = None
+        else:
+            actions = []
+            answer = {
+                "text": "保存された画像の読み取り。",
+                "citations": list(prompt["response_contract"]["citation_catalog"]),
+            }
+        return httpx.Response(200, json={
+            "model": "gpt-6-luna",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": json.dumps({"actions": actions, "answer": answer}),
+                }],
+            }],
+        })
+
+    mock_openai(monkeypatch, respond)
+    assert main([
+        "knowledge", "ontology", "ask", "--database", str(db), "--target", source.name,
+        "--out", str(run), "--execute", "--json", "What does the saved image show?",
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    evidence, item = sorted(result["citations"], key=lambda c: c["reference"]["id"])
+    passage, = evidence["passages"]
+    assert passage["text"] == "HD 0%出資"
+    assert passage["reading_status"] == "model_proposed_unverified"
+    assert passage["location"]["page_label"] == "7"
+    assert passage["location"]["box"] == {"x0": 0, "y0": 500, "x1": 500, "y1": 1000}
+    assert item["passages"] == []
+
+    show = ["knowledge", "ontology", "show-answer", str(run), "--citation"]
+    assert main(show + [str(evidence["number"])]) == 0
+    assert "image page 7 (saved unverified image reading): HD 0%出資" in capsys.readouterr().out
+    for citation in (evidence, item):
+        exported = tmp_path / f"archive-{citation['number']}.png"
+        assert main(show + [
+            str(citation["number"]), "--database", str(db), "--source-out", str(exported),
+        ]) == 0
+        assert exported.read_bytes() == original
+
+
+def test_ask_limits_targets_before_preview_or_provider(tmp_path, monkeypatch, capsys):
+    db, run = tmp_path / "work.sqlite", tmp_path / "answer"
+    base = [
+        "knowledge", "ontology", "ask", "--database", str(db), "--out", str(run), "Question",
+    ]
+    targets = []
+    for i in range(13):
+        path = tmp_path / f"source-{i}.md"
+        ingest(path, db, OLD_TEXT)
+        targets.extend(("--target", path.name))
+    client = Mock(side_effect=AssertionError("A rejected ask must not create a provider client"))
+    monkeypatch.setattr("sr_adapter.ontology_ask.httpx.Client", client)
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    assert main(base + targets[:-2] + ["--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["target_sources"]) == 12
+    for flags in ([], ["--execute"]):
+        assert main(base + targets + ["--json"] + flags) == 1
+        assert json.loads(capsys.readouterr().out) == {
+            "status": "failed", "reason": "target_limit", "model_calls": 0, "max_targets": 12,
+        }
+    client.assert_not_called()
+    assert not run.exists()
