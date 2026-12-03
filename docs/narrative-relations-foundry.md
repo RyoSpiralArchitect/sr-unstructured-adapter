@@ -1,6 +1,6 @@
 # Documents → proposed relation tables → Foundry IQ
 
-The opt-in `knowledge narrative` path reads UTF-8 text/Markdown, CSV/TSV,
+The opt-in `knowledge narrative` path reads UTF-8 text/Markdown, CSV/TSV, Excel `.xlsx`,
 Word `.docx`, PowerPoint `.pptx`, and single-frame PNG/JPEG/WebP documents. It calls an existing
 Foundry model deployment to propose statements using a caller-authored ontology.
 It exports a normal CSV relation table and a verified evidence bundle, then the
@@ -117,6 +117,7 @@ dates, conditions and identity qualifications remain inspectable.
 |---|---|---|
 | `.txt`, `.md` | Original one-based line | UTF-8; no Markdown semantic inference. |
 | `.csv`, `.tsv` | Logical record, physical lines, column index/header/raw value | Duplicate headers remain positional; quoted multiline cells are retained; inconsistent widths reject. |
+| `.xlsx` | Worksheet name, visibility and physical row; each populated cell has an A1 reference and a typed value | Includes hidden worksheets and authored formulas. Blank styled rows and drawings have no text units. |
 | `.docx` | Main-document XML part, block/paragraph; table number, grid row/column and explicit header context | Body paragraphs and table cells in document order, including nested tables/content controls. Merge markers and empty cells are retained; no rendered page numbers or inferred headers. |
 | `.pptx` | Presentation-order slide, shape ID, table cell where applicable | OOXML text; images, diagrams, charts and notes are not visually interpreted. Unsupported content is reported. |
 | `.png`, `.jpg`, `.jpeg`, `.webp` | Original image hash, frame and model transcript line | Transcript lines are not pixel coordinates; no claim of OCR/visual correctness. |

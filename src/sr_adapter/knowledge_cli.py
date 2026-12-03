@@ -257,7 +257,7 @@ def handle(args):
         else:
             # JSON escapes preserve Unicode data even on legacy Windows consoles.
             print(json.dumps(result, ensure_ascii=True, indent=2))
-        return 0 if result.get("status") in {None, "prepared", "complete", "committed", "configured"} else 1
+        return 0 if result.get("status") in {None, "prepared", "complete", "source_only", "committed", "configured"} else 1
     except Exception as exc:
         from .relation_receiver import ReceiverConflict
         if isinstance(exc, ReceiverConflict):

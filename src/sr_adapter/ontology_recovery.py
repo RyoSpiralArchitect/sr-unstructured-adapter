@@ -71,6 +71,12 @@ def recover_ontology_ingestion(database, run_id, *, expected_snapshot=None):
         raise ValueError("Original source differs from its ingestion receipt")
     wire, raw_response = _verified_stage(parent, files, "semantics")
     reading = parent["source_reading"]
+    csv_encoding = parent.get("csv_encoding")
+    if "csv_encoding" in parent and (csv_encoding != "cp932" or reading != "local_embedded_text"):
+        raise ValueError("Unsupported recorded CSV encoding or source-reading protocol")
+    csv_columns = parent.get("csv_columns")
+    if "csv_columns" in parent and (not isinstance(csv_columns, list) or reading != "local_embedded_text"):
+        raise ValueError("Unsupported recorded CSV column selection or source-reading protocol")
     version = parent.get("proposal_version", OCR_VERSION if reading == "local_ocr" else STRUCTURAL_VERSION)
     if (type(version) is not int or version not in RAW_PROPOSAL_VERSIONS
             or reading == "local_ocr" and version < OCR_VERSION):
@@ -99,7 +105,11 @@ def recover_ontology_ingestion(database, run_id, *, expected_snapshot=None):
                 raise ValueError("Original visual request cannot be reproduced")
             inputs = _source_bundle(data, name, root, visual_response=json.loads(visual_response), model=model)
         elif reading == "local_embedded_text":
-            inputs = _source_bundle(data, name, root)
+            inputs = _source_bundle(data, name, root, csv_encoding=csv_encoding, csv_columns=csv_columns)
+            if csv_columns is not None:
+                source_width = json.loads((root / "source" / "extraction.json").read_bytes())["source_column_count"]
+                if type(parent.get("source_column_count")) is not int or source_width != parent["source_column_count"]:
+                    raise ValueError("Original CSV width differs from its ingestion receipt")
         else:
             raise ValueError("Unknown original source-reading protocol")
 
@@ -107,12 +117,16 @@ def recover_ontology_ingestion(database, run_id, *, expected_snapshot=None):
         if canonical_json(request) != wire:
             raise ValueError("Original semantic request cannot be reproduced")
         key = _request_key(name, parent["source_sha256"], parent["adapter_id"], model, first or request, plan,
-                           proposal_version=version)
+                           proposal_version=version, csv_encoding=csv_encoding, csv_columns=csv_columns)
         if key != fingerprint:
             raise ValueError("Original generation identity differs from its recorded key")
 
         receipt = {k: parent[k] for k in ("collection", "name", "source_name", "source_sha256", "model", "provider",
                                           "adapter_id", "source_reading", "warnings")}
+        if csv_columns is not None:
+            receipt.update(csv_columns=csv_columns, source_column_count=parent["source_column_count"])
+        if csv_encoding is not None:
+            receipt["csv_encoding"] = csv_encoding
         receipt.update(version=1, run_id=uuid4().hex, status="running", stage="semantics_validating",
             recovered_from_run_id=run_id, request_sha256=sha256(wire), response_sha256=sha256(raw_response),
             vocabulary_policy=REGISTRY, proposal_version=version, planned_model_requests=0, submitted_requests=0,

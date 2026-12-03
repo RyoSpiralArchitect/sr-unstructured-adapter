@@ -62,6 +62,8 @@ def _passages(records, context):
         for row in context.get("locations", [])
         if row["path"] == "/page" and row["value_type"] == "integer"
     }
+    sheets = {(loc["package_id"], loc["unit_id"]): loc["value_text"]
+              for loc in context.get("locations", []) if loc["path"] == "/sheet_name" and loc["value_type"] == "string"}
     passages = []
     for source in records:
         row = source["record"]
@@ -95,6 +97,10 @@ def _passages(records, context):
             page = pages.get((row["package_id"], row["unit_id"]))
             if page is not None:
                 location["page"] = page
+            if row.get("source_kind") == "xlsx":
+                sheet = sheets.get((row["package_id"], row["unit_id"]))
+                if sheet is not None:
+                    location.update(sheet=sheet, row=row["row_index"])
             passage.update(
                 source_sha256=row["source_sha256"],
                 unit_order=row["unit_order"],
@@ -174,6 +180,8 @@ def read_ontology_answer(run, *, citation=None, database=None, source_out=None):
 
 
 def _location(location):
+    if "sheet" in location:
+        return f"sheet {location['sheet']}, row {location['row']}"
     if "page" in location:
         return f"page {location['page']}"
     if "page_label" in location:
