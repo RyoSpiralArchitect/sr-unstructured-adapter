@@ -1,4 +1,5 @@
 """Recover archived source names independently of the host filesystem's name rules."""
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
@@ -58,3 +59,22 @@ def test_recovery_rejects_names_outside_the_source_reader_contract(tmp_path, mon
         recover_ontology_ingestion(db, failed["run_id"])
     with sqlite3.connect(db) as connection:
         assert connection.execute("SELECT count(*) FROM sro_entries").fetchone() == (0,)
+
+
+def test_recovery_writes_to_database_replaced_during_compilation(tmp_path, monkeypatch):
+    db, failed = legacy_failure_with_source_name(tmp_path, monkeypatch, "source.txt")
+    original = ontology_ingestion_status(db, failed["run_id"])
+    replacement = tmp_path / "restored.sqlite"
+
+    def render_after_restore(*args, **kwargs):
+        with closing(sqlite3.connect(db)) as source, closing(sqlite3.connect(replacement)) as restored:
+            source.backup(restored)
+        replacement.replace(db)
+        return render_semantic_proposal(*args, **kwargs)
+
+    monkeypatch.setattr("sr_adapter.ontology_ingest.render_semantic_proposal", render_after_restore)
+    result = recover_ontology_ingestion(db, failed["run_id"])
+    stored = ontology_ingestion_status(db, result["run_id"])
+    assert result["status"] == stored["status"] == "complete"
+    assert stored["recovered_from_run_id"] == failed["run_id"] and stored["submitted_requests"] == 0
+    assert ontology_ingestion_status(db, failed["run_id"]) == original

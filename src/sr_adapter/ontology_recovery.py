@@ -1,4 +1,5 @@
 """Recompile a received semantic response against its exact saved request."""
+from contextlib import closing
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,8 +7,8 @@ from uuid import uuid4
 
 from .knowledge import sha256
 from .local_ontology import _collection, _name, _reader, _snapshot
-from .ontology_ingest import (_finish_proposal, _request_key, _reserve_ingestion, _runs,
-                              _save_run, _source_bundle, _validate_run_id)
+from .ontology_ingest import (_IngestionLedger, _finish_proposal, _request_key, _runs,
+                              _source_bundle, _validate_run_id)
 from .proposal_vocabulary import REGISTRY
 from .relation_dataset_store import _load_dataset, _save_snapshot, export_relation_dataset
 from .semantic_proposals import MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, OCR_VERSION, STRUCTURAL_VERSION, UNIVERSAL_VERSION, proposal_request
@@ -118,12 +119,13 @@ def recover_ontology_ingestion(database, run_id, *, expected_snapshot=None):
             automatic_retries=0, semantic_validation="not_performed", stages=[])
         if plan is not None:
             receipt.update(ocr_plan=plan, ocr_pages_read=0, rendered_pages=0)
-        reused = _reserve_ingestion(database, receipt, key, expected_snapshot)
-        if reused is not None:
-            return reused
-        try:
-            return _finish_proposal(database, root, receipt, inputs, json.loads(raw_response), version, expected_snapshot)
-        except Exception as error:
-            receipt.update(status="failed", failure_reason="recovery_not_completed", error_type=type(error).__name__)
-            _save_run(database, receipt)
-            return receipt
+        with closing(_IngestionLedger(database)) as ledger:
+            reused = ledger.reserve(receipt, key, expected_snapshot)
+            if reused is not None:
+                return reused
+            try:
+                return _finish_proposal(database, ledger, root, receipt, inputs, json.loads(raw_response), version, expected_snapshot)
+            except Exception as error:
+                receipt.update(status="failed", failure_reason="recovery_not_completed", error_type=type(error).__name__)
+                ledger.save(receipt)
+                return receipt

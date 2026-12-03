@@ -32,6 +32,75 @@ _RUN_SCHEMA = {
 }
 
 
+
+class _IngestionLedger:
+    """Reuse a local handle only for POSIX databases using the default DELETE journal."""
+
+    def __init__(self, database):
+        self.database = database
+        self._connection = None
+        self._identity = None
+
+    def _file_identity(self):
+        try:
+            stat = os.stat(self.database)
+        except FileNotFoundError:
+            return None
+        return stat.st_dev, stat.st_ino
+
+    def _current_connection(self):
+        identity = self._file_identity()
+        if self._connection is None or identity != self._identity:
+            self.close()
+            self._connection = sqlite3.connect(self.database, timeout=30)
+            self._identity = identity or self._file_identity()
+        return self._connection
+
+    def _can_reuse(self, connection):
+        if os.name == "nt":
+            return False  # An open database cannot be replaced on Windows.
+        # BEGIN IMMEDIATE refreshed this handle's view even if another writer
+        # changed the journal mode since the preceding checkpoint. Release WAL
+        # handles so old sidecars cannot be replayed over a subsequent restore.
+        try:
+            return connection.execute("PRAGMA main.journal_mode").fetchone() == ("delete",)
+        except sqlite3.Error:
+            return False  # The checkpoint is already committed.
+
+    def _checkpoint(self, operation, *args):
+        for attempt in range(2):
+            connection = self._current_connection()
+            reuse = False
+            try:
+                result = operation(connection, *args)
+            except sqlite3.OperationalError as error:
+                # Retry only a rolled-back local transaction if SQLite detected
+                # a rename between the identity check and the write.
+                error_name = getattr(error, "sqlite_errorname", None)
+                moved = error_name == "SQLITE_READONLY_DBMOVED"
+                if error_name is None:  # Python 3.10 has no extended SQLite error codes.
+                    moved = str(error) == "attempt to write a readonly database" and self._file_identity() != self._identity
+                if attempt or not moved or connection.in_transaction:
+                    raise
+            else:
+                reuse = self._can_reuse(connection)
+                return result
+            finally:
+                if not reuse:
+                    self.close()
+
+    def reserve(self, receipt, fingerprint, expected_snapshot, source_bytes=None):
+        return self._checkpoint(_reserve_ingestion, receipt, fingerprint, expected_snapshot, source_bytes)
+
+    def save(self, receipt, files=()):
+        self._checkpoint(_save_run, receipt, tuple(files))
+
+    def close(self):
+        if self._connection is not None:
+            self._connection.close()
+            self._connection = None
+
+
 def _runs(connection, *, create=False):
     for name, sql in _RUN_SCHEMA.items():
         actual = connection.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()
@@ -41,8 +110,8 @@ def _runs(connection, *, create=False):
             raise ValueError("Unsupported ontology ingestion ledger")
 
 
-def _save_run(database, receipt, files=()):
-    with closing(sqlite3.connect(database, timeout=30)) as connection, connection:
+def _save_run(connection, receipt, files=()):
+    with connection:
         connection.execute("BEGIN IMMEDIATE")
         _runs(connection)
         for path, data in files:
@@ -127,10 +196,10 @@ def _request_key(source_name, source_hash, provider, model, first_request, plan,
     return sha256(canonical_json(fields))
 
 
-def _reserve_ingestion(database, receipt, fingerprint, expected_snapshot, source_bytes=None):
+def _reserve_ingestion(connection, receipt, fingerprint, expected_snapshot, source_bytes=None):
     collection, name = receipt["collection"], receipt["name"]
     parent = receipt.get("recovered_from_run_id")
-    with closing(sqlite3.connect(database, timeout=30)) as connection, connection:
+    with connection:
         connection.execute("BEGIN IMMEDIATE")
         _schema(connection, create=True)
         _runs(connection, create=True)
@@ -160,33 +229,33 @@ def _reserve_ingestion(database, receipt, fingerprint, expected_snapshot, source
     return None
 
 
-def _save_vocabulary(database, receipt, report):
+def _save_vocabulary(ledger, receipt, report):
     raw = canonical_json(report)
     if len(raw) > 2 * MAX_RESPONSE_BYTES:
         raise ValueError("Vocabulary report exceeds its review budget")
     receipt["vocabulary_report_sha256"] = sha256(raw)
-    _save_run(database, receipt, [("vocabulary.json", raw)])
+    ledger.save(receipt, [("vocabulary.json", raw)])
 
 
-def _finish_proposal(database, root, receipt, inputs, response, version, expected_snapshot):
+def _finish_proposal(database, ledger, root, receipt, inputs, response, version, expected_snapshot):
     try:
         manifest, files = render_semantic_proposal(inputs, model=receipt["model"], response=response,
                                                    version=version, vocabulary_policy=REGISTRY)
     except VocabularyConflict as error:
         receipt.update(status="failed", failure_reason="vocabulary_conflict", error_type=type(error).__name__)
-        _save_vocabulary(database, receipt, error.diagnostic)
+        _save_vocabulary(ledger, receipt, error.diagnostic)
         return receipt
     _save_snapshot(root / "proposal", files, manifest)
     registry = json.loads(files["review.json"])["vocabulary_resolution"]
     receipt["vocabulary"] = {key: value for key, value in registry.items() if key != "repetitions"}
     if registry["repetitions"]:
-        _save_vocabulary(database, receipt, registry)
+        _save_vocabulary(ledger, receipt, registry)
     if manifest["proposal_status"] == "abstained":
         receipt.update(status="abstained", stage="complete", claim_count=0)
-        _save_run(database, receipt, [("review.json", files["review.json"])])
+        ledger.save(receipt, [("review.json", files["review.json"])])
         return receipt
     receipt.update(stage="activating", proposed_snapshot_id=manifest["semantic_snapshot_id"])
-    _save_run(database, receipt)
+    ledger.save(receipt)
     completed = {}
 
     def commit_receipt(connection, imported):
@@ -248,7 +317,7 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
                         reader_signature=getattr(ocr_reader, "signature", None))
     reading = None if plan is not None else read_source(data, source.name)
     visual = plan is None and reading["needs_transcription"]
-    with TemporaryDirectory(prefix="sr-ontology-") as scratch:
+    with TemporaryDirectory(prefix="sr-ontology-") as scratch, closing(_IngestionLedger(database)) as ledger:
         root = Path(scratch)
         inputs = request = None
         if plan is None:
@@ -266,21 +335,24 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
                 [] if plan is not None else ["Image readings and regions are unverified model candidates."] if visual else reading["warnings"]), "stages": []}
         if plan is not None:
             receipt.update(ocr_plan=plan, ocr_pages_read=0, rendered_pages=0)
-        reused = _reserve_ingestion(database, receipt, fingerprint, expected_snapshot, data)
+        reused = ledger.reserve(receipt, fingerprint, expected_snapshot, data)
         if reused is not None:
             return reused
         first_stage = "visual" if visual else "semantics"
         if request is not None:
-            _save_run(database, receipt, [(first_stage + "-request.json", canonical_json(request))])
+            ledger.save(receipt, [(first_stage + "-request.json", canonical_json(request))])
 
         def submit(stage, wire, *, saved=False):
             if not saved:
-                _save_run(database, receipt, [(stage + "-request.json", canonical_json(wire))])
+                ledger.save(receipt, [(stage + "-request.json", canonical_json(wire))])
             receipt.update(status="running", stage=stage + "_submitting")
             receipt["submitted_requests"] += 1
             record = {"stage": stage, "request_sha256": sha256(canonical_json(wire)), "status": "submitted"}
             receipt["stages"].append(record)
-            _save_run(database, receipt)
+            ledger.save(receipt)
+            # A host can replace the database with a saved copy during its call.
+            # Reopen its current path at the next checkpoint (also on failure).
+            ledger.close()
             if complete is not None:
                 result = complete(wire)
                 body = canonical_json(result)
@@ -293,24 +365,26 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
                         buffer = bytearray()
                         for chunk in reply.iter_bytes(chunk_size=65536):
                             if len(buffer) + len(chunk) > MAX_RESPONSE_BYTES:
-                                _save_run(database, receipt, [(stage + "-response.partial", bytes(buffer))])
+                                ledger.save(receipt, [(stage + "-response.partial", bytes(buffer))])
+                                ledger.close()
                                 raise ValueError("Model response exceeds 8 MiB")
                             buffer.extend(chunk)
                         body = bytes(buffer)
                         record["http_status"] = reply.status_code
-                        _save_run(database, receipt, [(stage + "-response.json", body)])
+                        ledger.save(receipt, [(stage + "-response.json", body)])
+                        ledger.close()
                         reply.raise_for_status()
                         if reply.status_code != 200:
                             raise ValueError("Unexpected model acknowledgement")
                 record.update(status="received", response_sha256=sha256(body))
                 receipt["stage"] = stage + "_validating"
-                _save_run(database, receipt)
+                ledger.save(receipt)
                 result = json.loads(body)
             if complete is not None:
-                _save_run(database, receipt, [(stage + "-response.json", body)])
+                ledger.save(receipt, [(stage + "-response.json", body)])
             record.update(status="received", response_sha256=sha256(body))
             receipt["stage"] = stage + "_validating"
-            _save_run(database, receipt)
+            ledger.save(receipt)
             return result
 
         try:
@@ -324,18 +398,21 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
                         receipt["rendered_pages"] += 1
                     if path.startswith("page-") and json.loads(raw)["method"] == "ocr":
                         receipt["ocr_pages_read"] += 1
-                    _save_run(database, receipt, [("ocr/" + path, raw)])
+                    ledger.save(receipt, [("ocr/" + path, raw)])
                 record("ocr-config.json", canonical_json(plan))
-                manifest, files = render_ocr(data, plan, ocr_reader, record=record)
+                def read_frame(frame):
+                    ledger.close()
+                    return ocr_reader(frame)
+                manifest, files = render_ocr(data, plan, read_frame, record=record)
                 receipt["warnings"] = manifest["warnings"]
-                _save_run(database, receipt, [("ocr/" + path, raw) for path, raw in files.items()
+                ledger.save(receipt, [("ocr/" + path, raw) for path, raw in files.items()
                     if path not in recorded and path != "source.bin"] + [("ocr/manifest.json", canonical_json(manifest))])
                 _save_snapshot(root / "source", files, manifest)
                 export_relation_dataset([root / "source"], root / "dataset", profile="narrative")
                 inputs = _load_dataset(root / "dataset", allow_view=False)[1]
                 request = proposal_request(inputs, model=model, version=proposal_version)
                 receipt.update(stage="prepared")
-                _save_run(database, receipt, [("semantics-request.json", canonical_json(request))])
+                ledger.save(receipt, [("semantics-request.json", canonical_json(request))])
             if not execute:
                 return receipt
             secret = api_key if api_key is not None else os.environ.get("OPENAI_API_KEY")
@@ -346,7 +423,7 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
                 inputs = _source_bundle(data, source.name, root, visual_response=result, model=model)
                 request = proposal_request(inputs, model=model, version=proposal_version)
             response = submit("semantics", request, saved=not visual)
-            return _finish_proposal(database, root, receipt, inputs, response, proposal_version, expected_snapshot)
+            return _finish_proposal(database, ledger, root, receipt, inputs, response, proposal_version, expected_snapshot)
         except httpx.HTTPStatusError as error:
             receipt.update(status="failed" if error.response.status_code < 500 else "unknown",
                 failure_reason="model_request_failed", error_type=type(error).__name__)
@@ -356,5 +433,5 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
         except Exception as error:
             receipt.update(status="unknown" if receipt["stage"].endswith("_submitting") else "failed",
                 failure_reason="ingestion_not_completed", error_type=type(error).__name__)
-        _save_run(database, receipt)
+        ledger.save(receipt)
         return receipt
