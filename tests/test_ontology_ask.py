@@ -386,6 +386,8 @@ def test_saved_term_citation_displays_axioms_and_exports_original_image(source, 
     overlay["version"] = 3
     nodes = project_relation_view(dataset, view="graph").rows()["nodes"]
     item = next(n["node_id"] for n in nodes if n["source_table"] == "items" and n["label"] == "HD 0%出資")
+    claim = overlay["claims"][0]
+    claim["evidence"] = [item]
     overlay["axioms"][1]["evidence"] = [item]
     overlay["axioms"].append({"id": "member", "kind": "instance_of", "left": NS + "Request",
                               "right": NS + "System", "evidence": [item]})
@@ -394,12 +396,14 @@ def test_saved_term_citation_displays_axioms_and_exports_original_image(source, 
     reference = {"collection": "default", "name": source.name, "snapshot_id": saved["snapshot_id"],
                  "kind": "term", "id": NS + "System"}
     no_source = {**reference, "id": NS + "Department"}
-    inspections = [inspect_ontology(db, **ref) for ref in (reference, no_source)]
+    claim_ref = {**reference, "id": claim["id"], "kind": "claim"}
+    refs = [reference, no_source, claim_ref]
+    inspections = [inspect_ontology(db, **ref) for ref in refs]
     run = tmp_path / "answer"
     run.mkdir()
     (run / "inspections.json").write_text(json.dumps(inspections))
     (run / "receipt.json").write_text(json.dumps({"version": 1, "status": "complete",
-        "answer": {"text": "Proposed class membership."}, "linked_citations": [reference, no_source]}))
+        "answer": {"text": "Proposed class membership."}, "linked_citations": refs}))
     original = source.read_bytes()
     source.unlink()
 
@@ -412,6 +416,11 @@ def test_saved_term_citation_displays_axioms_and_exports_original_image(source, 
     assert passage["location"]["page_label"] == "7"
     assert "disjoint, member" in format_ontology_answer(shown)
     assert shown["citations"][1]["passages"] == []
+    claim_passage, = shown["citations"][2]["passages"]
+    assert claim_passage == {k: v for k, v in passage.items() if k != "axiom_ids"}
+    claim_out = tmp_path / "claim-source.png"
+    read_ontology_answer(run, citation=3, database=db, source_out=claim_out)
+    assert claim_out.read_bytes() == original
     out = tmp_path / "restored.png"
     read_ontology_answer(run, citation=1, database=db, source_out=out)
     assert out.read_bytes() == original

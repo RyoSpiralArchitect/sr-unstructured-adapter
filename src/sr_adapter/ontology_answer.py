@@ -7,7 +7,11 @@ import re
 
 from .local_ontology import read_ontology_source
 from .ontology_response import citation_catalog, source_scope
+from .relation_semantics import PROFILES
 from .tables import canonical_json
+
+
+_ITEM_EVIDENCE_PROFILES = {profile for version, profile in PROFILES.items() if version >= 3}
 
 
 def _term_axiom_records(term_id, value):
@@ -46,9 +50,9 @@ def _bound_records(reference, value):
 
 
 def _passage_records(records, value):
-    # V4 paths use direct inventory items as original visual evidence for each hop.
+    # Typed overlays can cite an inventory item directly in a claim or declaration.
     return [source for source in records if source["table"] == "evidence" or (
-        source["table"] == "items" and ("axiom_ids" in source or value.get("profile") == "relation_semantics/4")
+        source["table"] == "items" and ("axiom_ids" in source or value.get("profile") in _ITEM_EVIDENCE_PROFILES)
     )]
 
 
