@@ -6,6 +6,7 @@ import pytest
 
 from sr_adapter import local_ontology as ontology
 from sr_adapter.cli import main
+from sr_adapter.ontology_tools import OntologyTools
 from sr_adapter.relation_dataset_store import export_relation_semantics
 from test_local_ontology import narrative, saved as saved_fixture  # noqa: F401
 
@@ -104,6 +105,62 @@ def test_index_receipt_does_not_verify_the_ontology_rows(saved, tmp_path):
         connection.execute("DROP TABLE sro_search_index")
     with pytest.raises(ValueError):
         ontology.search_ontology(db, query="Handle", kind="claim")
+
+
+def test_canonical_search_preserves_scope_order_and_continuation(saved, tmp_path, capsys):
+    db = tmp_path / "onto.sqlite"
+    ontology.import_ontology(saved[1], db)
+    original = db.read_bytes()
+    args = {"collection": "default", "query": "Handle", "kind": "claim"}
+    automatic = ontology.search_ontology(db, **args)
+    canonical = ontology.search_ontology(db, **args, verification="canonical")
+    assert automatic.pop("index_checked_documents") == 1
+    assert automatic["readback_verified"] is False
+    assert canonical == {**automatic, "readback_verified": True}
+    assert canonical["total"] == 2
+
+    tools = OntologyTools(db, ("default",), max_results=1)
+    first = tools.call("search_ontology", {**args, "verification": "canonical"})
+    next_search = first["next_search"]
+    assert next_search["arguments"]["verification"] == "canonical"
+    second = tools.call(next_search["name"], next_search["arguments"])
+    assert [page["hits"][0]["reference"] for page in (first, second)] == [
+        hit["reference"] for hit in canonical["hits"]
+    ]
+    assert all(page["readback_verified"] and page["total"] == 2 for page in (first, second))
+    for invalid in (True, "other", []):
+        with pytest.raises(ValueError, match="search verification"):
+            ontology.search_ontology(db, **args, verification=invalid)
+        assert tools.call("search_ontology", {**args, "verification": invalid})["error"]["code"] == "invalid_arguments"
+
+    assert main([
+        "knowledge", "ontology", "search", "Handle", "--kind", "claim",
+        "--database", str(db), "--verification", "canonical",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out) == canonical
+    assert db.read_bytes() == original
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_canonical_search_rechecks_ontology_for_zero_hits(saved, tmp_path, indexed):
+    db = tmp_path / "onto.sqlite"
+    ontology.import_ontology(saved[1], db)
+    if not indexed:
+        with closing(sqlite3.connect(db)) as connection, connection:
+            connection.execute("DELETE FROM sro_search_index")
+
+    # Keep a valid disposable index or warm cache while changing canonical rows.
+    cache = ontology._PinnedSearchCache()
+    tools = OntologyTools(db, ("default",), _pinned_cache=cache)
+    args = {"collection": "default", "query": "no matching text", "kind": "claim"}
+    before = tools.call("search_ontology", args)
+    assert before["status"] == "complete" and before["total"] == 0
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("UPDATE sro_snapshots SET overlay='{}'")
+    assert tools.call("search_ontology", args) == before
+    assert tools.call("search_ontology", {**args, "verification": "canonical"})["error"]["code"] == "ontology_unavailable"
+    with pytest.raises(ValueError):
+        ontology.search_ontology(db, **args, verification="canonical")
 
 
 def test_oversized_search_index_keeps_snapshot_searchable(saved, tmp_path, monkeypatch):

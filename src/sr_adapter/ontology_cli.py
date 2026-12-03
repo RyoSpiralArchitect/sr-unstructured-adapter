@@ -5,7 +5,7 @@ import uuid
 
 
 def add_parser(commands):
-    from .local_ontology import DEFAULT_LIST_LIMIT
+    from .local_ontology import DEFAULT_LIST_LIMIT, SEARCH_VERIFICATION_MODES
 
     parser = commands.add_parser("ontology", help="Ingest raw sources into one reusable local SQLite ontology")
     sub = parser.add_subparsers(dest="ontology_command", required=True)
@@ -38,6 +38,8 @@ def add_parser(commands):
             command.add_argument("--modality")
             command.add_argument("--limit", type=int, default=20)
             command.add_argument("--offset", type=int, default=0)
+            command.add_argument("--verification", choices=SEARCH_VERIFICATION_MODES, default="auto",
+                                 help="Use canonical to verify each selected ontology for this search")
         if name == "list":
             command.add_argument("--limit", type=int, default=DEFAULT_LIST_LIMIT)
             command.add_argument("--offset", type=int, default=0)
@@ -116,7 +118,8 @@ def handle(args):
         return build_ontology_search_index(args.database)
     if command == "search":
         return search_ontology(args.database, **{key: getattr(args, key) for key in
-            ("collection", "query", "name", "snapshot_id", "kind", "status", "modality", "limit", "offset")})
+            ("collection", "query", "name", "snapshot_id", "kind", "status", "modality", "limit", "offset",
+             "verification")})
     if command == "inspect":
         return inspect_ontology(args.database, **{key: getattr(args, key) for key in
             ("collection", "name", "snapshot_id", "kind", "id", "vocabulary_offset")})

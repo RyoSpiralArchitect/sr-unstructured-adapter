@@ -36,6 +36,7 @@ _SEARCH_INDEX_FORMAT = f"literal_casefold/1/{unidata_version}"
 _MAX_INDEX_BYTES = 8 * 1024 * 1024
 MAX_TARGET_NAMES = 50
 DEFAULT_LIST_LIMIT = 50
+SEARCH_VERIFICATION_MODES = ("auto", "canonical")
 GUIDANCE = (
     "Stored ontologies are source-bound interpretations, not verified facts. Preserve whole expressions, "
     "conditions, negation, modality, attribution, time scope, dissent and original evidence. Equal IRIs or "
@@ -479,6 +480,7 @@ class _PinnedSearchCache:
 
 def search_ontology(database, *, collection="default", query="", kind="all", name=None,
                     snapshot_id=None, status=None, modality=None, limit=20, offset=0,
+                    verification="auto",
                     _pinned_cache=None, _connect=None, _include_selected=True):
     """Literal Unicode keyword search over claims and vocabulary, without identity joins."""
     if not isinstance(query, str) or len(query) > 4096 or kind not in {"all", "claim", "term"}:
@@ -488,6 +490,10 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
         raise ValueError("Unsupported claim filter")
     if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
         raise ValueError("Use limit 1..100 and a nonnegative offset")
+    if not isinstance(verification, str) or verification not in SEARCH_VERIFICATION_MODES:
+        raise ValueError("Use auto or canonical search verification")
+    use_index = verification == "auto"
+    pinned_cache = _pinned_cache if use_index else None
     hits, selected = [], []
     total = scanned = index_checked_documents = 0
     needle = query.casefold()
@@ -499,7 +505,7 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
     terms = kind != "claim" and status is None and modality is None
     include_scope = _include_selected or name is not None
     with _reader(database, _connect=_connect) as connection:
-        indexed = _search_index_schema(connection) == _SEARCH_INDEX_SQL
+        indexed = use_index and _search_index_schema(connection) == _SEARCH_INDEX_SQL
 
         @cache
         def load_schemas():
@@ -511,11 +517,11 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
                 selected.append({"name": entry, "snapshot_id": snapshot, "active_snapshot_id": active})
             rows = _indexed_search_rows(connection, snapshot, encoded_needle) if indexed else None
             if rows is None:
-                if _pinned_cache is None:
+                if pinned_cache is None:
                     semantics, _ = _read_semantics(connection, snapshot, schemas=load_schemas())
                     rows = _search_rows(semantics, claims=claims, terms=terms)
                 else:
-                    rows = _pinned_cache.rows(connection, snapshot, load_schemas=load_schemas)
+                    rows = pinned_cache.rows(connection, snapshot, load_schemas=load_schemas)
             else:
                 index_checked_documents += 1
             for record_kind, identity, text, summary in rows:

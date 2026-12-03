@@ -6,6 +6,7 @@ from sqlite3 import Connection
 
 from .local_ontology import (
     GUIDANCE,
+    SEARCH_VERIFICATION_MODES,
     _PinnedSearchCache,
     inspect_ontology,
     list_ontologies,
@@ -54,6 +55,12 @@ class OntologyTools(RelationEvidenceTools):
             },
             "limit": {"type": "integer", "minimum": 1, "maximum": self.max_results},
             "offset": {"type": "integer", "minimum": 0},
+            "verification": {
+                "type": "string",
+                "enum": list(SEARCH_VERIFICATION_MODES),
+                "default": "auto",
+                "description": "Use canonical to verify every selected ontology in this search, including zero-hit results.",
+            },
         }
         inspect = {
             "collection": collection,
