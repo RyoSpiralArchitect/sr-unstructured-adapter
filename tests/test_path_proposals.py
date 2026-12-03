@@ -5,6 +5,7 @@ import sqlite3
 import pytest
 
 from sr_adapter.knowledge import sha256
+from sr_adapter.local_ontology import inspect_ontology_path
 from sr_adapter.ontology_ingest import _source_bundle, ingest_ontology_source, ontology_ingestion_status
 from sr_adapter.ontology_recovery import recover_ontology_ingestion
 from sr_adapter.semantic_proposals import (PATH_VERSION, TYPED_VERSION, proposal_request, proposal_schema,
@@ -93,7 +94,8 @@ def test_strict_wire_contract_for_paths_and_saved_v6():
     assert set(defs["SemanticPath"]["required"]) == {"id", "package_id", "description", "steps"}
     steps = defs["SemanticPath"]["properties"]["steps"]
     assert (steps["minItems"], steps["maxItems"]) == (2, 32)
-    assert set(defs["PathStep"]["required"]) == {"claim_id", "expression_id", "from_position", "to_position"}
+    assert set(defs["PathStep"]["required"]) == {"claim_id", "expression_id", "from_position", "to_position", "evidence"}
+    assert defs["PathStep"]["properties"]["evidence"]["maxItems"] == 1000
     for position in ("from_position", "to_position"):
         assert defs["PathStep"]["properties"][position] == {"type": "integer", "minimum": 0, "maximum": 999}
 
@@ -147,9 +149,67 @@ def test_raw_markdown_paths_survive_offline_recovery_and_archive_replay(tmp_path
     assert proposed["package_id"] == "p1"
     assert path["package_id"] == json.loads(replay["bindings.json"])["packages"]["p1"]
     assert path["steps"] == proposed["steps"] == [
-        {"claim_id": "table-claim", "expression_id": "table-edge", "from_position": 2, "to_position": 1},
-        {"claim_id": "diagram-claim", "expression_id": "diagram-edge", "from_position": 2, "to_position": 1}]
+        {"claim_id": "table-claim", "expression_id": "table-edge", "from_position": 2, "to_position": 1, "evidence": []},
+        {"claim_id": "diagram-claim", "expression_id": "diagram-edge", "from_position": 2, "to_position": 1, "evidence": []}]
+    assert review_text.count("主張の根拠を継承") == 2
     assert next(c for c in overlay["claims"] if c["id"] == "diagram-claim")["modality"] == "hypothetical"
+
+
+def test_v7_compound_claim_resolves_each_steps_own_source_aliases(tmp_path):
+    source, database = tmp_path / "route.md", tmp_path / "ontology.sqlite"
+    condition = "If A routes to B in the table, the proposed next step is for B to report to C in the diagram."
+    source.write_bytes(MARKDOWN + condition.encode() + b"\n")
+
+    def complete(wire):
+        context = json.loads(wire["input"][1]["content"][0]["text"])
+        condition_unit = next(row["id"] for row in context["records"] if row["record"].get("text") == condition)
+        payload = path_payload(wire)
+        overlay = payload["overlay"]
+        first, second = overlay["claims"]
+        steps = overlay["paths"][0]["steps"]
+        for step, claim in zip(steps, (first, second)):
+            step.update(claim_id="conditional-route", evidence=[claim["evidence"][-1]])
+        overlay["expressions"].append({"id": "conditional", "package_id": first["package_id"], "operator": "implies",
+                                       "predicate": None, "arguments": [], "operands": ["table-edge", "diagram-edge"]})
+        combined = list(dict.fromkeys([*first["evidence"], *second["evidence"], condition_unit]))
+        overlay["claims"] = [dict(second, id="conditional-route", expression_id="conditional", evidence=combined)]
+        for entry in payload["coverage"]:
+            if entry["source_id"] in combined:
+                entry.update(disposition="represented", claim_ids=["conditional-route"])
+        return response(payload)
+
+    receipt = ingest_ontology_source(source, database, proposal_version=7, adapter_id="fixture", complete=complete, execute=True)
+    assert receipt["status"] == "complete", receipt
+    assert (receipt["claim_count"], receipt["path_count"], receipt["submitted_requests"]) == (1, 1, 1)
+    with sqlite3.connect(database) as connection:
+        archive = dict(connection.execute("SELECT path, data FROM sro_files WHERE archive_id=?", (receipt["archive_id"],)))
+    bindings = json.loads(archive["bindings.json"])["records"]
+    aliases = [step["evidence"][0] for step in json.loads(archive["proposal.json"])["overlay"]["paths"][0]["steps"]]
+    step_nodes = [bindings[alias]["node_id"] for alias in aliases]
+    assert len(set(step_nodes)) == 2
+    assert [step["evidence"] for step in json.loads(archive["overlay.json"])["paths"][0]["steps"]] == [[n] for n in step_nodes]
+    review = archive["review.md"].decode()
+    for position, alias in enumerate(aliases, 1):
+        assert any(line.startswith(f"| {position} | conditional-route |") and line.endswith(f"| {alias} |")
+                   for line in review.splitlines())
+    traced = inspect_ontology_path(database, collection="default", name=source.name,
+                                   snapshot_id=receipt["snapshot_id"], path_id="route-A-C")["value"]
+    assert [[s["claim_id"], s["root_expression_id"], s["evidence_scope"], s["evidence_node_ids"]] for s in traced["steps"]] == [
+        ["conditional-route", "conditional", "step", [node]] for node in step_nodes]
+    assert [bindings[a]["record"]["text"] for a in aliases] == ["| A | B | routes |", "B[Review] -->|reports| C[Archive]"]
+
+
+@pytest.mark.parametrize("wrong", ["other_claim", "unknown_alias"])
+def test_v7_step_rejects_other_claims_source_or_unknown_alias(tmp_path, wrong):
+    inputs = _source_bundle(MARKDOWN, "route.md", tmp_path)
+    payload = path_payload(proposal_request(inputs, model="fixture", version=7))
+    overlay = payload["overlay"]
+    second_source = overlay["claims"][1]["evidence"][-1]
+    assert second_source not in overlay["claims"][0]["evidence"]
+    step = overlay["paths"][0]["steps"][0]
+    step["evidence"] = [second_source if wrong == "other_claim" else "s9999999"]
+    with pytest.raises(ValueError, match="(?i)evidence|unknown package/source alias"):
+        render_semantic_proposal(inputs, response=response(payload), model="fixture", version=7)
 
 
 def test_v7_resolver_keeps_failed_selector_and_exact_path_references(tmp_path):

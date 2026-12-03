@@ -165,7 +165,11 @@ Both selected arguments must have kind="term" values naming declared individual 
 to_position and next step's from_position must name the very same individual IRI. Keep source selectors for
 the original mentions as additional role arguments where supported. Leave paths empty when endpoints or joins
 are unsupported. Other argument kinds remain available for ordinary claims and non-endpoint roles.
-Cite original evidence for each claim, including qualifiers. Keep whole claim scopes, alternatives, direction,
+Set each step's evidence to the supplied s aliases for the original units supporting that particular hop.
+Each selected alias must appear in the enclosing claim's own evidence. List each selected alias once. In
+a compound claim, different atoms can select different rows or lines from that claim. Use evidence=[] to
+inherit all original units cited by that claim when the source supports no narrower selection. Coverage
+continues to list the enclosing claim ID for every unit it cites, including qualifiers. Keep whole claim scopes, alternatives, direction,
 attribution and uncertainty intact. Do not promote a nested or quoted atom to an independent claim.
 Where a source supplies stable identifiers (for example Mermaid node IDs), ground endpoint terms in those
 identifiers and their original lines. Equal display labels or repeated text in different records do not
@@ -558,6 +562,8 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
                         arg["value"]["node_id"] = binding["node_id"]
             for path in overlay.get("paths", []):
                 path["package_id"] = packages[path["package_id"]]
+                for step in path["steps"]:
+                    step["evidence"] = [bindings[alias]["node_id"] for alias in step["evidence"]]
             for claim in overlay["claims"]:
                 claim["package_id"] = packages[claim["package_id"]]
                 claim["evidence"] = [bindings[alias]["node_id"] for alias in claim["evidence"]]
@@ -621,8 +627,9 @@ def review_markdown(report, overlay):
     for expr in (overlay or {}).get("expressions", []):
         detail = canonical_json({k: expr[k] for k in ("predicate", "arguments", "operands")}).decode()
         lines.append("| " + " | ".join(map(escape, [expr["id"], expr["operator"], detail])) + " |")
-    if report["version"] >= TYPED_VERSION and (overlay or {}).get("axioms"):
+    if report["version"] >= TYPED_VERSION:
         unit_aliases = {entry["node_id"]: entry["source_id"] for entry in report["coverage"]}
+    if report["version"] >= TYPED_VERSION and (overlay or {}).get("axioms"):
         lines.extend(["", "## 語彙の宣言と根拠", "",
             "| 宣言 | 種類 | 左項 | 右項 | 元の資料単位 | 注記 |", "| --- | --- | --- | --- | --- | --- |"])
         for axiom in overlay["axioms"]:
@@ -633,10 +640,11 @@ def review_markdown(report, overlay):
         lines.extend(["", "## 経路の候補"])
         for path in overlay["paths"]:
             lines.extend(["", f"### {escape(path['id'])}", "", escape(path["description"]), "",
-                          "| 順番 | 主張 | 式 | 始点の引数位置（0始まり） | 終点の引数位置（0始まり） |",
-                          "| --- | --- | --- | --- | --- |"])
+                          "| 順番 | 主張 | 式 | 始点の引数位置（0始まり） | 終点の引数位置（0始まり） | この区間の根拠 |",
+                          "| --- | --- | --- | --- | --- | --- |"])
             for number, step in enumerate(path["steps"], 1):
-                values = [number, step["claim_id"], step["expression_id"], step["from_position"], step["to_position"]]
+                units = ", ".join(unit_aliases[node_id] for node_id in step["evidence"]) or "主張の根拠を継承"
+                values = [number, step["claim_id"], step["expression_id"], step["from_position"], step["to_position"], units]
                 lines.append("| " + " | ".join(map(escape, values)) + " |")
     if report["version"] in {2, OCR_VERSION, UNIVERSAL_VERSION, TYPED_VERSION, PATH_VERSION}:
         counts = report["anchor_counts"]

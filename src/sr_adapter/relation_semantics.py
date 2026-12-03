@@ -303,11 +303,14 @@ class PathStep(_Model):
     expression_id: Name
     from_position: Annotated[int, Field(ge=0, lt=1000)]
     to_position: Annotated[int, Field(ge=0, lt=1000)]
+    evidence: list[Name] = Field(default_factory=list, max_length=1000)
 
     @model_validator(mode="after")
-    def check_positions(self):
+    def check_step(self):
         if self.from_position == self.to_position:
             raise ValueError("Path endpoints must select distinct argument positions")
+        if len(set(self.evidence)) != len(self.evidence):
+            raise ValueError("Duplicate path step evidence")
         return self
 
 
@@ -380,7 +383,7 @@ class _Semantics:
         self.claims = _index(self.model.claims, lambda x: x.id)
         self.paths = _index(getattr(self.model, "paths", ()), lambda x: x.id)
         self.path_steps = {}
-        self.path_evidence = {}
+        self.claim_unit_citations = {}
         _index(self.model.axioms, lambda x: x.id)
         _index(self.model.claim_links, lambda x: x.id)
         self.roles = _index(self.model.roles, lambda x: (x.predicate, x.role))
@@ -494,6 +497,7 @@ class _Semantics:
                 for child in self.dependencies[key]:
                     scopes[child] = scopes.get(child, 0) | scopes[key]
         unit_table = "evidence" if self.source.narrative else "items"
+        claim_units = {}
         for path in self.paths.values():
             if path.package_id not in self.source.dataset.package_ids:
                 raise ValueError("Path references an unselected package")
@@ -513,16 +517,20 @@ class _Semantics:
                         raise ValueError("Path endpoints must be explicitly declared individual terms")
                 if rows and rows[-1]["to_iri"] != start.value.iri:
                     raise ValueError("Consecutive path steps must share an exact individual IRI")
-                if claim.id not in self.path_evidence:
+                if claim.id not in claim_units:
                     evidence = [node for node in claim.evidence if self.node(node)[0] == unit_table]
                     if not evidence:
                         raise ValueError("Path step requires an original evidence unit cited by its own claim")
-                    self.path_evidence[claim.id] = evidence
+                    self.claim_unit_citations[claim.id] = evidence
+                    claim_units[claim.id] = set(evidence)
+                if any(node not in claim_units[claim.id] for node in step.evidence):
+                    raise ValueError("Path step evidence must select original units directly cited by its own claim")
                 rows.append(dict(path_id=path.id, position=position, claim_id=claim.id, claim_package_id=claim.package_id,
                     root_expression_id=claim.expression_id, root_package_id=self.expressions[claim.expression_id].package_id,
                     expression_id=atom.id, expression_package_id=atom.package_id, predicate=atom.predicate,
                     from_position=step.from_position, to_position=step.to_position, from_role=start.role, to_role=end.role,
-                    from_iri=start.value.iri, to_iri=end.value.iri, status=claim.status, modality=claim.modality))
+                    from_iri=start.value.iri, to_iri=end.value.iri, status=claim.status, modality=claim.modality,
+                    evidence_scope="step" if step.evidence else "claim"))
             self.path_steps[path.id] = rows
 
     def path_trace(self, path_id):
@@ -530,7 +538,8 @@ class _Semantics:
         path = self.paths.get(path_id)
         if path is None:
             raise ValueError("Unknown semantic path")
-        steps = [dict(row, evidence_node_ids=self.path_evidence[row["claim_id"]]) for row in self.path_steps[path.id]]
+        steps = [dict(row, evidence_node_ids=list(step.evidence or self.claim_unit_citations[step.claim_id]))
+                 for row, step in zip(self.path_steps[path.id], path.steps)]
         claim_ids = {step.claim_id for step in path.steps}
         claims = [self.claims[key] for key in sorted(claim_ids)]
         scope = set()
@@ -642,6 +651,10 @@ class _Semantics:
             common = self.common(path.package_id)
             rows["paths"].append(dict(common, id=path.id, description=path.description))
             rows["path_steps"].extend(dict(common, **row) for row in self.path_steps[path.id])
+            for step_position, step in enumerate(path.steps):
+                rows["path_step_evidence"].extend(dict(common, path_id=path.id, step_position=step_position,
+                    position=i, node_id=node, source_package_id=self.node(node)[1]["package_id"])
+                    for i, node in enumerate(step.evidence))
         _bounded(rows, MAX_RESULT_BYTES)
         tables = tuple(_table(name, COMMON + " " + cols, "package_id " + keys, rows[name],
             nullable=set(nullable.split()), integers=set(integers.split()))
@@ -675,8 +688,10 @@ SCHEMAS_V3 = {**SCHEMAS_V2, "axiom_citations": (
 SCHEMAS_V4 = {**SCHEMAS_V3,
     "paths": ("id description", "id", "", ""),
     "path_steps": ("path_id position claim_id claim_package_id root_expression_id root_package_id "
-        "expression_id expression_package_id predicate from_position to_position from_role to_role from_iri to_iri status modality",
-        "path_id position", "", "position from_position to_position")}
+        "expression_id expression_package_id predicate from_position to_position from_role to_role from_iri to_iri status modality "
+        "evidence_scope", "path_id position", "", "position from_position to_position"),
+    "path_step_evidence": ("path_id step_position position node_id source_package_id",
+        "path_id step_position position", "", "step_position position")}
 
 
 def project_relation_semantics(source, overlay):

@@ -182,7 +182,10 @@ class OntologyTools(RelationEvidenceTools):
                 result = inspect_ontology_path(
                     self.database, _include_evidence=False, _connect=self._connect, _load_semantics=_load_semantics, **arguments
                 )
-                result["inspect"] = [{"name": "inspect_ontology", "arguments": ref} for ref in result["references"]]
+                # The ordered references retain repeated visits. Inspect each distinct
+                # claim only once, even when several atoms belong to the same claim.
+                unique = {ref["id"]: ref for ref in result["references"]}
+                result["inspect"] = [{"name": "inspect_ontology", "arguments": ref} for ref in unique.values()]
             elif name == "list_ontologies":
                 result = list_ontologies(
                     self.database,

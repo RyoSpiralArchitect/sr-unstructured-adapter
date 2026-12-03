@@ -635,8 +635,13 @@ def inspect_ontology_path(database, *, collection, name, snapshot_id, path_id,
             path = semantics.paths.get(path_id)
             if path is None:
                 raise ValueError("Unknown semantic path")
+            steps = []
+            for declaration, row in zip(path.steps, semantics.path_steps[path.id]):
+                # Pointers let the model find each selected unit after a budgeted
+                # claim inspection. Whole-claim citations already live on the claim.
+                steps.append({**row, "evidence_node_ids": list(declaration.evidence)} if declaration.evidence else row)
             value = {**semantics.common(path.package_id), "profile": semantics.profile, "path_id": path.id,
-                     "description": path.description, "steps": semantics.path_steps[path.id],
+                     "description": path.description, "steps": steps,
                      "scope_included": False, "evidence_included": False}
         scope = {"collection": collection, "name": name, "snapshot_id": snapshot}
         references = [{**scope, "kind": "claim", "id": step["claim_id"]} for step in value["steps"]]

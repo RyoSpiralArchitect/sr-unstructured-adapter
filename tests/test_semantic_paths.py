@@ -1,9 +1,12 @@
 """A declared traversal keeps each hop tied to its own evidence and expression scope."""
 from copy import deepcopy
+import sqlite3
 
 import pytest
 
-from sr_adapter.relation_dataset_store import load_relation_dataset
+from sr_adapter.relation_dataset_store import (
+    export_relation_dataset, export_relation_semantics, load_relation_dataset, write_dataset_sqlite,
+)
 from sr_adapter.relation_semantics import SemanticOverlayV4, _Semantics, normalize_overlay, trace_semantic_claim
 from sr_adapter.relation_views import project_relation_view
 from test_relation_semantics import narrative as narrative, source as source, two_documents as two_documents, visual as visual
@@ -78,6 +81,7 @@ def test_ordered_path_selects_nested_and_reverse_arguments_with_direct_evidence(
     assert len(trace["argument_anchors"]) == 1
     first, second = overlay["claims"]
     assert [s["evidence_node_ids"] for s in trace["steps"]] == [first["evidence"][1:], second["evidence"]]
+    assert [s["evidence_scope"] for s in trace["steps"]] == ["claim", "claim"]
     catalog = {r["node_id"]: r for r in trace["source_records"]}
     assert len(catalog) == len(trace["source_records"]) == 3
     assert catalog[first["evidence"][0]]["table"] == "relations"
@@ -91,6 +95,7 @@ def test_ordered_path_selects_nested_and_reverse_arguments_with_direct_evidence(
         assert trace["source_context"]["images"] == dataset.rows()["images"]
     rows = semantics.project().rows()
     assert len(rows["claims"]) == len(rows["path_steps"]) == 2 and len(rows["paths"]) == 1
+    assert rows["path_step_evidence"] == []
     assert sorted(rows["path_steps"], key=lambda s: s["position"]) == [
         {**semantics.common(dataset.package_ids[0]), **{k: v for k, v in step.items() if k != "evidence_node_ids"}}
         for step in trace["steps"]]
@@ -99,13 +104,19 @@ def test_ordered_path_selects_nested_and_reverse_arguments_with_direct_evidence(
 
 def test_paths_have_one_owner_and_independent_claim_and_atom_packages(two_documents):
     overlay = path_declaration(two_documents)
+    owner, other = two_documents.package_ids
+    graph_nodes = project_relation_view(two_documents, view="graph").rows()["nodes"]
+    cited = next(node["node_id"] for node in graph_nodes if node["source_table"] == "evidence" and node["package_id"] == other)
+    overlay["claims"][0]["evidence"].append(cited)
+    overlay["paths"][0]["steps"][0]["evidence"] = [cited]
     semantics = _Semantics(two_documents, overlay)
     rows = semantics.project().rows()
-    owner, other = two_documents.package_ids
     assert [r["package_id"] for r in rows["paths"]] == [owner]
     assert [(r["package_id"], r["claim_package_id"], r["root_package_id"], r["expression_package_id"])
             for r in sorted(rows["path_steps"], key=lambda r: r["position"])] == [
         (owner, other, owner, other), (owner, owner, other, owner)]
+    assert [(r["package_id"], r["source_package_id"], r["node_id"]) for r in rows["path_step_evidence"]] == [
+        (owner, other, cited)]
 
 
 def test_repeated_hops_and_closed_paths_preserve_order_without_duplicating_scope(path_case):
@@ -128,6 +139,57 @@ def test_repeated_hops_and_closed_paths_preserve_order_without_duplicating_scope
     assert _Semantics(dataset, overlay).overlay_id != semantics.overlay_id
     with pytest.raises(ValueError, match="Unknown semantic path"):
         semantics.path_trace("missing")
+
+
+def test_distinct_evidence_per_atom_of_one_claim_roundtrips_to_sqlite(path_case, narrative, tmp_path):
+    dataset, overlay = path_case
+    owner = dataset.package_ids[0]
+    nodes = project_relation_view(dataset, view="graph").rows()["nodes"]
+    a, b, c = [node["node_id"] for node in nodes if node["source_table"] == "evidence"][:3]
+    overlay["expressions"].append(dict(id="combined", package_id=owner, operator="and", operands=["negative", "quote"]))
+    claim, other = overlay["claims"]
+    claim.update(expression_id="combined", evidence=[a, b, c, other["evidence"][0]])
+    steps = overlay["paths"][0]["steps"]
+    steps[0].update(evidence=[c, a])
+    steps[1].update(claim_id=claim["id"], evidence=[b])
+    steps.append(dict(steps[1], from_position=0, to_position=1, evidence=[]))
+
+    semantics = _Semantics(dataset, overlay)
+    trace = semantics.path_trace("p")
+    assert trace["claims"] == [semantics.claims[claim["id"]].model_dump()]
+    assert [s["expression_id"] for s in trace["steps"]] == ["a-b", "c-b", "c-b"]
+    assert [s["evidence_scope"] for s in trace["steps"]] == ["step", "step", "claim"]
+    assert [s["evidence_node_ids"] for s in trace["steps"]] == [[c, a], [b], claim["evidence"]]
+    assert all(s["root_expression_id"] == "combined" and s["status"] == "denied" for s in trace["steps"])
+    export_relation_dataset([narrative], tmp_path / "source", profile="narrative")
+    export_relation_semantics(tmp_path / "source", tmp_path / "bundle", overlay=overlay)
+    db = tmp_path / "tables.db"
+    receipt = write_dataset_sqlite(tmp_path / "bundle", db)
+    assert write_dataset_sqlite(tmp_path / "bundle", db)["inserted_rows"] == 0
+    with sqlite3.connect(db) as connection:
+        steps_table = receipt["tables"]["path_steps"]["name"]
+        assert connection.execute(f'SELECT evidence_scope FROM "{steps_table}" ORDER BY position').fetchall() == [
+            ("step",), ("step",), ("claim",)]
+        evidence_table = receipt["tables"]["path_step_evidence"]["name"]
+        assert connection.execute(
+            f'SELECT step_position, position, node_id, source_package_id FROM "{evidence_table}" '
+            'ORDER BY step_position, position'
+        ).fetchall() == [(0, 0, c, owner), (0, 1, a, owner), (1, 0, b, owner)]
+    steps[0]["evidence"].reverse()
+    assert _Semantics(dataset, overlay).overlay_id != semantics.overlay_id
+
+
+@pytest.mark.parametrize("change", ["duplicate", "metadata", "other_claim", "absent", "oversized"])
+def test_step_evidence_requires_unique_units_from_that_claim(path_case, change):
+    dataset, overlay = path_case
+    first, second = overlay["claims"]
+    metadata, cited = first["evidence"]
+    overlay["paths"][0]["steps"][0]["evidence"] = {
+        "duplicate": [cited, cited], "metadata": [metadata], "other_claim": second["evidence"][:1],
+        "absent": ["missing"], "oversized": [cited] * 1001,
+    }[change]
+    with pytest.raises(ValueError):
+        _Semantics(dataset, overlay)
 
 
 @pytest.mark.parametrize("change", [

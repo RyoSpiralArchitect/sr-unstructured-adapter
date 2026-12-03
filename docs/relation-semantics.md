@@ -88,7 +88,7 @@ The overlay includes `source_snapshot_id`, `author`, `description`, and these li
 | `roles` | Optional relation signatures: named roles, min/max occurrences, and permitted value kinds. Once a relation has a signature, its undeclared roles are rejected. |
 | `expressions` | Atoms have a declared relation and ordered, named arguments. Logical operators take expression IDs: `and`, `or`, `not`, `implies`, plus binary `xor` and `iff` in version 3. |
 | `claims` | A stance on a **whole expression**: status, modality, basis, attribution, free-text context, optional validity interval and ordered source citations. |
-| `paths` (v4) | Ordered steps across explicitly shared individual IRIs. Each step selects two arguments in an atom belonging to a cited claim. |
+| `paths` (v4) | Ordered steps across explicitly shared individual IRIs. Each step selects two arguments in an atom belonging to a cited claim and can select the original evidence units for that atom. |
 | `claim_links` | Explicit `supports / challenges / alternative_to / derived_from / qualifies` annotations between claims, with a note. They record the author's relation, not a proof or automatically detected conflict. |
 
 Terms and all declarations are authored under the overlay's author/description;
@@ -111,7 +111,8 @@ inserted as an additional claim.
  "description": "Routing and operations",
  "steps": [
    {"claim_id": "table-claim", "expression_id": "routes", "from_position": 0, "to_position": 1},
-   {"claim_id": "diagram-claim", "expression_id": "operates", "from_position": 1, "to_position": 0}
+   {"claim_id": "diagram-claim", "expression_id": "operates", "from_position": 1, "to_position": 0,
+    "evidence": ["<diagram edge source node>"]}
  ]}
 ```
 
@@ -119,9 +120,13 @@ Positions are zero-based indices in the atom's ordered arguments. In this
 example `operates(Ops, Queue)` is traversed from Queue to Ops. Both endpoints
 must be declared individuals in the overlay. Adjacent endpoints must have the
 same IRI and each step's claim must cite an original evidence unit or visual
-item. Paths can revisit nodes and traverse nested expressions. A path has
+item. If a single claim covers several atoms, each step can select an ordered
+subset of that claim's directly cited original units using `evidence`. The
+trace labels that scope `step`. An empty selection uses the claim's direct
+original units and reports `claim`. Third-party claims and derived metadata
+cannot supply step evidence. Paths can revisit nodes and traverse nested expressions. A path has
 2–32 steps, and an overlay can declare up to 500 paths. SQL tables
-`paths` and `path_steps` retain their order and roles. The local inspection
+`paths`, `path_steps` and `path_step_evidence` retain the order, roles and explicit source selections. The local inspection
 API returns the selected claims, expression scopes, source records and pinned
 references. [SQLite path inspection](local-ontology.md#inspect-an-evidence-path)
 

@@ -193,7 +193,9 @@ Use a snapshot and claim ID returned by search, then a path ID from the claim's
 `value.paths`. Searching a path ID or description also finds its participating
 claims. An endpoint term inspection lists paths that traverse that term.
 `inspect-path` returns the steps in order with their argument roles, individual
-IRIs, enclosing expressions and evidence. `value.source_representations` maps
+IRIs, enclosing expressions and evidence. For a compound claim, inspect
+`evidence_scope` and `evidence_node_ids` on each step to see which original
+units apply there. The whole claim and its citations remain available. `value.source_representations` maps
 recognized source records to their table or diagram structure. Additional
 header, separator and node-label records live in `representation_source_records`
 when they are outside the cited evidence. A question agent
