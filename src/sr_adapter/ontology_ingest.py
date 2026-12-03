@@ -21,8 +21,8 @@ from .narrative import NarrativeOntology, render_narrative, save_narrative
 from .proposal_vocabulary import REGISTRY, STRICT, VocabularyConflict
 from .relation_dataset_store import _hashes, _load_dataset, _save_snapshot, export_relation_dataset
 from .relation_sources import read_source
-from .semantic_proposals import (INSTRUCTIONS_V2, MAX_RESPONSE_BYTES, OCR_VERSION, STRUCTURAL_VERSION, UNIVERSAL_VERSION, ProposalConfig,
-    proposal_instructions, proposal_request, proposal_schema, render_semantic_proposal)
+from .semantic_proposals import (INSTRUCTIONS_V2, MAX_RESPONSE_BYTES, OCR_VERSION, RAW_PROPOSAL_VERSIONS, STRUCTURAL_VERSION,
+    UNIVERSAL_VERSION, ProposalConfig, proposal_instructions, proposal_request, proposal_schema, render_semantic_proposal)
 from .tables import canonical_json
 from .visual_relations import INVENTORY_VERSION, project_visual, visual_request
 
@@ -178,10 +178,10 @@ def _request_key(source_name, source_hash, provider, model, first_request, plan,
     # previously accepted strict proposal already satisfied registry uniqueness.
     # Omitting the version retains the historical v3 native/v4 OCR identity.
     version = (OCR_VERSION if plan is not None else STRUCTURAL_VERSION) if proposal_version is None else proposal_version
-    if type(version) is not int or version not in (STRUCTURAL_VERSION, OCR_VERSION, UNIVERSAL_VERSION):
-        raise ValueError("Raw ingestion requires proposal version 3, 4 or 5")
+    if type(version) is not int or version not in RAW_PROPOSAL_VERSIONS:
+        raise ValueError("Raw ingestion requires proposal version 3, 4, 5 or 6")
     if plan is not None and version < OCR_VERSION:
-        raise ValueError("OCR ingestion requires proposal version 4 or 5")
+        raise ValueError("OCR ingestion requires proposal version 4, 5 or 6")
     if plan is None:
         fields = {"version": 1, "source_name": source_name, "source_sha256": source_hash,
             "provider": provider, "request": first_request, "proposal_instructions": INSTRUCTIONS_V2,
@@ -246,6 +246,8 @@ def _finish_proposal(database, ledger, root, receipt, inputs, response, version,
         _save_vocabulary(ledger, receipt, error.diagnostic)
         return receipt
     _save_snapshot(root / "proposal", files, manifest)
+    if "axiom_count" in manifest:
+        receipt["axiom_count"] = manifest["axiom_count"]
     registry = json.loads(files["review.json"])["vocabulary_resolution"]
     receipt["vocabulary"] = {key: value for key, value in registry.items() if key != "repetitions"}
     if registry["repetitions"]:
@@ -282,14 +284,14 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
     The injected callable receives one Responses-shaped request and returns one
     complete normalized response. Host code owns that adapter and its credentials.
     Default transport uses OpenAI; retrieval tools never invoke this function.
-    Protocol v5 is common to all formats; v3/v4 remain available for exact replay
-    and reuse of older generation identities. OCR requires v4 or v5.
+    All formats default to protocol v5. Select v6 to propose membership declarations
+    and binary xor/iff expressions. OCR supports v4 and later.
     """
     source = Path(source)
-    if type(proposal_version) is not int or proposal_version not in (STRUCTURAL_VERSION, OCR_VERSION, UNIVERSAL_VERSION):
-        raise ValueError("Raw ingestion requires proposal version 3, 4 or 5")
+    if type(proposal_version) is not int or proposal_version not in RAW_PROPOSAL_VERSIONS:
+        raise ValueError("Raw ingestion requires proposal version 3, 4, 5 or 6")
     if ocr is not None and proposal_version < OCR_VERSION:
-        raise ValueError("OCR ingestion requires proposal version 4 or 5")
+        raise ValueError("OCR ingestion requires proposal version 4, 5 or 6")
     if complete is not None and (not callable(complete) or not isinstance(adapter_id, str) or not adapter_id.strip()):
         raise ValueError("A host model callable requires a stable adapter_id for replay and reuse")
     if complete is None and adapter_id is not None:

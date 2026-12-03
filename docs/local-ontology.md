@@ -35,6 +35,14 @@ source, model, adapter and protocol are already active, ingestion verifies the S
 snapshot and returns `already_active` with `submitted_requests_this_call: 0`.
 The original receipt retains its historical `submitted_requests` count.
 
+For a source with class memberships or rules involving exclusive choice or
+equivalence, add `--proposal-version 6` to the ingest command. The default stays
+at version 5. With version 6, `search 'instance_of' --kind term` discovers
+class memberships and `search 'xor' --kind claim` discovers claims whose
+expression uses an exclusive choice. Both commands use the same `--database`
+option as above. Inspect a returned term to recover the cited declaration and
+its original passage. [Version 3 storage example](relation-semantics.md#sourced-class-membership-and-compound-rules-version-3)
+
 Use `--collection project-a` to group documents and `--name policy` for a stable
 document name. Different entries can hold different source formats and ontologies.
 To replace an entry, supply `--expected-snapshot <current-version>` from `list`.

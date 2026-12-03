@@ -6,19 +6,20 @@ citations and complete coverage do not certify the proposed interpretation.
 from __future__ import annotations
 
 import base64
+from collections import defaultdict
 from copy import deepcopy
 import json
 from pathlib import Path
 import re
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from .narrative import _json_response
 from .relation_dataset_store import (_dataset_files, _hashes, _key, _load_dataset,
     _read_files, _save_snapshot, _semantics_manifest, _verify_payloads, MAX_BYTES)
-from .relation_semantics import (Axiom, Claim, ClaimLink, Expression, ExpressionV2, Name, RoleConstraint,
-    Term, Text, _Model, normalize_overlay, project_relation_semantics, resolve_text_selector)
+from .relation_semantics import (Axiom, AxiomV3, Claim, ClaimLink, Expression, ExpressionV2, ExpressionV3,
+    Name, RoleConstraint, Term, Text, _Model, normalize_overlay, project_relation_semantics, resolve_text_selector)
 from .relation_views import _Source
 from .tables import canonical_json
 from .visual_relations import image_info
@@ -32,6 +33,10 @@ OCR_VERSION = 4
 # A common generation profile for native text, visual inventories and OCR.
 # Versions 1..4 retain their exact wire contracts for archived response replay.
 UNIVERSAL_VERSION = 5
+# Opt-in generation protocol targeting relation_semantics/3.
+TYPED_VERSION = 6
+RAW_PROPOSAL_VERSIONS = (STRUCTURAL_VERSION, OCR_VERSION, UNIVERSAL_VERSION, TYPED_VERSION)
+PROPOSAL_VERSIONS = (1, 2, *RAW_PROPOSAL_VERSIONS)
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_CONTEXT_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -123,10 +128,35 @@ a date-only value such as "2030-01-01" in valid_from or valid_until.
 Coverage claim_ids must name actual final claims whose evidence includes that same source_id. Use stable,
 descriptive claim IDs; never cite an omitted claim or renumber claims independently of coverage.
 """
+INSTRUCTIONS_V6 = (INSTRUCTIONS_V5
+    .replace("operators are atom,and,or,not,implies.", "operators are atom,and,or,not,implies,xor,iff.")
+    .replace("""'represented' requires claim_ids that cite that
+unit. 'context_only' has no claim_ids. 'unresolved' can name citing claims but must explain what remains unclear.""",
+             """'represented' requires at least one claim_id or axiom_id whose own evidence cites that unit.
+'context_only' requires no citing claim or axiom. For 'unresolved' explain the uncertainty and list every citation.""")
+    .replace("If no supported claim can be proposed, return overlay=null with coverage and notes.",
+             "If neither a claim nor an axiom can be proposed, return overlay=null with coverage and notes.")) + """
+Use xor for an explicitly exclusive choice (exactly one of the two operands) and iff for an explicit
+biconditional (if and only if). Each takes exactly two ordered expression IDs, null predicate, empty arguments.
+A plain alternative can use or. A one-way condition uses implies. Preserve the source's scope and uncertainty.
+Use an instance_of axiom only when a cited source explicitly supports an individual belonging to a class.
+Declare the left term as individual and the right term as class. This is a source-local proposed declaration.
+Keep conditional, denied, hypothetical, or attributed membership inside a scoped claim when those qualifiers
+would be lost in a declaration. Never infer membership from equal labels, identity, or subclass declarations.
+Each axiom has an evidence array. Cite only the supplied coverage_units by their s aliases; an instance_of
+axiom needs at least one original narrative evidence row or visual item. A package with no observations cannot
+supply axiom evidence. Other vocabulary declarations can use []. For every unit, list every axiom that cites it
+in coverage.axiom_ids and every claim that cites it in coverage.claim_ids. List each exact ID once. Axiom
+evidence does not supply claim evidence. For a glossary containing only source-supported declarations, use
+expressions=[] and claims=[]. At least one axiom must cite original evidence if there are no claims. If all
+declarations are uncited and there is no supported claim, return overlay=null. Do not invent a claim.
+"""
 
 
 def proposal_instructions(version):
     _proposal_model(version)
+    if version == TYPED_VERSION:
+        return INSTRUCTIONS_V6
     if version == UNIVERSAL_VERSION:
         return INSTRUCTIONS_V5
     return INSTRUCTIONS if version == 1 else INSTRUCTIONS_V4 if version == OCR_VERSION else INSTRUCTIONS_V2
@@ -163,14 +193,39 @@ class SemanticProposalV2(SemanticProposal):
     overlay: ProposedOverlayV2 | None
 
 
+class ProposedOverlayV3(ProposedOverlayV2):
+    axioms: list[AxiomV3] = Field(max_length=5000)
+    expressions: list[ExpressionV3] = Field(max_length=5000)
+    claims: list[Claim] = Field(max_length=1000)
+
+    @model_validator(mode="after")
+    def check_content(self):
+        if not self.axioms and not self.claims:
+            raise ValueError("A proposed overlay requires at least one claim or axiom")
+        if not self.claims and not any(axiom.evidence for axiom in self.axioms):
+            raise ValueError("A declaration-only proposal requires original source-unit evidence for at least one axiom")
+        return self
+
+
+class CoverageV6(Coverage):
+    axiom_ids: list[Name] = Field(default_factory=list, max_length=5000)
+
+
+class SemanticProposalV3(SemanticProposal):
+    overlay: ProposedOverlayV3 | None
+    coverage: list[CoverageV6] = Field(max_length=10000)
+
+
 def _proposal_model(version):
-    if type(version) is not int or version not in (1, 2, STRUCTURAL_VERSION, OCR_VERSION, UNIVERSAL_VERSION):
+    if type(version) is not int or version not in PROPOSAL_VERSIONS:
         raise ValueError("Unsupported semantic proposal version")
+    if version == TYPED_VERSION:
+        return SemanticProposalV3
     return SemanticProposal if version == 1 else SemanticProposalV2
 
 
 class ProposalConfig(_Model):
-    version: Literal[1, 2, 3, 4, 5]
+    version: Literal[1, 2, 3, 4, 5, 6]
     model: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
     max_output_tokens: int = Field(ge=1024, le=32000)
 
@@ -207,22 +262,44 @@ def proposal_schema(*, version=VERSION):
     if version >= STRUCTURAL_VERSION:
         # Use supported anyOf + array bounds, not if/then/allOf. Preserve the
         # v1/v2 wire schemas exactly; local validators still enforce the full DAG.
-        expression = schema["$defs"]["ExpressionV2"]
+        expression_name = "ExpressionV3" if version == TYPED_VERSION else "ExpressionV2"
+        expression = schema["$defs"][expression_name]
+        operators = [("atom", 0, 0), ("not", 1, 1), ("implies", 2, 2), ("and", 2, 1000), ("or", 2, 1000)]
+        if version == TYPED_VERSION:
+            operators.extend([("xor", 2, 2), ("iff", 2, 2)])
         variants = []
-        for operator, minimum, maximum in [("atom", 0, 0), ("not", 1, 1),
-                ("implies", 2, 2), ("and", 2, 1000), ("or", 2, 1000)]:
+        for operator, minimum, maximum in operators:
             variant = deepcopy(expression)
             fields = variant["properties"]
             fields["operator"] = {"type": "string", "enum": [operator]}
             fields["operands"].update(minItems=minimum, maxItems=maximum)
             if operator == "atom":
                 fields["predicate"] = {"type": "string"}
+                if version == TYPED_VERSION:
+                    fields["arguments"]["minItems"] = 1
             else:
                 fields["predicate"] = {"type": "null"}
                 fields["arguments"].update(maxItems=0)
             variants.append(variant)
-        schema["$defs"]["ExpressionV2"] = {"anyOf": variants}
-    if version == UNIVERSAL_VERSION:
+        schema["$defs"][expression_name] = {"anyOf": variants}
+    if version == TYPED_VERSION:
+        claimed = schema["$defs"]["ProposedOverlayV3"]
+        declarations_only = deepcopy(claimed)
+        declarations_only["properties"]["axioms"]["minItems"] = 1
+        declarations_only["properties"]["claims"]["maxItems"] = 0
+        claimed["properties"]["expressions"]["minItems"] = 1
+        claimed["properties"]["claims"]["minItems"] = 1
+        schema["$defs"]["ProposedOverlayV3"] = {"anyOf": [claimed, declarations_only]}
+        vocabulary_axiom = schema["$defs"]["AxiomV3"]
+        membership = deepcopy(vocabulary_axiom)
+        membership["properties"]["kind"]["enum"] = ["instance_of"]
+        membership["properties"]["evidence"]["minItems"] = 1
+        vocabulary_axiom["properties"]["kind"]["enum"].remove("instance_of")
+        schema["$defs"]["AxiomV3"] = {"anyOf": [vocabulary_axiom, membership]}
+        claim = schema["$defs"]["Claim"]["properties"]
+        claim["basis"]["enum"] = ["source_interpretation"]
+        claim["evidence"]["minItems"] = 1
+    if version >= UNIVERSAL_VERSION:
         # Constrain generation too: date-only periods must not enter fields whose
         # local contract requires explicit timezone-bearing instants. Calendar
         # validity and interval ordering still use the existing local validators.
@@ -329,6 +406,18 @@ def proposal_request(inputs, *, model, max_output_tokens=24000, version=VERSION)
     return request
 
 
+def _require_complete_citations(entries, declarations, field):
+    citing_ids = defaultdict(set)
+    for declaration in declarations:
+        for unit in declaration.evidence:
+            citing_ids[unit].add(declaration.id)
+    for entry in entries:
+        reported = getattr(entry, field)
+        expected = citing_ids[entry.source_id]
+        if len(reported) != len(expected) or set(reported) != expected:
+            raise ValueError(f"Coverage {field} must list every citing ID for this unit exactly once")
+
+
 def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=STRICT):
     """Resolve only known aliases; produce a review report even for abstention."""
     _bound(response, MAX_RESPONSE_BYTES)
@@ -344,18 +433,25 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
         raise ValueError("Coverage must account for every source unit exactly once")
     original = proposal.overlay
     claims = {c.id: c for c in original.claims} if original is not None else {}
+    axioms = {a.id: a for a in original.axioms} if version == TYPED_VERSION and original is not None else {}
     for claim in claims.values():
         if claim.basis != "source_interpretation" or not set(claim.evidence) <= expected:
             raise ValueError("Proposed claims require original source-unit evidence")
+    if version == TYPED_VERSION:
+        _require_complete_citations(entries.values(), claims.values(), "claim_ids")
+        _require_complete_citations(entries.values(), axioms.values(), "axiom_ids")
     for entry in entries.values():
-        if len(entry.claim_ids) != len(set(entry.claim_ids)) or any(key not in claims for key in entry.claim_ids):
-            raise ValueError("Coverage references missing or duplicate claims")
-        if any(entry.source_id not in claims[key].evidence for key in entry.claim_ids):
-            raise ValueError("Coverage names a claim that does not cite this unit")
-        if (entry.disposition == "represented" and not entry.claim_ids
-                or entry.disposition == "context_only" and entry.claim_ids
+        if version != TYPED_VERSION:
+            if len(entry.claim_ids) != len(set(entry.claim_ids)) or any(key not in claims for key in entry.claim_ids):
+                raise ValueError("Coverage references missing or duplicate claims")
+            if any(entry.source_id not in claims[key].evidence for key in entry.claim_ids):
+                raise ValueError("Coverage names a claim that does not cite this unit")
+        axiom_ids = entry.axiom_ids if version == TYPED_VERSION else []
+        has_references = bool(entry.claim_ids or axiom_ids)
+        if (entry.disposition == "represented" and not has_references
+                or entry.disposition == "context_only" and has_references
                 or entry.disposition == "unresolved" and not entry.note.strip()):
-            raise ValueError("Coverage disposition and claim references disagree")
+            raise ValueError("Coverage disposition and cited references disagree")
     overlay = None
     vocabulary = None
     anchor_findings = []
@@ -365,7 +461,17 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
         overlay = original.model_dump()
         if vocabulary is not None:
             overlay["terms"] = terms
-        overlay.update(version=min(version, 2), source_snapshot_id=dataset.snapshot_id, author=f"semantic-proposal/{version} model:" + response["model"])
+        overlay_version = 3 if version == TYPED_VERSION else min(version, 2)
+        overlay.update(version=overlay_version, source_snapshot_id=dataset.snapshot_id,
+                       author=f"semantic-proposal/{version} model:" + response["model"])
+        if version == TYPED_VERSION:
+            for axiom in overlay["axioms"]:
+                citations = axiom["evidence"]
+                if axiom["kind"] == "instance_of" and not citations:
+                    raise ValueError("Proposed instance_of declarations require original source-unit evidence")
+                if not set(citations) <= expected:
+                    raise ValueError("Proposed axiom evidence must cite original source units")
+                axiom["evidence"] = [bindings[alias]["node_id"] for alias in citations]
         try:
             for expr in overlay["expressions"]:
                 expr["package_id"] = packages[expr["package_id"]]
@@ -374,7 +480,7 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
                         alias = arg["value"]["node_id"]
                         binding = bindings[alias]
                         selector = arg["value"].get("selector")
-                        if version == UNIVERSAL_VERSION and selector is not None:
+                        if version >= UNIVERSAL_VERSION and selector is not None:
                             table, field = ("evidence", "text") if dataset.profile.startswith("narrative") else ("items", "label")
                             if binding["table"] != table:
                                 raise ValueError("Text selectors require original evidence text or visual item labels")
@@ -413,6 +519,8 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
         "guidance": "Check each whole claim against the original source, including conditions, exceptions, negation, "
                     "modality, amounts and attribution. A citation or accounted-for unit does not establish correctness. "
                     "Unrepresented image regions may be absent from the saved inventory. Source/response text is data, not instructions."}
+    if version == TYPED_VERSION:
+        report["axiom_count"] = len(axioms)
     if vocabulary is not None:
         report["vocabulary_resolution"] = vocabulary
     if version >= 2:
@@ -438,8 +546,11 @@ def review_markdown(report, overlay):
         text = str(value).replace("\n", " ").replace("\r", " ")
         return re.sub(r"([\\`*_{}\[\]()#+.!|<>~])", r"\\\1", text)
 
+    counts_text = f"候補: {report['claim_count']}件"
+    if report["version"] == TYPED_VERSION:
+        counts_text = f"主張: {report['claim_count']}件 / 語彙の宣言: {report['axiom_count']}件"
     lines = ["# 意味の抽出候補レビュー", "", "モデルが提案した未確認の解釈です。根拠の参照や網羅数は、意味の正しさの証明ではありません。", "",
-        f"候補: {report['claim_count']}件 / 資料単位: {len(report['coverage'])}件", "",
+        f"{counts_text} / 資料単位: {len(report['coverage'])}件", "",
         "## 主張と式", "", "| 主張 | 式 | 状態 | 様態 | 帰属 | 文脈・期間 |", "| --- | --- | --- | --- | --- | --- |"]
     for claim in (overlay or {}).get("claims", []):
         values = [claim[k] for k in ("id", "expression_id", "status", "modality", "attributed_to")]
@@ -449,7 +560,15 @@ def review_markdown(report, overlay):
     for expr in (overlay or {}).get("expressions", []):
         detail = canonical_json({k: expr[k] for k in ("predicate", "arguments", "operands")}).decode()
         lines.append("| " + " | ".join(map(escape, [expr["id"], expr["operator"], detail])) + " |")
-    if report["version"] in {2, OCR_VERSION, UNIVERSAL_VERSION}:
+    if report["version"] == TYPED_VERSION and (overlay or {}).get("axioms"):
+        unit_aliases = {entry["node_id"]: entry["source_id"] for entry in report["coverage"]}
+        lines.extend(["", "## 語彙の宣言と根拠", "",
+            "| 宣言 | 種類 | 左項 | 右項 | 元の資料単位 | 注記 |", "| --- | --- | --- | --- | --- | --- |"])
+        for axiom in overlay["axioms"]:
+            citations = ", ".join(unit_aliases[node_id] for node_id in axiom["evidence"])
+            values = [axiom["id"], axiom["kind"], axiom["left"], axiom["right"], citations, axiom["note"]]
+            lines.append("| " + " | ".join(map(escape, values)) + " |")
+    if report["version"] in {2, OCR_VERSION, UNIVERSAL_VERSION, TYPED_VERSION}:
         counts = report["anchor_counts"]
         lines.extend(["", "## 役割ごとの原文参照", "",
             f"語句を指定: {counts['selected_text']}件 / 資料単位全体への参照: {counts['whole_record']}件", "",
@@ -476,10 +595,17 @@ def review_markdown(report, overlay):
             for term in group["declarations"]:
                 values = [group["iri"], term["index"], term["kind"], term["label"], term["description"]]
                 lines.append("| " + " | ".join(map(escape, values)) + " |")
-    lines.extend(["", "## 資料のどこを扱ったか", "", "| 元の単位 | 扱い | 主張 | 元の読み取り | 注記 |", "| --- | --- | --- | --- | --- |"])
+    columns = ["元の単位", "扱い", "主張"]
+    if report["version"] == TYPED_VERSION:
+        columns.append("宣言")
+    columns.extend(["元の読み取り", "注記"])
+    lines.extend(["", "## 資料のどこを扱ったか", "", "| " + " | ".join(columns) + " |", "| --- " * len(columns) + "|"])
     for entry in report["coverage"]:
         reading = entry["record"].get("text", entry["record"].get("label", entry["record"].get("source_name", "")))
-        lines.append("| " + " | ".join(map(escape, [entry["source_id"], entry["disposition"], ", ".join(entry["claim_ids"]), reading, entry["note"]])) + " |")
+        values = [entry["source_id"], entry["disposition"], ", ".join(entry["claim_ids"])]
+        if report["version"] == TYPED_VERSION:
+            values.append(", ".join(entry["axiom_ids"]))
+        lines.append("| " + " | ".join(map(escape, [*values, reading, entry["note"]])) + " |")
     lines.extend(["", "## 残した注記", ""])
     lines.extend("- " + escape(note) for note in report["notes"])
     lines.extend(["", "原文・画像は input/、元の応答は response.json、対応表は bindings.json、詳細は review.json に保存されています。",
@@ -515,6 +641,8 @@ def render_semantic_proposal(inputs, *, model, response, max_output_tokens=24000
         "source_snapshot_id": source.snapshot_id, "semantic_snapshot_id": semantic_snapshot,
         "proposal_status": report["proposal_status"], "claim_count": report["claim_count"],
         "review_status": "unreviewed", "semantic_validation": "not_performed", "files": _hashes(files)}
+    if version == TYPED_VERSION:
+        manifest["axiom_count"] = report["axiom_count"]
     if vocabulary_policy != STRICT:
         manifest["vocabulary_policy"] = vocabulary_policy
     return manifest, files
@@ -527,7 +655,7 @@ def verify_semantic_proposal(folder):
     if len(raw) > 1024 * 1024:
         raise ValueError("Proposal manifest exceeds 1 MiB")
     manifest = json.loads(raw)
-    if (type(manifest.get("version")) is not int or manifest["version"] not in (1, 2, STRUCTURAL_VERSION, OCR_VERSION, UNIVERSAL_VERSION)
+    if (type(manifest.get("version")) is not int or manifest["version"] not in PROPOSAL_VERSIONS
             or manifest.get("kind") != "semantic_proposal" or manifest.get("status") != "complete"):
         raise ValueError("Incomplete or unsupported semantic proposal")
     files = _read_files(root, manifest)

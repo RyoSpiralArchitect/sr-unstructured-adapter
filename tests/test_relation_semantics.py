@@ -9,8 +9,8 @@ import pytest
 
 from sr_adapter.relation_dataset_store import (export_relation_dataset, export_relation_semantics,
     export_relation_view, load_relation_dataset, verify_relation_dataset, write_dataset_sqlite)
-from sr_adapter.relation_semantics import (LANG_STRING, XSD, SemanticOverlay, LiteralValue, main,
-    project_relation_semantics, trace_semantic_claim)
+from sr_adapter.relation_semantics import (LANG_STRING, XSD, SemanticOverlay, SemanticOverlayV3,
+    LiteralValue, main, normalize_overlay, project_relation_semantics, trace_semantic_claim)
 from sr_adapter.relation_views import project_relation_view
 from sr_adapter.tables import canonical_json
 from sr_adapter.narrative import NarrativeOntology, render_narrative, save_narrative, verify_narrative
@@ -124,14 +124,19 @@ def test_source_identity_and_image_regions_survive_equal_labels(visual):
     assert trace["source_context"]["relations"][0]["support"] == "uncertain"
 
 
-def test_explicit_cross_document_references_preserve_package_boundaries(narrative, tmp_path):
+@pytest.fixture
+def two_documents(narrative, tmp_path):
     _, files = verify_narrative(narrative)
     manifest, payloads = render_narrative(data=files["source.bin"], source_name="second.docx",
         ontology=NarrativeOntology.model_validate_json(files["ontology.json"]), model="test-model",
         response=json.loads(files["response.json"]), label_policy="preserve")
     second = tmp_path / "second"
     save_narrative(second, manifest, payloads)
-    dataset = load_relation_dataset([narrative, second], profile="narrative")[0]
+    return load_relation_dataset([narrative, second], profile="narrative")[0]
+
+
+def test_explicit_cross_document_references_preserve_package_boundaries(two_documents):
+    dataset = two_documents
     overlay = declaration(dataset)
     first_pid, second_pid = dataset.package_ids
     nodes = project_relation_view(dataset, view="graph").rows()["nodes"]
@@ -149,6 +154,162 @@ def test_explicit_cross_document_references_preserve_package_boundaries(narrativ
     trace = trace_semantic_claim(dataset, overlay, claim_id="c1")
     assert len(trace["source_context"]["documents"]) == 2
     assert {c["package_id"] for c in trace["claims"]} == {first_pid, second_pid}
+
+
+def membership(**fields):
+    return {"id": "membership", "kind": "instance_of", "left": NS + "Request", "right": NS + "System", **fields}
+
+
+@pytest.mark.parametrize("profile,unit_table,field", [("narrative", "evidence", "text"), ("visual", "items", "label")])
+def test_v3_anchored_arguments_and_ordered_axiom_evidence(profile, unit_table, field, request):
+    source = load_relation_dataset([request.getfixturevalue(profile)], profile=profile)[0]
+    overlay = declaration(source)
+    overlay["version"] = 3
+    nodes = project_relation_view(source, view="graph").rows()["nodes"]
+    anchor, first, second = [n for n in nodes if n["source_table"] == unit_table][:3]
+    for expr in overlay["expressions"]:
+        for arg in expr.get("arguments", []):
+            if arg["value"]["kind"] == "source":
+                arg["value"]["node_id"] = anchor["node_id"]
+    overlay["expressions"][0]["arguments"][0]["value"]["selector"] = {
+        "kind": "text", "exact": anchor["label"], "occurrence": 0}
+    for claim in overlay["claims"]:
+        claim["evidence"] = [anchor["node_id"]]
+    evidence = [second["node_id"], first["node_id"], second["node_id"]]
+    overlay["axioms"].append(membership(evidence=evidence))
+    dataset = project_relation_semantics(source, SemanticOverlayV3.model_validate(overlay))
+    rows = dataset.rows()
+    assert dataset.profile == "relation_semantics/3" and len(dataset.tables) == 13
+    assert "evidence" not in next(r for r in rows["axioms"] if r["id"] == "membership")
+    citations = sorted(rows["axiom_citations"], key=lambda r: r["position"])
+    assert [(r["axiom_id"], r["position"], r["node_id"]) for r in citations] == [
+        ("membership", i, node) for i, node in enumerate(evidence)]
+    assert {r["source_package_id"] for r in citations} == set(source.package_ids)
+    trace = trace_semantic_claim(source, overlay, claim_id="c1")
+    assert [r["node_id"] for r in trace["axiom_citations"]] == evidence
+    assert {r["table"] for r in trace["axiom_source_records"]} == {unit_table}
+    assert {r["record"][field] for r in trace["axiom_source_records"]} == {first["label"], second["label"]}
+    assert len(trace["axiom_source_records"]) == 2
+    assert {r["node_id"] for r in trace["source_records"]} == {anchor["node_id"]}
+    assert trace["argument_anchors"] == rows["argument_anchors"]
+    assert trace["argument_anchors"][0]["exact"] == anchor["label"]
+    assert trace["inference_performed"] is False
+
+
+def test_v3_global_axiom_citations_keep_source_package_distinct(two_documents, monkeypatch):
+    from sr_adapter import relation_semantics as module
+    source = two_documents
+    overlay = declaration(source)
+    overlay["version"] = 3
+    first_pid, second_pid = source.package_ids
+    nodes = project_relation_view(source, view="graph").rows()["nodes"]
+    first, second = [next(n["node_id"] for n in nodes if n["source_table"] == "evidence" and n["package_id"] == pid)
+                     for pid in source.package_ids]
+    for claim in overlay["claims"]:
+        claim.update(expression_id="approved", evidence=[first])
+    overlay["axioms"][0]["evidence"] = [second]
+    rows = project_relation_semantics(source, overlay).rows()["axiom_citations"]
+    assert {(r["package_id"], r["source_package_id"], r["node_id"]) for r in rows} == {
+        (first_pid, second_pid, second), (second_pid, second_pid, second)}
+    trace = trace_semantic_claim(source, overlay, claim_id="c1")
+    assert [r["node_id"] for r in trace["source_records"]] == [first]
+    assert [r["package_id"] for r in trace["source_context"]["documents"]] == [first_pid]
+    assert [r["node_id"] for r in trace["axiom_source_records"]] == [second]
+    assert trace["axiom_citations"] == [{"axiom_id": "hierarchy", "position": 0, "node_id": second,
+                                          "source_package_id": second_pid}]
+    # The two projected copies alone exceed this budget, even before the final combined size check.
+    semantics = module._Semantics(source, overlay)
+    monkeypatch.setattr(module, "MAX_RESULT_BYTES", sum(len(canonical_json(row)) for row in rows) - 1)
+    monkeypatch.setattr(module, "_bounded", lambda *_: pytest.fail("Projected rows reached final serialization"))
+    with pytest.raises(ValueError, match="budget"):
+        semantics.project()
+
+
+def test_v3_glossary_preserves_uncited_membership_without_claims(case):
+    source, overlay = case
+    overlay.update(version=3, axioms=[membership()], expressions=[], claims=[], claim_links=[], roles=[])
+    rows = project_relation_semantics(source, overlay).rows()
+    assert [(r["kind"], r["left"], r["right"]) for r in rows["axioms"]] == [
+        ("instance_of", NS + "Request", NS + "System")]
+    assert rows["claims"] == rows["expressions"] == rows["axiom_citations"] == []
+    assert normalize_overlay(overlay)["axioms"][0]["evidence"] == []
+    for key in ("claims", "expressions"):
+        with pytest.raises(ValueError):
+            normalize_overlay({k: v for k, v in overlay.items() if k != key})
+    with pytest.raises(ValueError, match="claim or axiom"):
+        normalize_overlay(dict(overlay, axioms=[]))
+    for version in (1, 2):
+        with pytest.raises(ValueError):
+            normalize_overlay(dict(overlay, version=version, axioms=[]))
+
+
+@pytest.mark.parametrize("left,right", [("System", "Request"), ("Org", "System"), ("Request", "Event"),
+                                        ("missing", "System"), ("Request", "missing")])
+def test_v3_membership_requires_declared_individual_and_class(case, left, right):
+    source, overlay = case
+    overlay.update(version=3, axioms=[membership(left=NS + left, right=NS + right)])
+    with pytest.raises(ValueError, match="vocabulary kind"):
+        project_relation_semantics(source, overlay)
+
+
+@pytest.mark.parametrize("profile,forbidden_table", [("narrative", "evidence_links"), ("narrative", "entities"),
+                                                     ("visual", "evidence"), ("visual", "images")])
+def test_v3_axiom_evidence_only_accepts_original_units(profile, forbidden_table, request):
+    source = load_relation_dataset([request.getfixturevalue(profile)], profile=profile)[0]
+    nodes = project_relation_view(source, view="graph").rows()["nodes"]
+    forbidden = next(n["node_id"] for n in nodes if n["source_table"] == forbidden_table)
+    overlay = declaration(source)
+    overlay.update(version=3, axioms=[membership(evidence=[forbidden])])
+    with pytest.raises(ValueError, match="original narrative evidence rows or visual items"):
+        project_relation_semantics(source, overlay)
+    overlay["axioms"][0]["evidence"] = ["n_" + "0" * 64]
+    with pytest.raises(ValueError, match="Dangling source node"):
+        project_relation_semantics(source, overlay)
+
+
+def test_v3_nested_xor_and_iff_preserve_order_and_scope(case):
+    source, overlay = case
+    overlay["version"] = 3
+    overlay["expressions"].append({"id": "choice", "package_id": source.package_ids[0], "operator": "xor",
+                                   "operands": ["stopped", "approved"]})
+    rule = next(e for e in overlay["expressions"] if e["id"] == "rule")
+    rule.update(operator="iff", operands=["choice", "eligible"])
+    dataset = project_relation_semantics(source, overlay)
+    rows = dataset.rows()
+    trace = trace_semantic_claim(source, overlay, claim_id="c1")
+    for key, operator, operands in [("rule", "iff", ["choice", "eligible"]), ("choice", "xor", ["stopped", "approved"])]:
+        projected = sorted((r for r in rows["operands"] if r["expression_id"] == key), key=lambda r: r["position"])
+        assert [r["target_expression_id"] for r in projected] == operands
+        expression = next(e for e in trace["expressions"] if e["id"] == key)
+        assert (expression["operator"], expression["operands"]) == (operator, operands)
+    assert {c["expression_id"] for c in rows["claims"]} == {"rule"} and not trace["inference_performed"]
+    rule["operands"].reverse()
+    assert project_relation_semantics(source, overlay).snapshot_id != dataset.snapshot_id
+
+
+@pytest.mark.parametrize("operator", ["xor", "iff"])
+@pytest.mark.parametrize("operands", [[], ["approved"], ["approved", "stopped", "handled"]])
+def test_v3_logical_operators_require_exactly_two_operands(case, operator, operands):
+    _, overlay = case
+    overlay["version"] = 3
+    overlay["expressions"][-1].update(operator=operator, operands=operands)
+    with pytest.raises(ValueError, match="arity"):
+        normalize_overlay(overlay)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("feature", ["instance_of", "axiom_evidence", "xor", "iff"])
+def test_earlier_overlay_versions_reject_v3_fields_and_operators(case, version, feature):
+    _, overlay = case
+    overlay["version"] = version
+    if feature == "instance_of":
+        overlay["axioms"].append(membership())
+    elif feature == "axiom_evidence":
+        overlay["axioms"][0]["evidence"] = []
+    else:
+        overlay["expressions"][-1]["operator"] = feature
+    with pytest.raises(ValueError):
+        normalize_overlay(overlay)
 
 
 def test_class_cycles_and_unasserted_expressions_are_stored_without_entailment(case):
@@ -315,11 +476,19 @@ def test_budget_rejects_instead_of_truncating(case, monkeypatch):
 
 
 @pytest.mark.parametrize("profile", ["narrative", "visual"])
-def test_portable_replay_native_scalar_tables_and_sqlite_repeat(profile, request, tmp_path):
+@pytest.mark.parametrize("version", [1, 3])
+def test_portable_replay_native_scalar_tables_and_sqlite_repeat(profile, version, request, tmp_path):
     base, out, db = tmp_path / "base", tmp_path / "semantics", tmp_path / "db"
     export_relation_dataset([request.getfixturevalue(profile)], base, profile=profile)
     source = verify_relation_dataset(base)
     overlay = declaration(source)
+    overlay["version"] = version
+    if version == 3:
+        unit_table = "evidence" if profile == "narrative" else "items"
+        nodes = project_relation_view(source, view="graph").rows()["nodes"]
+        evidence = [n["node_id"] for n in nodes if n["source_table"] == unit_table][:2]
+        overlay["axioms"].append(membership(evidence=evidence))
+        overlay["expressions"][-1]["operator"] = "iff"
     manifest = export_relation_semantics(base, out, overlay=overlay)
     dataset = verify_relation_dataset(out)
     assert dataset == project_relation_semantics(source, overlay)
@@ -329,6 +498,10 @@ def test_portable_replay_native_scalar_tables_and_sqlite_repeat(profile, request
     for table in dataset.tables:
         assert pq.read_table(out / f"tables/{table.name}.parquet").schema == table.arrow_schema()
     with sqlite3.connect(db) as connection:
+        if version == 3:
+            citations = receipt["tables"]["axiom_citations"]["name"]
+            actual = connection.execute(f'SELECT axiom_id, position, node_id FROM "{citations}" ORDER BY position')
+            assert actual.fetchall() == [("membership", i, node) for i, node in enumerate(evidence)]
         claims = receipt["tables"]["claims"]["name"]
         assert connection.execute(f'SELECT COUNT(*) FROM "{claims}"').fetchone()[0] == 2
         connection.execute(f'UPDATE "{claims}" SET status=?', ("asserted",))
@@ -336,16 +509,22 @@ def test_portable_replay_native_scalar_tables_and_sqlite_repeat(profile, request
         write_dataset_sqlite(out, db)
 
 
-@pytest.mark.parametrize("target", ["table", "declaration"])
+@pytest.mark.parametrize("target", ["table", "declaration", "axiom_citations"])
 def test_rehashed_changes_cannot_bypass_semantic_replay(narrative, tmp_path, target):
     base, out = tmp_path / "base", tmp_path / "semantics"
     export_relation_dataset([narrative], base, profile="narrative")
-    export_relation_semantics(base, out, overlay=declaration(verify_relation_dataset(base)))
-    if target == "table":
-        path = out / "tables/claims.parquet"
+    overlay = declaration(verify_relation_dataset(base))
+    if target == "axiom_citations":
+        overlay.update(version=3, axioms=[membership(evidence=overlay["claims"][0]["evidence"])])
+    export_relation_semantics(base, out, overlay=overlay)
+    if target in ("table", "axiom_citations"):
+        path = out / ("tables/claims.parquet" if target == "table" else "tables/axiom_citations.parquet")
         table = pq.read_table(path)
         rows = table.to_pylist()
-        rows[0]["modality"] = "permitted"
+        if target == "table":
+            rows[0]["modality"] = "permitted"
+        else:
+            rows[0]["source_package_id"] = "different-package"
         pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
     else:
         path = out / "semantics.json"

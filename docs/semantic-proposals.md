@@ -69,6 +69,13 @@ default. Versions 1–4 keep their saved wire contracts. V5 can retain an
 unresolvable local text selector as an explicit unknown role, with the original
 attempt recorded for review. See [cross-format validation](cross-format-ontology-2026-11-03.md).
 
+Opt in to `--proposal-version 6` to generate `relation_semantics/3`. The model
+can propose a sourced `instance_of` axiom and the binary operators `xor` and
+`iff`. Each proposed membership must cite an original coverage unit. Coverage
+tracks `axiom_ids` independently from `claim_ids`, so a glossary can contain
+only sourced declarations with zero claims. Review the original citation to
+assess the interpretation. [Semantic overlay example](relation-semantics.md#sourced-class-membership-and-compound-rules-version-3)
+
 The runtime uses the local `proposal-registry/1` vocabulary policy. It runs after
 the model responds, independently of the generation protocol. Compatible repeated
 declarations share a term and the review preserves their individual descriptions.

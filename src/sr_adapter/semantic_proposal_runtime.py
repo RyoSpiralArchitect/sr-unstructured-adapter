@@ -12,7 +12,7 @@ from .knowledge import sha256
 from .knowledge_store import atomic_json
 from .proposal_vocabulary import REGISTRY, STRICT, VocabularyConflict
 from .relation_dataset_store import _load_dataset, _save_snapshot
-from .semantic_proposals import (MAX_RESPONSE_BYTES, VERSION, proposal_request,
+from .semantic_proposals import (MAX_RESPONSE_BYTES, PROPOSAL_VERSIONS, VERSION, proposal_request,
     render_semantic_proposal, verify_semantic_proposal)
 from .tables import canonical_json
 
@@ -81,6 +81,8 @@ def propose_semantics(bundle, destination, *, model, execute=False, api_key=None
         manifest, files = render_semantic_proposal(inputs, model=model, response=raw, max_output_tokens=max_output_tokens,
                                                    version=version, vocabulary_policy=vocabulary_policy)
         receipt["stage"] = "saving"
+        if "axiom_count" in manifest:
+            receipt["axiom_count"] = manifest["axiom_count"]
         _save_snapshot(root / "bundle", files, manifest)
         receipt.update(status="complete", stage="complete", response_model=raw["model"], usage=raw.get("usage"),
                        proposal_status=manifest["proposal_status"], claim_count=manifest["claim_count"],
@@ -114,7 +116,7 @@ def main(argv=None):
     propose.add_argument("--out", required=True)
     propose.add_argument("--model", required=True)
     propose.add_argument("--max-output-tokens", type=int, default=24000)
-    propose.add_argument("--proposal-version", type=int, choices=(1, 2, 3, 4, 5), default=VERSION)
+    propose.add_argument("--proposal-version", type=int, choices=PROPOSAL_VERSIONS, default=VERSION)
     propose.add_argument("--vocabulary-policy", choices=(REGISTRY, STRICT), default=REGISTRY)
     propose.add_argument("--execute", action="store_true")
     verify = commands.add_parser("verify")

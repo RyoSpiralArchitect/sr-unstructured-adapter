@@ -7,7 +7,8 @@ import httpx
 import pytest
 
 from sr_adapter.cli import main
-from sr_adapter.local_ontology import import_ontology
+from sr_adapter.local_ontology import import_ontology, inspect_ontology
+from sr_adapter.ontology_answer import format_ontology_answer, read_ontology_answer
 from sr_adapter.ontology_ingest import ingest_ontology_source
 from sr_adapter.relation_dataset_store import (
     export_relation_dataset,
@@ -18,7 +19,7 @@ from sr_adapter.relation_views import project_relation_view
 from sr_adapter.visual_relations import verify_visual
 from test_ontology_ingest import proposed
 from test_relation_dataset import source as source, visual as visual
-from test_relation_semantics import declaration
+from test_relation_semantics import NS, declaration
 
 CURRENT = "current.md"
 DRAFT = "draft.txt"
@@ -375,3 +376,61 @@ def test_ask_limits_targets_before_preview_or_provider(tmp_path, monkeypatch, ca
         }
     client.assert_not_called()
     assert not run.exists()
+
+
+def test_saved_term_citation_displays_axioms_and_exports_original_image(source, visual, tmp_path):
+    base, semantic, db = tmp_path / "base", tmp_path / "semantic", tmp_path / "work.sqlite"
+    export_relation_dataset([visual], base, profile="visual")
+    dataset = verify_relation_dataset(base)
+    overlay = declaration(dataset)
+    overlay["version"] = 3
+    nodes = project_relation_view(dataset, view="graph").rows()["nodes"]
+    item = next(n["node_id"] for n in nodes if n["source_table"] == "items" and n["label"] == "HD 0%出資")
+    overlay["axioms"][1]["evidence"] = [item]
+    overlay["axioms"].append({"id": "member", "kind": "instance_of", "left": NS + "Request",
+                              "right": NS + "System", "evidence": [item]})
+    export_relation_semantics(base, semantic, overlay=overlay)
+    saved = import_ontology(semantic, db)
+    reference = {"collection": "default", "name": source.name, "snapshot_id": saved["snapshot_id"],
+                 "kind": "term", "id": NS + "System"}
+    no_source = {**reference, "id": NS + "Department"}
+    inspections = [inspect_ontology(db, **ref) for ref in (reference, no_source)]
+    run = tmp_path / "answer"
+    run.mkdir()
+    (run / "inspections.json").write_text(json.dumps(inspections))
+    (run / "receipt.json").write_text(json.dumps({"version": 1, "status": "complete",
+        "answer": {"text": "Proposed class membership."}, "linked_citations": [reference, no_source]}))
+    original = source.read_bytes()
+    source.unlink()
+
+    shown = read_ontology_answer(run)
+    passage, = shown["citations"][0]["passages"]
+    assert passage["text"] == "HD 0%出資"
+    assert passage["axiom_ids"] == ["disjoint", "member"]
+    assert passage["reading_status"] == "model_proposed_unverified"
+    assert passage["item_id"] and "unit_order" not in passage
+    assert passage["location"]["page_label"] == "7"
+    assert "disjoint, member" in format_ontology_answer(shown)
+    assert shown["citations"][1]["passages"] == []
+    out = tmp_path / "restored.png"
+    read_ontology_answer(run, citation=1, database=db, source_out=out)
+    assert out.read_bytes() == original
+    with pytest.raises(ValueError, match="does not identify one original source"):
+        read_ontology_answer(run, citation=2, database=db, source_out=tmp_path / "unbound")
+
+
+def test_sourced_term_shows_which_package_each_passage_came_from():
+    names = ["handbook.txt", "handbook.txt", "glossary.txt"]
+    passages = [
+        {"source_name": name, "package_id": f"package-{i}", "text": "same wording",
+         "location": {"line_start": 1}, "axiom_ids": ["membership"]}
+        for i, name in enumerate(names)
+    ]
+    result = {"status": "complete", "citations": [{
+        "number": 1, "role": "primary", "reference": {"kind": "term", "id": "urn:demo:terminal",
+        "name": "register", "snapshot_id": "0" * 64}, "passages": passages,
+    }]}
+    formatted = format_ontology_answer(result)
+    assert "handbook.txt (package-0) · line 1" in formatted
+    assert "handbook.txt (package-1) · line 1" in formatted
+    assert "glossary.txt · line 1" in formatted

@@ -11,7 +11,7 @@ from .ontology_ingest import (_IngestionLedger, _finish_proposal, _request_key, 
                               _source_bundle, _validate_run_id)
 from .proposal_vocabulary import REGISTRY
 from .relation_dataset_store import _load_dataset, _save_snapshot, export_relation_dataset
-from .semantic_proposals import MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, OCR_VERSION, STRUCTURAL_VERSION, UNIVERSAL_VERSION, proposal_request
+from .semantic_proposals import MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, OCR_VERSION, RAW_PROPOSAL_VERSIONS, STRUCTURAL_VERSION, proposal_request
 from .tables import canonical_json
 from .visual_relations import INVENTORY_VERSION, visual_request
 
@@ -72,7 +72,7 @@ def recover_ontology_ingestion(database, run_id, *, expected_snapshot=None):
     wire, raw_response = _verified_stage(parent, files, "semantics")
     reading = parent["source_reading"]
     version = parent.get("proposal_version", OCR_VERSION if reading == "local_ocr" else STRUCTURAL_VERSION)
-    if (type(version) is not int or version not in (STRUCTURAL_VERSION, OCR_VERSION, UNIVERSAL_VERSION)
+    if (type(version) is not int or version not in RAW_PROPOSAL_VERSIONS
             or reading == "local_ocr" and version < OCR_VERSION):
         raise ValueError("Unsupported recorded ingestion protocol")
     with TemporaryDirectory(prefix="sr-ontology-recovery-") as scratch:

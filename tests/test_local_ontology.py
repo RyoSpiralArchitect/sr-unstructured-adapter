@@ -80,6 +80,52 @@ def test_replacement_requires_expected_head_and_old_references_still_work(saved,
     assert search_ontology(db, name="source.docx", snapshot_id=old["snapshot_id"], status="denied")["total"] == 1
 
 
+def test_typed_snapshot_search_and_evidence_survive_version_change(saved, tmp_path):
+    from sr_adapter.relation_views import project_relation_view
+
+    base, original, dataset, overlay = saved
+    db = tmp_path / "versions.sqlite"
+    old = import_ontology(original, db)
+    name = old["name"]
+    previous = search_ontology(db, kind="term", query=NS + "Request")["hits"][0]["reference"]
+    nodes = project_relation_view(dataset, view="graph").rows()["nodes"]
+    node = next(row["node_id"] for row in nodes if row["source_table"] == "evidence"
+                and row["node_id"] not in overlay["claims"][0]["evidence"])
+    overlay["version"] = 3
+    overlay["axioms"].append({"id": "request-type", "kind": "instance_of", "left": NS + "Request",
+                              "right": NS + "System", "evidence": [node]})
+    for expression in overlay["expressions"]:
+        if expression["id"] == "eligible":
+            expression["operator"] = "xor"
+        elif expression["id"] == "rule":
+            expression["operator"] = "iff"
+    updated = tmp_path / "typed"
+    export_relation_semantics(base, updated, overlay=overlay)
+    current = import_ontology(updated, db, name=name, expected_snapshot=old["snapshot_id"])
+    shutil.rmtree(updated)
+    shutil.rmtree(base)
+    shutil.rmtree(original)
+
+    assert list_ontologies(db)["entries"][0]["axiom_count"] == len(overlay["axioms"])
+    for query, kind, expected in [
+        ("request-type", "term", {NS + "Request", NS + "System"}),
+        ("xor", "claim", {"c1", "c2"}), ("iff", "claim", {"c1", "c2"}),
+    ]:
+        hits = search_ontology(db, name=name, kind=kind, query=query)["hits"]
+        verified = search_ontology(db, name=name, kind=kind, query=query, verification="canonical")
+        assert hits == verified["hits"]
+        assert {hit["reference"]["id"] for hit in hits} == expected
+        assert all(hit["reference"]["snapshot_id"] == current["snapshot_id"] for hit in hits)
+    ref = next(hit["reference"] for hit in search_ontology(db, kind="term", query="instance_of")["hits"]
+               if hit["reference"]["id"] == NS + "Request")
+    value = inspect_ontology(db, **ref)["value"]
+    assert [a["id"] for a in value["axioms"]] == ["request-type"]
+    assert [record["node_id"] for record in value["axiom_source_records"]] == [node]
+    assert value["axiom_citations"][0]["source_package_id"] == dataset.package_ids[0]
+    assert "axiom_citations" not in inspect_ontology(db, **previous)["value"]
+    assert search_ontology(db, name=name, snapshot_id=old["snapshot_id"], query="xor")["total"] == 0
+
+
 def test_narrative_visual_and_proposal_can_coexist_without_identity_merges(saved, visual, tmp_path):
     base, bundle, dataset, _ = saved
     visual_base, visual_semantic = tmp_path / "visual-base", tmp_path / "visual-semantic"
