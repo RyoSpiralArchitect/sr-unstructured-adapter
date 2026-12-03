@@ -144,10 +144,27 @@ def test_index_build_rolls_back_if_ontology_read_fails(saved, tmp_path, monkeypa
     ontology.import_ontology(saved[1], db)
     original = db.read_bytes()
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise ValueError("Cannot read snapshot")
 
     monkeypatch.setattr(ontology, "_read_semantics", fail)
     with pytest.raises(ValueError, match="Cannot read snapshot"):
         ontology.build_ontology_search_index(db)
     assert db.read_bytes() == original
+
+
+def test_bulk_reads_reject_changed_dataset_table_definitions(saved, tmp_path):
+    db = tmp_path / "onto.sqlite"
+    imported = ontology.import_ontology(saved[1], db, name="first")
+    ontology.import_ontology(saved[1], db, name="second")
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("DELETE FROM sro_search_index")
+        table = f'srd_{imported["snapshot_id"]}_claims'
+        connection.execute(f'ALTER TABLE "{table}" ADD COLUMN extra TEXT')
+
+    with pytest.raises(ValueError, match="schema differs"):
+        ontology.build_ontology_search_index(db)
+    with pytest.raises(ValueError, match="schema differs"):
+        ontology.search_ontology(db, query="Handle")
+    with pytest.raises(ValueError, match="schema differs"):
+        ontology.list_ontologies(db)

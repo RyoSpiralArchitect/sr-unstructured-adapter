@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 from copy import deepcopy
+from functools import cache
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
 from .knowledge_store import atomic_json
-from .local_ontology import _PinnedSearchCache, pin_ontology_targets
+from .local_ontology import _PinnedSearchCache, _reader, pin_ontology_targets
 from .ontology_context import pack_ontology_context
 from .ontology_response import (
     MAX_ACTIONS_PER_TURN,
@@ -61,6 +62,7 @@ def answer_ontology_question(
     evidence. It returns actions or a final answer. The exclusive destination
     preserves each request/response before validation. A private SQLite backup
     pins the entire session even if the live database is subsequently replaced.
+    Local lookups on the copy share one read transaction opened on demand.
     For a single collection, target_names resolves active versions on that copy.
     """
     if (
@@ -116,17 +118,28 @@ def answer_ontology_question(
     }
     atomic_json(root / "receipt.json", receipt)
     try:
-        with TemporaryDirectory(prefix="sr-question-") as temporary:
+        with (
+            TemporaryDirectory(prefix="sr-question-") as temporary,
+            ExitStack() as readers,
+        ):
             copied = Path(temporary) / "ontology.sqlite"
             with closing(
                 sqlite3.connect(configured.database.as_uri() + "?mode=ro", uri=True)
             ) as src:
                 with closing(sqlite3.connect(copied)) as dst:
                     src.backup(dst)
+
+            @cache
+            def connect():
+                return readers.enter_context(_reader(copied))
+
             if target_names is not None:
                 try:
                     target_sources = pin_ontology_targets(
-                        copied, collection=collections[0], names=target_names
+                        copied,
+                        collection=collections[0],
+                        names=target_names,
+                        _connect=connect,
                     )
                 except ValueError:
                     receipt.update(reason="target_unavailable")
@@ -138,6 +151,7 @@ def answer_ontology_question(
                 max_results=10,
                 max_response_bytes=1024 * 1024,
                 _pinned_cache=_PinnedSearchCache(),
+                _connect=connect,
             )
             for turn in range(max_rounds):
                 request = {

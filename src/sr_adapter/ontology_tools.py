@@ -1,6 +1,8 @@
 """Provider-neutral ontology tools bound to one local database by trusted code."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from sqlite3 import Connection
 
 from .local_ontology import (
     GUIDANCE,
@@ -19,6 +21,9 @@ class OntologyTools(RelationEvidenceTools):
 
     _pinned_cache: _PinnedSearchCache | None = field(
         default=None, repr=False, compare=False
+    )
+    _connect: Callable[[], Connection] | None = field(
+        default=None, repr=False, compare=False, kw_only=True
     )
 
     def definitions(self):
@@ -154,10 +159,13 @@ class OntologyTools(RelationEvidenceTools):
                     left=references[0],
                     right=references[1],
                     include_evidence=False,
+                    _connect=self._connect,
                 )
             elif name == "list_ontologies":
                 result = list_ontologies(
-                    self.database, **{"limit": min(10, self.max_results), **arguments}
+                    self.database,
+                    _connect=self._connect,
+                    **{"limit": min(10, self.max_results), **arguments},
                 )
                 if result["has_more"]:
                     result["next_list"] = {
@@ -172,6 +180,7 @@ class OntologyTools(RelationEvidenceTools):
                 result = search_ontology(
                     self.database,
                     _pinned_cache=self._pinned_cache,
+                    _connect=self._connect,
                     _include_selected=False,
                     **{"limit": min(5, self.max_results), **arguments},
                 )
@@ -190,7 +199,9 @@ class OntologyTools(RelationEvidenceTools):
                         "arguments": hit["reference"],
                     }
             else:
-                result = inspect_ontology(self.database, **arguments)
+                result = inspect_ontology(
+                    self.database, _connect=self._connect, **arguments
+                )
             result.update(tool=name, tool_contract_version=1, guidance=GUIDANCE)
             size = len(canonical_json(result))
             if size > self.max_response_bytes:

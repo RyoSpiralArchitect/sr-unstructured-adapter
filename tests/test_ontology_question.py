@@ -1,7 +1,10 @@
+from contextlib import contextmanager
 import json
+import sqlite3
 
 import pytest
 
+from sr_adapter import local_ontology, ontology_question
 from sr_adapter.local_ontology import import_ontology
 from sr_adapter.ontology_question import answer_ontology_question
 from test_local_ontology import saved as saved_fixture, narrative  # noqa: F401
@@ -190,8 +193,6 @@ def test_per_turn_limit_is_advertised_and_enforced_before_tools(saved, tmp_path,
 
 
 def test_session_pins_catalog_before_model_changes_original(saved, tmp_path):
-    import sqlite3
-
     db = tmp_path / "db"
     import_ontology(saved[1], db)
     seen = []
@@ -224,6 +225,63 @@ def test_session_pins_catalog_before_model_changes_original(saved, tmp_path):
         destination=tmp_path / "run",
     )
     assert result["status"] == "needs_review"
+
+
+def test_question_reuses_the_pinned_reader_across_tools(saved, tmp_path, monkeypatch):
+    db = tmp_path / "db"
+    import_ontology(saved[1], db, name="policy")
+    options = {"collection": "default", "kind": "claim", "query": ""}
+    left, right = [
+        hit["reference"] for hit in local_ontology.search_ontology(db, **options)["hits"]
+    ]
+    reader = local_ontology._reader
+    opened = []
+
+    @contextmanager
+    def record_reader(database, *, _connect=None):
+        with reader(database, _connect=_connect) as connection:
+            if _connect is None:
+                opened.append((database, connection))
+            yield connection
+
+    monkeypatch.setattr(local_ontology, "_reader", record_reader)
+    monkeypatch.setattr(ontology_question, "_reader", record_reader)
+    actions = [
+        {"name": "list_ontologies", "arguments": {"collection": "default"}},
+        {"name": "search_ontology", "arguments": options},
+        {
+            "name": "compare_ontology_claims",
+            "arguments": {
+                "collection": "default",
+                **{
+                    f"{side}_{field}": reference[field]
+                    for side, reference in (("left", left), ("right", right))
+                    for field in ("name", "snapshot_id", "id")
+                },
+            },
+        },
+        {"name": "inspect_ontology", "arguments": left},
+    ]
+    run = tmp_path / "run"
+    result = answer_ontology_question(
+        db,
+        collections=("default",),
+        question="q",
+        target_names=("policy",),
+        complete=lambda _: {"actions": actions, "answer": None},
+        destination=run,
+        max_rounds=1,
+    )
+    assert result["reason"] == "round_budget" and result["inspection_count"] == 1
+    assert result["target_sources"] == [
+        {key: left[key] for key in ("collection", "name", "snapshot_id")}
+    ]
+    history = json.loads((run / "history.json").read_bytes())
+    assert [step["result"]["status"] for step in history] == ["complete"] * 4
+    [(copied, connection)] = opened
+    assert copied != db and not copied.exists()
+    with pytest.raises(sqlite3.ProgrammingError):
+        connection.execute("SELECT 1")
 
 
 def test_loop_cannot_inspect_invented_references_or_exceed_rounds(saved, tmp_path):
