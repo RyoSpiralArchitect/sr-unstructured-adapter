@@ -1,5 +1,6 @@
 """Run a source-scoped question through the explicit OpenAI CLI path."""
 
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -10,7 +11,12 @@ import httpx
 
 from .knowledge_store import atomic_json
 from .local_ontology import pin_ontology_targets
-from .ontology_question import answer_ontology_question, question_response
+from .ontology_question import (
+    _question_snapshot,
+    _WalSnapshotUnavailable,
+    answer_ontology_question,
+    question_response,
+)
 from .semantic_proposal_runtime import RESPONSES_URL
 from .tables import canonical_json
 
@@ -140,6 +146,7 @@ def ask_ontology(
     destination,
     execute=False,
     max_rounds=6,
+    snapshot_mode="copy",
     api_key=None,
     transport=None,
 ):
@@ -148,6 +155,8 @@ def ask_ontology(
         raise ValueError("Use a nonempty question up to 8192 characters")
     if type(max_rounds) is not int or not 1 <= max_rounds <= 32:
         raise ValueError("Use one to 32 model rounds")
+    if snapshot_mode not in ("copy", "wal"):
+        raise ValueError("Use copy or wal snapshot mode")
     targets = tuple(targets)
     if len(targets) > MAX_INSPECTIONS:
         return {
@@ -157,10 +166,19 @@ def ask_ontology(
             "max_targets": MAX_INSPECTIONS,
         }
     if not execute:
+        # A copy-mode preview only needs a short target lookup. For WAL, open the
+        # same kind of read view as execution so an unavailable mode fails early.
+        snapshot = (
+            _question_snapshot(database, "wal") if snapshot_mode == "wal"
+            else nullcontext((database, None))
+        )
         try:
-            scopes = pin_ontology_targets(
-                database, collection=collection, names=targets
-            )
+            with snapshot as (read_database, connect):
+                scopes = pin_ontology_targets(
+                    read_database, collection=collection, names=targets, _connect=connect
+                )
+        except _WalSnapshotUnavailable:
+            return {"status": "failed", "reason": "wal_snapshot_unavailable", "model_calls": 0}
         except ValueError:
             return {
                 "status": "failed",
@@ -173,6 +191,7 @@ def ask_ontology(
             "model_calls": 0,
             "max_model_calls": max_rounds,
             "target_sources": scopes,
+            **({"snapshot_mode": "wal"} if snapshot_mode == "wal" else {}),
         }
     secret = api_key if api_key is not None else os.environ.get("OPENAI_API_KEY")
     if not isinstance(secret, str) or not secret.strip():
@@ -195,6 +214,7 @@ def ask_ontology(
             max_rounds=max_rounds,
             max_tool_calls=24,
             max_inspections=MAX_INSPECTIONS,
+            snapshot_mode=snapshot_mode,
             complete=lambda request: _call_openai(request, client, secret, root, calls),
         )
     known = {

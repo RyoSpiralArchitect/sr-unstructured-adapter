@@ -54,7 +54,14 @@ def _name(value):
 
 
 def _schema(connection, *, create=False):
-    existing = {name: connection.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone() for name in _SCHEMA}
+    # sqlite_master is a catalog scan. LIMIT lets SQLite stop at the first
+    # match even while fetchone() steps the cursor to its next result.
+    existing = {
+        name: connection.execute(
+            "SELECT sql FROM sqlite_master WHERE name=? LIMIT 1", (name,)
+        ).fetchone()
+        for name in _SCHEMA
+    }
     if any(existing.values()) and not all(existing.values()):
         raise ValueError("Local ontology catalog is incomplete")
     for name, sql in _SCHEMA.items():
@@ -65,7 +72,7 @@ def _schema(connection, *, create=False):
 
 
 def _search_index_schema(connection):
-    row = connection.execute("SELECT sql FROM sqlite_master WHERE name='sro_search_index'").fetchone()
+    row = connection.execute("SELECT sql FROM sqlite_master WHERE name='sro_search_index' LIMIT 1").fetchone()
     return row[0] if row is not None else None
 
 
@@ -145,18 +152,20 @@ def _selected(connection, collection, name=None, snapshot_id=None, *, limit=-1, 
         _snapshot(snapshot_id)
         if name is None:
             raise ValueError("A historical snapshot requires an entry name")
-    sql = "SELECT name, active_snapshot_id FROM sro_entries WHERE collection=?"
-    params = [collection]
+    sql = (
+        "SELECT e.name, e.active_snapshot_id, m.snapshot_id FROM sro_entries AS e "
+        "LEFT JOIN sro_members AS m ON m.collection=e.collection AND m.name=e.name "
+        "AND m.snapshot_id=coalesce(?, e.active_snapshot_id) WHERE e.collection=?"
+    )
+    params = [snapshot_id, collection]
     if name is not None:
-        sql += " AND name=?"
+        sql += " AND e.name=?"
         params.append(name)
-    entries = connection.execute(sql + " ORDER BY name LIMIT ? OFFSET ?", (*params, limit, offset))
+    entries = connection.execute(sql + " ORDER BY e.name LIMIT ? OFFSET ?", (*params, limit, offset))
     found = False
-    for entry, active in entries:
+    for entry, active, selected in entries:
         found = True
-        selected = active if snapshot_id is None else snapshot_id
-        if connection.execute("SELECT 1 FROM sro_members WHERE collection=? AND name=? AND snapshot_id=?",
-                              (collection, entry, selected)).fetchone() is None:
+        if selected is None:
             raise ValueError("Snapshot does not belong to this collection entry")
         yield entry, active, selected
     if not found and offset == 0:

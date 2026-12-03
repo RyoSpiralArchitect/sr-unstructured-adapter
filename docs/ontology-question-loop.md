@@ -11,8 +11,8 @@ sr-adapt knowledge ontology ask --database work.sqlite \
 Use the exact entry name from `ontology list`. Repeat `--target` to ask about
 up to 12 documents in the same collection. The command defaults to the
 `default` collection and saves to a new `ontology-answers/<id>` directory if
-`--out` is omitted. It resolves the active versions on the same private SQLite
-copy used for search and inspection. Other documents in that collection can
+`--out` is omitted. It resolves the active versions in the same SQLite snapshot
+used for search and inspection. Other documents in that collection can
 still appear as supplemental evidence.
 
 Omit `--execute` to preview the current target snapshots without creating a run
@@ -23,6 +23,14 @@ answer, citation roles, selected snapshot IDs and actual token usage when known.
 The terminal renders linked inline handles as the displayed citation numbers.
 The run retains requests, provider responses and the inspections used for the
 answer. A provider refusal stops the run and keeps its request ID.
+
+The default `--snapshot-mode copy` creates a private backup during execution.
+On a local WAL database, add `--snapshot-mode wal` to hold a read transaction
+throughout the question and avoid copying the database. A WAL preview checks
+availability and lists the current targets, then releases its read transaction.
+Execution pins a fresh view. An unsupported SQLite version or journal mode
+returns `wal_snapshot_unavailable` with zero model calls. See the SQLite
+requirements below before using WAL with a slow provider.
 
 ```bash
 sr-adapt knowledge ontology show-answer answers/refresh-30 --citation 1
@@ -49,7 +57,7 @@ history and losslessly packed inspected evidence. It returns either
 `{"actions":[{"name":"search_ontology","arguments":{"collection":"default","query":"approval"}}],"answer":null}`
 or `{"actions":[],"answer":{"text":"…","citations":["ref_<issued handle>"]}}`.
 
-A private SQLite backup pins the session. Discovery references gate inspection;
+By default, a private SQLite backup pins the session. Discovery references gate inspection;
 only actually inspected references are linked to the answer. Readable answers
 with missing or invalid citations are retained with `needs_review` and
 `evidence_status=unlinked`. Linking proves reference consistency, not factual
@@ -59,7 +67,8 @@ inspections and request bytes; exhaustion returns `incomplete`, never silent
 truncation or automatic retries. Request/response files and successful tool
 results survive later failures. Host callbacks own credentials and network use.
 
-Trusted Python hosts can request `snapshot_mode="wal"` for an already-WAL
+Both `answer_ontology_question` and the provider wrapper
+`sr_adapter.ontology_ask.ask_ontology` accept `snapshot_mode="wal"` for an already-WAL
 database on a local filesystem. The loop starts one read transaction before its
 first callback and uses it for every target lookup and tool call. The receipt
 records `snapshot_mode: "wal"` once that read view is established. Target and

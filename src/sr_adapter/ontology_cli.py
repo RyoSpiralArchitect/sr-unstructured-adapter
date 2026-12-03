@@ -65,6 +65,8 @@ def add_parser(commands):
     ask.add_argument("--target", action="append", required=True, help="Exact document name; repeat for more targets")
     ask.add_argument("--out", type=Path, help="New answer directory (default: ontology-answers/<id>)")
     ask.add_argument("--max-rounds", type=int, default=6)
+    ask.add_argument("--snapshot-mode", choices=("copy", "wal"), default="copy",
+                     help="Pin a private database copy (default) or a read transaction on a local WAL database")
     ask.add_argument("--execute", action="store_true", help="Send the question and retrieved evidence to OpenAI")
     ask.add_argument("--json", action="store_true", help="Emit the answer and citations as JSON")
     show = sub.add_parser("show-answer", help="Read an answer and its saved citations offline")
@@ -93,6 +95,7 @@ def handle(args):
         receipt = ask_ontology(
             args.database, collection=args.collection, targets=args.target, question=args.question,
             destination=destination, execute=args.execute, max_rounds=args.max_rounds,
+            snapshot_mode=args.snapshot_mode,
         )
         if "inspections_sha256" in receipt:
             return read_ontology_answer(destination)

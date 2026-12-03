@@ -1,3 +1,8 @@
+from contextlib import closing
+import sqlite3
+
+import pytest
+
 from sr_adapter.local_ontology import (
     _PinnedSearchCache,
     import_ontology,
@@ -102,3 +107,21 @@ def test_catalog_and_search_continue_past_the_old_collection_limit(saved, tmp_pa
         h["reference"] for h in expected["hits"]
     ]
     assert db.read_bytes() == original
+
+
+def test_missing_membership_fails_only_for_the_selected_page(saved, tmp_path):
+    db = tmp_path / "missing-member.sqlite"
+    for entry in ("a", "b"):
+        receipt = import_ontology(saved[1], db, name=entry)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("DELETE FROM sro_members WHERE name='b'")
+
+    page = list_ontologies(db, limit=1)
+    assert [entry["name"] for entry in page["entries"]] == ["a"]
+    assert list_ontologies(db, limit=1, offset=2)["entries"] == []
+    with pytest.raises(ValueError, match="does not belong"):
+        list_ontologies(db, limit=1, offset=1)
+    with pytest.raises(ValueError, match="does not belong"):
+        search_ontology(db, query="no hits here")
+    with pytest.raises(ValueError, match="does not belong"):
+        search_ontology(db, name="b", snapshot_id=receipt["snapshot_id"])
