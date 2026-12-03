@@ -9,7 +9,7 @@ sr-adapt knowledge ontology ask --database work.sqlite \
 ```
 
 Use the exact entry name from `ontology list`. Repeat `--target` to ask about
-multiple documents in the same collection. The command defaults to the
+up to 12 documents in the same collection. The command defaults to the
 `default` collection and saves to a new `ontology-answers/<id>` directory if
 `--out` is omitted. It resolves the active versions on the same private SQLite
 copy used for search and inspection. Other documents in that collection can
@@ -35,7 +35,8 @@ sr-adapt knowledge ontology show-answer answers/refresh-30 --citation 1 \
 the SQLite database with that snapshot intact. Export resolves the saved
 citation, verifies the original bytes and creates a new file. After an update,
 it still exports the version cited by the answer. OCR excerpts are saved
-readings. The original file can be opened to check the text against the page.
+readings. Visual citations show saved, unverified image labels when available.
+The original file can be opened to check the reading against the page.
 Readable answers with incomplete citations stay available with
 `needs_review`. They return a nonzero exit code, as do failed runs.
 
