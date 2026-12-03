@@ -21,11 +21,18 @@ from .local_ontology import (
 )
 from .ontology_context import pack_ontology_context, unpack_ontology_context
 from .ontology_question import GUIDANCE, answer_ontology_question
-from .ontology_response import resolve_answer, response_contract
+from .ontology_response import (
+    resolve_answer,
+    response_contract,
+    source_scope,
+    validate_final_answer,
+    validate_target_sources,
+)
 from .tables import canonical_json
 
 MODEL = "gpt-6-luna"
 ARMS = ("all_evidence", "retrieval")
+CATEGORIES = ("identity", "condition", "revision", "unknown")
 BUDGETS = {
     "max_rounds": 6,
     "max_tool_calls": 24,
@@ -67,27 +74,58 @@ def _implementation():
 
 def _validate_suite(suite):
     questions = suite["questions"]
-    if (
-        suite["version"] != 1
-        or len(questions) != 12
-        or Counter(q["category"] for q in questions)
-        != Counter({"identity": 3, "condition": 3, "revision": 3, "unknown": 3})
-        or len({q["id"] for q in questions}) != 12
-    ):
-        raise ValueError("Use twelve distinct questions, three per frozen category")
+    version = suite["version"]
+    if version == 1:
+        if Counter(q["category"] for q in questions) != dict.fromkeys(CATEGORIES, 3):
+            raise ValueError("Version 1 requires three questions per frozen category")
+    elif version == 2:
+        if suite.get("compare_scope") not in ARMS or not 1 <= len(questions) <= 12:
+            raise ValueError(
+                "Version 2 requires one to twelve questions and a comparison mode"
+            )
+    else:
+        raise ValueError("Unknown evaluation suite version")
+    if len({q["id"] for q in questions}) != len(questions):
+        raise ValueError("Use distinct question IDs")
     if not suite["corpus"] or len({c["name"] for c in suite["corpus"]}) != len(
         suite["corpus"]
     ):
         raise ValueError("Use distinct pinned corpus entries")
+    corpus_scopes = {
+        _key(
+            {
+                "collection": suite["collection"],
+                "name": entry["name"],
+                "snapshot_id": entry["snapshot_id"],
+            }
+        )
+        for entry in suite["corpus"]
+    }
     for q in questions:
         if (
             not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", q["id"])
+            or q["category"] not in CATEGORIES
             or not isinstance(q["question"], str)
             or not 1 <= len(q["question"]) <= 8192
             or not q["evidence_groups"]
             or not q["rubric"]
         ):
             raise ValueError("Invalid question or missing gold")
+        if version == 2:
+            sources = validate_target_sources(q.get("target_sources"))
+            if sources is None:
+                raise ValueError("Version 2 requires explicit target sources")
+            targets = {_key(s) for s in sources}
+            if len(targets) != len(sources) or not targets <= corpus_scopes:
+                raise ValueError(
+                    "Target sources must be distinct and pinned in the corpus"
+                )
+            if suite["compare_scope"] == "retrieval" and len(targets) > BUDGETS["max_inspections"]:
+                raise ValueError(
+                    f"Retrieval evaluations support at most {BUDGETS['max_inspections']} target sources per question"
+                )
+        elif "target_sources" in q:
+            raise ValueError("Target sources require a version 2 suite")
         if len({r["id"] for r in q["rubric"]}) != len(q["rubric"]):
             raise ValueError("Duplicate rubric criterion")
         for r in q["rubric"]:
@@ -102,6 +140,29 @@ def _validate_suite(suite):
                 or g["source_unit"] not in suite["source_units"]
             ):
                 raise ValueError("Missing source unit or reference alternatives")
+            if (
+                version == 2
+                and len(
+                    {
+                        _key(source_scope(r)) in targets
+                        for r in g["acceptable_references"]
+                    }
+                )
+                != 1
+            ):
+                raise ValueError(
+                    "An evidence group cannot mix primary and supplemental sources"
+                )
+
+
+def _arm_plan(suite):
+    if suite["version"] == 1:
+        return {arm: {"mode": arm, "scoped": False} for arm in ARMS}
+    mode = suite["compare_scope"]
+    return {
+        mode: {"mode": mode, "scoped": False},
+        f"{mode}_scoped": {"mode": mode, "scoped": True},
+    }
 
 
 def prepare_evaluation(database, suite_file, destination):
@@ -155,33 +216,44 @@ def prepare_evaluation(database, suite_file, destination):
         raise ValueError("Full evidence did not round-trip exactly")
     atomic_json(root / "suite.json", suite)
     atomic_json(root / "all-evidence.json", packed)
+    arms = _arm_plan(suite)
+    order = tuple(arms)
     protocol = {
-        "version": 1,
+        "version": suite["version"],
         "suite_id": suite["id"],
+        "arms": arms,
         "model_settings": MODEL_SETTINGS,
         "budgets": BUDGETS,
         "automatic_retries": 0,
         "attempts_per_cell": 1,
-        "max_model_calls": 12 * (1 + BUDGETS["max_rounds"]),
+        "max_model_calls": len(suite["questions"])
+        * sum(
+            1 if spec["mode"] == "all_evidence" else BUDGETS["max_rounds"]
+            for spec in arms.values()
+        ),
         "guidance": GUIDANCE,
         "implementation": _implementation(),
         "order": [
             {"question_id": q["id"], "arm": arm}
             for i, q in enumerate(suite["questions"])
-            for arm in (ARMS if i % 2 == 0 else ARMS[::-1])
+            for arm in (order if i % 2 == 0 else order[::-1])
         ],
         "files": {
             name: _hash(root / name)
             for name in ("suite.json", "ontology.sqlite", "all-evidence.json")
         },
-        "claim_ceiling": "Synthetic development comparison; unequal interaction budgets, not equal-compute efficacy.",
+        "claim_ceiling": (
+            "Synthetic development comparison; unequal interaction budgets, not equal-compute efficacy."
+            if suite["version"] == 1
+            else "Synthetic development comparison of source scope within the same interaction budget."
+        ),
     }
     atomic_json(root / "protocol.json", protocol)
     return {
         "status": "prepared",
         "protocol_id": _hash(root / "protocol.json"),
-        "questions": 12,
-        "cells": 24,
+        "questions": len(suite["questions"]),
+        "cells": len(protocol["order"]),
         "inspections": len(inspections),
         "model_calls": 0,
         "max_model_calls": protocol["max_model_calls"],
@@ -234,12 +306,15 @@ def run_evaluation_cell(root, protocol_id, question_id, arm, *, complete):
     directory = root / "cells" / question_id / arm
     directory.mkdir(parents=True, exist_ok=False)
     question = next(q for q in suite["questions"] if q["id"] == question_id)
+    spec = protocol["arms"][arm]
+    mode = spec["mode"]
+    target_sources = question["target_sources"] if spec["scoped"] else None
     events, provided = [], {}
     start = time.monotonic()
 
     def invoke(request):
         if len(events) >= (
-            1 if arm == "all_evidence" else protocol["budgets"]["max_rounds"]
+            1 if mode == "all_evidence" else protocol["budgets"]["max_rounds"]
         ):
             raise ValueError("Model-call budget exhausted")
         wire = {**deepcopy(protocol["model_settings"]), "input": deepcopy(request)}
@@ -275,13 +350,14 @@ def run_evaluation_cell(root, protocol_id, question_id, arm, *, complete):
             atomic_json(directory / "events.json", events)
 
     try:
-        if arm == "retrieval":
+        if mode == "retrieval":
             result = answer_ontology_question(
                 root / "ontology.sqlite",
                 collections=(suite["collection"],),
                 question=question["question"],
                 complete=invoke,
                 destination=directory / "loop",
+                target_sources=target_sources,
                 **protocol["budgets"],
             )
         else:
@@ -295,7 +371,9 @@ def run_evaluation_cell(root, protocol_id, question_id, arm, *, complete):
                     "history": [],
                     "evidence": packed,
                     "response_contract": response_contract(
-                        inspections, remaining_tool_calls=0
+                        inspections,
+                        remaining_tool_calls=0,
+                        target_sources=target_sources,
                     ),
                     "remaining": {"rounds": 1, "tool_calls": 0, "inspections": 0},
                 }
@@ -304,18 +382,14 @@ def run_evaluation_cell(root, protocol_id, question_id, arm, *, complete):
                 type(response) is not dict
                 or set(response) != {"actions", "answer"}
                 or response["actions"] != []
-                or type(response["answer"]) is not dict
             ):
                 raise ValueError("Full-evidence baseline requires one final answer")
             answer = response["answer"]
-            if (
-                set(answer) != {"text", "citations"}
-                or not isinstance(answer["text"], str)
-                or not answer["text"].strip()
-                or type(answer["citations"]) is not list
-            ):
-                raise ValueError("Invalid final answer")
-            result = {**resolve_answer(answer, inspections), "tool_calls": 0}
+            validate_final_answer(answer, scoped=spec["scoped"])
+            result = {
+                **resolve_answer(answer, inspections, target_sources=target_sources),
+                "tool_calls": 0,
+            }
     except Exception as error:
         result = {"status": "failed", "error_type": type(error).__name__}
     usage = (
@@ -345,7 +419,7 @@ def run_evaluation_cell(root, protocol_id, question_id, arm, *, complete):
     return receipt
 
 
-def _interrupted(directory, protocol_id, cell):
+def _interrupted(directory, protocol_id, cell, mode):
     """Recover observations, never resume or promote an interrupted attempt."""
     events_path = directory / "events.json"
     events = _read(events_path) if events_path.exists() else []
@@ -372,7 +446,7 @@ def _interrupted(directory, protocol_id, cell):
         **cell,
         "result": {
             "status": "interrupted",
-            "tool_calls": 0 if cell["arm"] == "all_evidence" else None,
+            "tool_calls": 0 if mode == "all_evidence" else None,
             "known_tool_calls_lower_bound": tool_lower_bound,
         },
         "model_calls": len(events),
@@ -384,8 +458,40 @@ def _interrupted(directory, protocol_id, cell):
     }
 
 
+def _scope_coverage(question, result, *, scoped):
+    targets = {_key(s) for s in question["target_sources"]}
+    linked = result.get("linked_citations", [])
+    primary = {_key(r) for r in linked}
+    supplemental = (
+        {_key(r) for r in result.get("supplemental_citations", [])}
+        if scoped
+        else primary
+    )
+    cited_sources = {_key(source_scope(r)) for r in linked}
+    coverage = {
+        "scoped": scoped,
+        "required_targets": len(targets),
+        "cited_targets": len(targets & cited_sources),
+        "required_primary_reference_groups": 0,
+        "cited_primary_reference_groups": 0,
+        "required_supplemental_reference_groups": 0,
+        "cited_supplemental_reference_groups": 0,
+        "citation_issues": result.get("citation_issues", []),
+    }
+    for group in question["evidence_groups"]:
+        refs = group["acceptable_references"]
+        is_primary = _key(source_scope(refs[0])) in targets
+        role = "primary" if is_primary else "supplemental"
+        cited = primary if is_primary else supplemental
+        coverage[f"required_{role}_reference_groups"] += 1
+        coverage[f"cited_{role}_reference_groups"] += any(
+            _key(r) in cited for r in refs
+        )
+    return coverage
+
+
 def score_evaluation(root, protocol_id, reviews=None):
-    """Keep all 24 planned cells; semantic scores require receipt-bound review."""
+    """Keep every planned cell; semantic scores require receipt-bound review."""
     root = Path(root)
     protocol, suite = _verify(root, protocol_id)
     questions = {q["id"]: q for q in suite["questions"]}
@@ -404,11 +510,12 @@ def score_evaluation(root, protocol_id, reviews=None):
     rows = []
     for cell in protocol["order"]:
         q = questions[cell["question_id"]]
+        spec = protocol["arms"][cell["arm"]]
         path = root / "cells" / cell["question_id"] / cell["arm"] / "receipt.json"
         receipt = (
             _read(path)
             if path.exists()
-            else _interrupted(path.parent, protocol_id, cell)
+            else _interrupted(path.parent, protocol_id, cell, spec["mode"])
             if path.parent.exists()
             else None
         )
@@ -419,6 +526,7 @@ def score_evaluation(root, protocol_id, reviews=None):
             raise ValueError("Cell receipt belongs to another evaluation")
         result = receipt["result"] if receipt else {}
         linked = {_key(r) for r in result.get("linked_citations", [])}
+        linked.update(_key(r) for r in result.get("supplemental_citations", []))
         provided = (
             {_key(r) for r in receipt["provided_references"]} if receipt else set()
         )
@@ -449,6 +557,8 @@ def score_evaluation(root, protocol_id, reviews=None):
             "checks": None,
             "receipt_sha256": _hash(path) if path.exists() else None,
         }
+        if suite["version"] == 2:
+            row["scope_coverage"] = _scope_coverage(q, result, scoped=spec["scoped"])
         review = judgments.get((cell["question_id"], cell["arm"]))
         if review is not None:
             if (
@@ -473,7 +583,8 @@ def score_evaluation(root, protocol_id, reviews=None):
             )
         rows.append(row)
     summaries = {}
-    for arm in ARMS:
+    arm_order = tuple(_arm_plan(suite))
+    for arm in arm_order:
         selected = [r for r in rows if r["arm"] == arm]
         summaries[arm] = {
             "planned": len(selected),
@@ -493,7 +604,7 @@ def score_evaluation(root, protocol_id, reviews=None):
     for q in questions:
         a, b = [
             next(r for r in rows if r["question_id"] == q and r["arm"] == arm)
-            for arm in ARMS
+            for arm in arm_order
         ]
         eligible = all(
             r["status"] == "complete"
@@ -501,16 +612,22 @@ def score_evaluation(root, protocol_id, reviews=None):
             and r["usage"] is not None
             for r in (a, b)
         )
-        paired.append(
+        deltas = (
             {
-                "question_id": q,
-                "quality_matched": eligible,
-                "retrieval_minus_all_input_tokens": b["usage"]["input_tokens"]
-                - a["usage"]["input_tokens"]
-                if eligible
-                else None,
+                key: b["usage"][key] - a["usage"][key]
+                for key in ("input_tokens", "output_tokens")
             }
+            if eligible
+            else None
         )
+        pair = {"question_id": q, "quality_matched": eligible}
+        if suite["version"] == 1:
+            pair["retrieval_minus_all_input_tokens"] = (
+                deltas["input_tokens"] if deltas is not None else None
+            )
+        else:
+            pair["scoped_minus_unscoped_tokens"] = deltas
+        paired.append(pair)
     return {
         "protocol_id": protocol_id,
         "cells": rows,

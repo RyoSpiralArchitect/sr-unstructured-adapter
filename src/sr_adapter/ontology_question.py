@@ -16,6 +16,7 @@ from .ontology_response import (
     MAX_ACTIONS_PER_TURN,
     resolve_answer,
     response_contract,
+    validate_final_answer,
     validate_target_sources,
 )
 from .ontology_tools import OntologyTools
@@ -223,25 +224,9 @@ def answer_ontology_question(
                     )
                     raise ValueError("Per-turn action limit exceeded")
                 if answer is not None:
-                    if (
-                        actions
-                        or type(answer) is not dict
-                        or set(answer)
-                        not in (
-                            {"text", "citations"},
-                            {"text", "citations", "supplemental_citations"}
-                            if target_sources is not None
-                            else {"text", "citations"},
-                        )
-                    ):
+                    if actions:
                         raise ValueError("A final answer must have no actions")
-                    if (
-                        not isinstance(answer["text"], str)
-                        or not answer["text"].strip()
-                        or type(answer["citations"]) is not list
-                        or type(answer.get("supplemental_citations", [])) is not list
-                    ):
-                        raise ValueError("Invalid final answer")
+                    validate_final_answer(answer, scoped=target_sources is not None)
                     receipt.update(
                         resolve_answer(
                             answer, inspections.values(), target_sources=target_sources

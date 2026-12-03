@@ -112,6 +112,20 @@ def validate_target_sources(sources):
     return deepcopy(sources)
 
 
+def validate_final_answer(answer, *, scoped):
+    required = {"text", "citations"}
+    allowed = required | {"supplemental_citations"} if scoped else required
+    if (
+        type(answer) is not dict
+        or not required <= answer.keys() <= allowed
+        or not isinstance(answer["text"], str)
+        or not answer["text"].strip()
+        or type(answer["citations"]) is not list
+        or type(answer.get("supplemental_citations", [])) is not list
+    ):
+        raise ValueError("Invalid final answer")
+
+
 def resolve_answer(answer, inspections, *, target_sources=None):
     """Expand issued handles without guessing; retain readable, unlinked answers.
 
