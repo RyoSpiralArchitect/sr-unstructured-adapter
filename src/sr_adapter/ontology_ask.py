@@ -15,6 +15,7 @@ from .semantic_proposal_runtime import RESPONSES_URL
 from .tables import canonical_json
 
 MODEL = "gpt-6-luna"
+MAX_INSPECTIONS = 12
 MAX_WIRE_RESPONSE_BYTES = 8 * 1024 * 1024
 TOKEN_FIELDS = ("input_tokens", "output_tokens")
 
@@ -147,6 +148,14 @@ def ask_ontology(
         raise ValueError("Use a nonempty question up to 8192 characters")
     if type(max_rounds) is not int or not 1 <= max_rounds <= 32:
         raise ValueError("Use one to 32 model rounds")
+    targets = tuple(targets)
+    if len(targets) > MAX_INSPECTIONS:
+        return {
+            "status": "failed",
+            "reason": "target_limit",
+            "model_calls": 0,
+            "max_targets": MAX_INSPECTIONS,
+        }
     if not execute:
         try:
             scopes = pin_ontology_targets(
@@ -185,7 +194,7 @@ def ask_ontology(
             destination=root,
             max_rounds=max_rounds,
             max_tool_calls=24,
-            max_inspections=12,
+            max_inspections=MAX_INSPECTIONS,
             complete=lambda request: _call_openai(request, client, secret, root, calls),
         )
     known = {

@@ -172,6 +172,7 @@ class OntologyTools(RelationEvidenceTools):
                 result = search_ontology(
                     self.database,
                     _pinned_cache=self._pinned_cache,
+                    _include_selected=False,
                     **{"limit": min(5, self.max_results), **arguments},
                 )
                 if result["has_more"]:

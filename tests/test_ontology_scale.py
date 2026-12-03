@@ -71,6 +71,19 @@ def test_catalog_and_search_continue_past_the_old_collection_limit(saved, tmp_pa
     binding = actual["hits"][0]["inspect"]
     assert tools.call(binding["name"], binding["arguments"])["reference"] == ref
 
+    # The standalone tool has the same bounded scope metadata as the question tool.
+    standalone = OntologyTools(db, ("default",), max_response_bytes=4096)
+    no_match = standalone.call(
+        "search_ontology", {"collection": "default", "query": "no-match", "limit": 1}
+    )
+    assert no_match["status"] == "complete" and no_match["total"] == 0
+    assert no_match["scanned_documents"] == 51 and "selected" not in no_match
+    named = standalone.call(
+        "search_ontology", {"collection": "default", "name": late.name, "query": "STRASSE"}
+    )
+    assert named["hits"][0]["reference"] == ref
+    assert [scope["name"] for scope in named["selected"]] == [late.name]
+
     # Offset pagination preserves the old sort order, even when the cached
     # snapshot is shared under many different document names.
     opts = {
