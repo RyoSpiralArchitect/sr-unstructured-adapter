@@ -1,5 +1,6 @@
 """Raw file to SQLite and failure receipts; no real model calls in tests."""
 import base64
+from contextlib import closing
 import io
 import json
 import sqlite3
@@ -176,6 +177,100 @@ def test_concurrent_activation_keeps_completed_response_without_overwriting(tmp_
     hit = search_ontology(db, kind="claim")["hits"][0]
     assert hit["reference"]["snapshot_id"] == winner[0]["snapshot_id"]
     assert "semantics-response.json" in {f["path"] for f in ontology_ingestion_status(db, result["run_id"])["stored_files"]}
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_ingestion_reuses_ledger_and_commits_before_host_callback(tmp_path, monkeypatch, interrupted):
+    from sr_adapter import ontology_ingest
+
+    source, db = tmp_path / "policy.txt", tmp_path / "ontology.sqlite"
+    source.write_text("Request approval.", encoding="utf-8")
+    handles = set()
+    save_run = ontology_ingest._save_run
+
+    def track_save(ledger, receipt, files=()):
+        handles.add(ledger)
+        save_run(ledger, receipt, files)
+
+    monkeypatch.setattr(ontology_ingest, "_save_run", track_save)
+
+    def complete(wire):
+        assert len(handles) == 1
+        for handle in handles:
+            with pytest.raises(sqlite3.ProgrammingError):
+                handle.execute("SELECT 1")
+        with closing(sqlite3.connect(db, timeout=0)) as observer, observer:
+            observer.execute("BEGIN IMMEDIATE")
+            raw, = observer.execute("SELECT receipt FROM sro_ingestions").fetchone()
+            assert json.loads(raw)["stage"] == "semantics_submitting"
+            request, = observer.execute(
+                "SELECT data FROM sro_ingestion_files WHERE path='semantics-request.json'"
+            ).fetchone()
+            assert json.loads(request) == wire
+        if interrupted:
+            raise RuntimeError("Host callback interrupted")
+        return proposed(wire)
+
+    result = ingest_ontology_source(source, db, model="fixture", complete=complete, adapter_id="fixture", execute=True)
+    assert result["status"] == ("unknown" if interrupted else "complete")
+    if interrupted:
+        assert result["error_type"] == "RuntimeError"
+    assert len(handles) == 2
+    for handle in handles:
+        with pytest.raises(sqlite3.ProgrammingError):
+            handle.execute("SELECT 1")
+
+
+@pytest.mark.parametrize("boundary", ["host", "http", "ocr"])
+@pytest.mark.parametrize("keep_run", [True, False])
+def test_external_call_can_replace_database_with_a_sqlite_backup(tmp_path, boundary, keep_run):
+    source = tmp_path / ("policy.png" if boundary == "ocr" else "policy.txt")
+    source.write_bytes(_image() if boundary == "ocr" else b"Request approval.")
+    db, backup = tmp_path / "ontology.sqlite", tmp_path / "replacement.sqlite"
+    replacements, proposals = [], []
+
+    def replace():
+        with closing(sqlite3.connect(db)) as original, closing(sqlite3.connect(backup)) as copy:
+            original.backup(copy)
+            if not keep_run:
+                with copy:
+                    copy.execute("DELETE FROM sro_ingestions")
+                    copy.execute("DELETE FROM sro_ingestion_files")
+        backup.replace(db)
+        replacements.append(True)
+
+    def complete(wire):
+        proposals.append(True)
+        if boundary != "ocr":
+            replace()
+        return proposed(wire)
+
+    if boundary == "http":
+        def transport(request):
+            return httpx.Response(200, json=complete(json.loads(request.content)))
+        options = dict(transport=httpx.MockTransport(transport), api_key="fixture")
+    else:
+        options = dict(complete=complete, adapter_id="fixture")
+        if boundary == "ocr":
+            def read(frame):
+                replace()
+                return {"lines": [{"text": "Request approval.", "box": [0, 0, 2, 2], "confidence": 1, "words": []}]}
+            read.signature = {"engine": "fixture", "version": "1"}
+            options.update(ocr="always", ocr_reader=read)
+
+    if keep_run:
+        receipt = ingest_ontology_source(source, db, model="fixture", execute=True, **options)
+        assert receipt["status"] == ontology_ingestion_status(db, receipt["run_id"])["status"] == "complete"
+        hit = search_ontology(db, kind="claim")["hits"][0]["reference"]
+        assert hit["snapshot_id"] == receipt["snapshot_id"]
+    else:
+        with pytest.raises(ValueError, match="ingestion receipt disappeared"):
+            ingest_ontology_source(source, db, model="fixture", execute=True, **options)
+        with closing(sqlite3.connect(db)) as connection:
+            for table in ("sro_ingestions", "sro_ingestion_files", "sro_entries"):
+                assert connection.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+    assert len(replacements) == 1
+    assert len(proposals) == int(keep_run or boundary != "ocr")
 
 
 def test_missing_host_adapter_identity_or_credential_does_not_submit(tmp_path, monkeypatch):

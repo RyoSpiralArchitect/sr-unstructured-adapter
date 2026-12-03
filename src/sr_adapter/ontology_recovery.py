@@ -1,6 +1,8 @@
 """Recompile a received semantic response against its exact saved request."""
+from contextlib import closing
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -118,12 +120,13 @@ def recover_ontology_ingestion(database, run_id, *, expected_snapshot=None):
             automatic_retries=0, semantic_validation="not_performed", stages=[])
         if plan is not None:
             receipt.update(ocr_plan=plan, ocr_pages_read=0, rendered_pages=0)
-        reused = _reserve_ingestion(database, receipt, key, expected_snapshot)
-        if reused is not None:
-            return reused
-        try:
-            return _finish_proposal(database, root, receipt, inputs, json.loads(raw_response), version, expected_snapshot)
-        except Exception as error:
-            receipt.update(status="failed", failure_reason="recovery_not_completed", error_type=type(error).__name__)
-            _save_run(database, receipt)
-            return receipt
+        with closing(sqlite3.connect(database, timeout=30)) as ledger:
+            reused = _reserve_ingestion(ledger, receipt, key, expected_snapshot)
+            if reused is not None:
+                return reused
+            try:
+                return _finish_proposal(database, ledger, root, receipt, inputs, json.loads(raw_response), version, expected_snapshot)
+            except Exception as error:
+                receipt.update(status="failed", failure_reason="recovery_not_completed", error_type=type(error).__name__)
+                _save_run(ledger, receipt)
+                return receipt
