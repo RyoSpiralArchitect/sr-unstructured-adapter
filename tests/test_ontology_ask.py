@@ -2,6 +2,7 @@ import json
 from unittest.mock import Mock
 
 import httpx
+import pytest
 
 from sr_adapter.cli import main
 from sr_adapter.local_ontology import import_ontology
@@ -12,6 +13,7 @@ from sr_adapter.relation_dataset_store import (
     verify_relation_dataset,
 )
 from sr_adapter.relation_views import project_relation_view
+from sr_adapter.visual_relations import verify_visual
 from test_ontology_ingest import proposed
 from test_relation_dataset import source as source, visual as visual
 from test_relation_semantics import declaration
@@ -221,11 +223,19 @@ def test_ask_refusal_retains_receipt_and_stops(tmp_path, monkeypatch, capsys):
     assert b"fixture-key" not in (run / "wire-00.request.json").read_bytes()
 
 
+@pytest.mark.parametrize("reviewed", [False, True])
 def test_ask_reopens_visual_citations_and_exports_archived_image(
-    source, visual, tmp_path, monkeypatch, capsys
+    source, visual, tmp_path, monkeypatch, capsys, reviewed
 ):
     base, semantic = tmp_path / "base", tmp_path / "semantic"
-    export_relation_dataset([visual], base, profile="visual")
+    review = None
+    if reviewed:
+        package, _ = verify_visual(visual)
+        review = {"version": 1, "reviewer": "fixture", "findings": [{
+            "package_id": package["package_id"], "reference_kind": "item", "reference_id": "n3",
+            "finding": "text_mismatch", "detail": "Check the saved image reading.",
+        }]}
+    export_relation_dataset([visual], base, profile="visual", review=review)
     dataset = verify_relation_dataset(base)
     overlay = declaration(dataset)
     nodes = project_relation_view(dataset, view="graph").rows()["nodes"]
@@ -282,14 +292,16 @@ def test_ask_reopens_visual_citations_and_exports_archived_image(
     evidence, item = sorted(result["citations"], key=lambda c: c["reference"]["id"])
     passage, = evidence["passages"]
     assert passage["text"] == "HD 0%出資"
-    assert passage["reading_status"] == "model_proposed_unverified"
+    status = "model_proposed_needs_review" if reviewed else "model_proposed_unverified"
+    assert passage["reading_status"] == status
     assert passage["location"]["page_label"] == "7"
     assert passage["location"]["box"] == {"x0": 0, "y0": 500, "x1": 500, "y1": 1000}
     assert item["passages"] == []
 
     show = ["knowledge", "ontology", "show-answer", str(run), "--citation"]
     assert main(show + [str(evidence["number"])]) == 0
-    assert "image page 7 (saved unverified image reading): HD 0%出資" in capsys.readouterr().out
+    marker = "saved image reading needs review" if reviewed else "saved unverified image reading"
+    assert f"image page 7 ({marker}): HD 0%出資" in capsys.readouterr().out
     for citation in (evidence, item):
         exported = tmp_path / f"archive-{citation['number']}.png"
         assert main(show + [

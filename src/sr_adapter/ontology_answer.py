@@ -103,7 +103,10 @@ def read_ontology_answer(run, *, citation=None, database=None, source_out=None):
     if source_out is not None:
         ref = entries[0]["reference"]
         value = inspections[canonical_json(ref)]["value"]
-        rows = (source["record"] for source in _bound_records(ref, value))
+        records = _bound_records(ref, value)
+        # Explicit evidence anchors identify the quoted source when available.
+        evidence = [record for record in records if record["table"] == "evidence"]
+        rows = (source["record"] for source in (evidence or records))
         packages = {
             (row["package_id"], row.get("source_sha256", row.get("image_sha256")))
             for row in rows
@@ -187,6 +190,8 @@ def format_ontology_answer(result, *, full_passages=False):
                 where += " (saved OCR reading)"
             if passage.get("reading_status") == "model_proposed_unverified":
                 where += " (saved unverified image reading)"
+            elif passage.get("reading_status") == "model_proposed_needs_review":
+                where += " (saved image reading needs review)"
             lines.append(f"  {where}: {text}")
     if result.get("exported_source"):
         lines.append(f"\nOriginal source: {result['exported_source']['path']}")

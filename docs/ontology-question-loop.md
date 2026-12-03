@@ -34,7 +34,7 @@ sr-adapt knowledge ontology show-answer answers/refresh-30 --citation 1 \
 the SQLite database with that snapshot intact. Export resolves the saved
 citation, verifies the original bytes and creates a new file. After an update,
 it still exports the version cited by the answer. OCR excerpts are saved
-readings. Visual citations show saved, unverified image labels when available.
+readings. Visual evidence passages show the saved label and its review status.
 The original file can be opened to check the reading against the page.
 Readable answers with incomplete citations stay available with
 `needs_review`. They return a nonzero exit code, as do failed runs.
