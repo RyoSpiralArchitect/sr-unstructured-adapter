@@ -49,7 +49,9 @@ combining narrative and visual inputs in one selection remains unsupported.
 
 `SemanticOverlay` version **1** produces **`relation_semantics/1`**, unchanged.
 `SemanticOverlayV2` version **2** adds exact text selectors on source arguments and
-produces **`relation_semantics/2`**. Both use the same projection, export and trace APIs.
+produces **`relation_semantics/2`**. Version **3** keeps those selectors and adds
+sourced axioms, individual class membership, and two binary logical operators.
+All three use the same projection, export and trace APIs.
 Each model's `model_json_schema()` exposes its strict input schema. Unknown
 fields, duplicate IDs, unresolved references and invalid forms are errors. IRIs
 are identifiers only; the implementation never fetches them.
@@ -82,9 +84,9 @@ The overlay includes `source_snapshot_id`, `author`, `description`, and these li
 | Input | Meaning |
 | --- | --- |
 | `terms` | Absolute IRI, kind `class / relation / role / individual`, label, description. Labels never establish identity. |
-| `axioms` | Explicit `subclass / subrelation / disjoint / equivalent / inverse` declarations between compatible kinds. These are not evaluated or expanded. `equivalent` supports classes/relations, not individual identity. |
+| `axioms` | Explicit `subclass / subrelation / disjoint / equivalent / inverse` declarations between compatible kinds. Version 3 also supports `instance_of` and ordered source citations. |
 | `roles` | Optional relation signatures: named roles, min/max occurrences, and permitted value kinds. Once a relation has a signature, its undeclared roles are rejected. |
-| `expressions` | `atom`, `and`, `or`, `not`, `implies`. Atoms have a declared relation and ordered, named role arguments; logical operators have ordered expression IDs. |
+| `expressions` | Atoms have a declared relation and ordered, named arguments. Logical operators take expression IDs: `and`, `or`, `not`, `implies`, plus binary `xor` and `iff` in version 3. |
 | `claims` | A stance on a **whole expression**: status, modality, basis, attribution, free-text context, optional validity interval and ordered source citations. |
 | `claim_links` | Explicit `supports / challenges / alternative_to / derived_from / qualifies` annotations between claims, with a note. They record the author's relation, not a proof or automatically detected conflict. |
 
@@ -94,6 +96,39 @@ The prototype validates vocabulary kinds, cardinality and allowed value kinds.
 It does not check membership of a source mention in a class, detect inconsistent
 disjointness, materialize subclasses, resolve individual identity or run rules.
 Class cycles are stored; recursive expression cycles are rejected.
+
+### Sourced class membership and compound rules (version 3)
+
+A register might say “Terminal A is a review terminal” on line 1 and “authentication
+is complete if and only if exactly one method is selected” on line 2. The
+membership declaration can cite line 1 independently of the rule's claim on line 2.
+These excerpts assume the terms and atom expressions have been declared.
+
+```json
+{
+  "axioms": [
+    {"id": "terminal-type", "kind": "instance_of", "left": "urn:demo:terminal-a",
+     "right": "urn:demo:review-terminal", "evidence": ["<line-1-source-node>"]}
+  ],
+  "expressions": [
+    {"id": "one-method", "package_id": "<package>", "operator": "xor", "operands": ["card", "otp"]},
+    {"id": "auth-rule", "package_id": "<package>", "operator": "iff", "operands": ["complete", "one-method"]}
+  ]
+}
+```
+
+The left endpoint of `instance_of` must be a declared individual, and the right
+endpoint a declared class. Every cited node must resolve to an original narrative
+evidence row or a saved visual inventory item. SQL stores the citations in
+`axiom_citations`, with their order and source package. A glossary may supply
+empty `expressions` and `claims` when it has at least one axiom. Both `xor`
+(exactly one) and `iff` (if and only if) take exactly two ordered operands.
+The adapter preserves this syntax and the stance of the enclosing claim.
+
+In SQLite, searching terms by `instance_of`, an axiom ID, or an endpoint label
+discovers directly related declarations. A term inspection includes those axioms
+and their cited source records. A claim inspection keeps the rule's own citations
+separate from the provenance of the vocabulary used to describe it.
 
 An expression's `package_id` anchors its declaration. IDs are unique across the
 overlay; source values can point to nodes from another explicitly selected package.

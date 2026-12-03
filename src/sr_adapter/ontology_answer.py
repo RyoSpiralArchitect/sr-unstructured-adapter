@@ -7,15 +7,53 @@ import re
 
 from .local_ontology import read_ontology_source
 from .ontology_response import citation_catalog, source_scope
+from .relation_semantics import PROFILES
 from .tables import canonical_json
 
 
+_ITEM_EVIDENCE_PROFILES = {profile for version, profile in PROFILES.items() if version >= 3}
+
+
+def _term_axiom_records(term_id, value):
+    """Select only original units cited by declarations having this term as an endpoint."""
+    declarations = {
+        axiom["id"]: axiom["evidence"]
+        for axiom in value.get("axioms", [])
+        if term_id in (axiom["left"], axiom["right"]) and axiom.get("evidence")
+    }
+    bindings = {}
+    for citation in value.get("axiom_citations", []):
+        axiom_id, node_id = citation["axiom_id"], citation["node_id"]
+        if axiom_id not in declarations:
+            continue
+        position = citation["position"]
+        if not 0 <= position < len(declarations[axiom_id]) or declarations[axiom_id][position] != node_id:
+            raise ValueError("Axiom citation differs from its ordered declaration")
+        key = (citation["source_package_id"], node_id)
+        bindings.setdefault(key, set()).add(axiom_id)
+    records = []
+    for source in value.get("axiom_source_records", []):
+        key = (source["record"]["package_id"], source["node_id"])
+        if key in bindings:
+            records.append({**source, "axiom_ids": sorted(bindings[key])})
+    return records
+
+
 def _bound_records(reference, value):
+    if reference["kind"] == "term":
+        return _term_axiom_records(reference["id"], value)
     if reference["kind"] != "claim":
         return []
     claim = next(c for c in value["claims"] if c["id"] == reference["id"])
     bound = set(claim["evidence"])
     return [source for source in value["source_records"] if source["node_id"] in bound]
+
+
+def _passage_records(records, value):
+    # Typed overlays can cite an inventory item directly in a claim or declaration.
+    return [source for source in records if source["table"] == "evidence" or (
+        source["table"] == "items" and ("axiom_ids" in source or value.get("profile") in _ITEM_EVIDENCE_PROFILES)
+    )]
 
 
 def _passages(records, context):
@@ -26,18 +64,17 @@ def _passages(records, context):
     }
     passages = []
     for source in records:
-        if source["table"] != "evidence":
-            continue
         row = source["record"]
         passage = {
             "node_id": source["node_id"],
             "package_id": row["package_id"],
             "source_name": row["source_name"],
         }
+        if "axiom_ids" in source:
+            passage["axiom_ids"] = source["axiom_ids"]
         if "image_sha256" in row:
             passage.update(
                 source_sha256=row["image_sha256"],
-                unit_order=row["evidence_order"],
                 reading_status=row["reading_status"],
                 location={
                     "page_label": row["page_label"],
@@ -45,6 +82,10 @@ def _passages(records, context):
                 },
                 text=row["label"],
             )
+            if source["table"] == "items":
+                passage["item_id"] = row["item_id"]
+            else:
+                passage["unit_order"] = row["evidence_order"]
         else:
             location = {
                 key: row[key]
@@ -62,7 +103,7 @@ def _passages(records, context):
                 text=row["text"],
             )
         passages.append(passage)
-    return sorted(passages, key=lambda p: (p["package_id"], p["unit_order"]))
+    return sorted(passages, key=lambda p: (p["package_id"], p.get("unit_order", 0), p.get("item_id", "")))
 
 
 def _numbered_citations(receipt):
@@ -104,14 +145,14 @@ def read_ontology_answer(run, *, citation=None, database=None, source_out=None):
             ref = entry["reference"]
             value = inspections[canonical_json(ref)]["value"]
             records = _bound_records(ref, value)
-            entry["passages"] = _passages(records, value.get("source_context", {}))
+            entry["passages"] = _passages(_passage_records(records, value), value.get("source_context", {}))
     result = {**receipt, "run": str(root), "citations": entries}
     if source_out is not None:
         ref = entries[0]["reference"]
         value = inspections[canonical_json(ref)]["value"]
         records = _bound_records(ref, value)
         # Explicit evidence anchors identify the quoted source when available.
-        evidence = [record for record in records if record["table"] == "evidence"]
+        evidence = _passage_records(records, value)
         rows = (source["record"] for source in (evidence or records))
         packages = {
             (row["package_id"], row.get("source_sha256", row.get("image_sha256")))
@@ -205,8 +246,17 @@ def format_ontology_answer(result, *, full_passages=False):
         lines.append(f"\n{title} @ {ref['snapshot_id'][:12]} · {ref['id']}")
         if not passages:
             lines.append("  No direct text passage in the saved citation.")
+        source_packages = {}
+        if ref["kind"] == "term" and len({p["package_id"] for p in passages}) > 1:
+            for passage in passages:
+                source_packages.setdefault(passage["source_name"], set()).add(passage["package_id"])
         for passage in passages:
             text, where = passage["text"].strip(), _location(passage["location"])
+            if source_packages:
+                source = passage["source_name"]
+                if len(source_packages[source]) > 1:
+                    source += f" ({passage['package_id']})"
+                where = f"{source} · {where}"
             if not full_passages and len(text) > 240:
                 text = text[:240] + "…"
             if passage.get("grounding") == "ocr_unverified":
@@ -215,6 +265,8 @@ def format_ontology_answer(result, *, full_passages=False):
                 where += " (saved unverified image reading)"
             elif passage.get("reading_status") == "model_proposed_needs_review":
                 where += " (saved image reading needs review)"
+            if "axiom_ids" in passage:
+                where += " (axioms: " + ", ".join(passage["axiom_ids"]) + ")"
             lines.append(f"  {where}: {text}")
     if result.get("exported_source"):
         lines.append(f"\nOriginal source: {result['exported_source']['path']}")

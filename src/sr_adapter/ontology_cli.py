@@ -8,6 +8,7 @@ import uuid
 
 def add_parser(commands):
     from .local_ontology import DEFAULT_LIST_LIMIT, MAX_BATCH_INSPECTIONS, SEARCH_VERIFICATION_MODES
+    from .semantic_proposals import RAW_PROPOSAL_VERSIONS, UNIVERSAL_VERSION
 
     parser = commands.add_parser("ontology", help="Ingest raw sources into one reusable local SQLite ontology")
     sub = parser.add_subparsers(dest="ontology_command", required=True)
@@ -23,8 +24,8 @@ def add_parser(commands):
             command.add_argument("--collection", default="default")
         if name == "ingest":
             command.add_argument("--model", default="gpt-6-luna")
-            command.add_argument("--proposal-version", type=int, choices=(3, 4, 5), default=5,
-                                 help="Generation protocol; v5 uses one profile for all source formats (OCR requires v4+)")
+            command.add_argument("--proposal-version", type=int, choices=RAW_PROPOSAL_VERSIONS, default=UNIVERSAL_VERSION,
+                                 help="Generation protocol (default v5, OCR requires v4+). V6 supports cited instance_of and binary xor/iff.")
             command.add_argument("--ocr", choices=("auto", "always"), help="Read PDF/image pages locally, retaining pixels for the model")
             command.add_argument("--ocr-engine", choices=("auto", "vision", "tesseract"), default="auto")
             command.add_argument("--ocr-languages", nargs="+", help="Engine-specific language identifiers")

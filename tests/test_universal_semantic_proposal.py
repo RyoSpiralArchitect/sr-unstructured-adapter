@@ -21,13 +21,14 @@ from test_proposal_vocabulary import reading
 from test_visual_relations import INVENTORY, response
 
 
-# Captured before adding v5, over this exact deterministic text source. These
+# Captured before adding the next generation version, over this deterministic text source. These
 # cover the complete request, including instructions, context and strict schema.
 LEGACY_REQUEST_HASHES = {
     1: "99583a842b55542e5c0f28ade0ccea59084b1d63b3b76292bd29cf24c2a482ba",
     2: "cb246ce46c36a418a15084a1039902ce7d88506dbd7cb3624c8362f8516e85c2",
     3: "de500248c02ccef00274c358d090854f819fb43a569e97fa15c168d4bcac4e44",
     4: "7db09bf9e9dbb30e6b251c2546c68c3750c221f84b31a6cc783531d41c255c7c",
+    5: "e55ebdc887f5b9967d13eade068235fb34871d2804c91acdd93337fa4f344aa7",
 }
 
 
@@ -42,6 +43,8 @@ def test_legacy_complete_wire_requests_and_fingerprint_remain_frozen(tmp_path):
     assert key == "dc6e44c913d27d960bb1863f8d87c4cd0e718980c856ebbe0e88302b66812ee0"
     assert key == _request_key("source.txt", sha256(data), "fixture", "fixture", legacy, None, proposal_version=3)
     assert key != _request_key("source.txt", sha256(data), "fixture", "fixture", legacy, None, proposal_version=5)
+    assert (_request_key("source.txt", sha256(data), "fixture", "fixture", legacy, None, proposal_version=5)
+            != _request_key("source.txt", sha256(data), "fixture", "fixture", legacy, None, proposal_version=6))
     # OCR identity historically hashes the plan and v4 config before rendering.
     plan = {"saved_plan": "fixture", "source_sha256": sha256(data)}
     old_fields = {"version": 2, "plan": plan, "provider": "fixture",
@@ -51,6 +54,8 @@ def test_legacy_complete_wire_requests_and_fingerprint_remain_frozen(tmp_path):
     assert old_key == _request_key("source.txt", sha256(data), "fixture", "fixture", None, plan)
     assert old_key == _request_key("source.txt", sha256(data), "fixture", "fixture", None, plan, proposal_version=4)
     assert old_key != _request_key("source.txt", sha256(data), "fixture", "fixture", None, plan, proposal_version=5)
+    assert (_request_key("source.txt", sha256(data), "fixture", "fixture", None, plan, proposal_version=5)
+            != _request_key("source.txt", sha256(data), "fixture", "fixture", None, plan, proposal_version=6))
 
 
 @pytest.mark.parametrize("kind", ["native", "ocr", "visual"])
@@ -129,7 +134,8 @@ def test_default_v5_cached_source_skips_model_and_ocr(kind, tmp_path, monkeypatc
             complete=lambda wire: pytest.fail("Protocol replacement called model"), adapter_id="fixture", execute=True, **options)
 
 
-@pytest.mark.parametrize("kind,version", [("native", 3), ("ocr", 4), ("native", 4), ("native", 5), ("ocr", 5), ("visual", 5)])
+@pytest.mark.parametrize("kind,version", [("native", 3), ("ocr", 4), ("native", 4), ("native", 5), ("ocr", 5), ("visual", 5),
+                                          ("ocr", 6), ("visual", 6)])
 def test_recovery_reproduces_saved_actual_protocol_without_calls(kind, version, tmp_path, monkeypatch):
     source, db = tmp_path / ("source.txt" if kind == "native" else "source.png"), tmp_path / "memory.sqlite"
     source.write_bytes(b"Review requires approval." if kind == "native" else image())
@@ -164,7 +170,7 @@ def test_recovery_reproduces_saved_actual_protocol_without_calls(kind, version, 
 def test_raw_cli_protocol_override_and_invalid_ocr_are_explicit(tmp_path, capsys):
     source = tmp_path / "source.txt"
     source.write_text("Review requires approval.")
-    for version in (3, 4, 5):
+    for version in (3, 4, 5, 6):
         assert cli_main(["knowledge", "ontology", "ingest", str(source), "--database", str(tmp_path / f"v{version}.sqlite"),
             "--proposal-version", str(version)]) == 0
         assert json.loads(capsys.readouterr().out)["proposal_version"] == version
@@ -172,7 +178,7 @@ def test_raw_cli_protocol_override_and_invalid_ocr_are_explicit(tmp_path, capsys
         ingest_ontology_source(source, tmp_path / "invalid.sqlite", proposal_version=3, ocr="auto", ocr_reader=Reader())
 
 
-def test_standalone_cli_exposes_v5_and_retains_v2_default(tmp_path, monkeypatch, capsys):
+def test_standalone_cli_exposes_latest_versions_and_retains_v2_default(tmp_path, monkeypatch, capsys):
     import sr_adapter.semantic_proposal_runtime as runtime
     versions = []
 
@@ -184,5 +190,6 @@ def test_standalone_cli_exposes_v5_and_retains_v2_default(tmp_path, monkeypatch,
     args = ["propose", "unused-input", "--out", str(tmp_path / "unused-output"), "--model", "fixture"]
     assert runtime.main(args) == 0
     assert runtime.main(args + ["--proposal-version", "5"]) == 0
-    assert versions == [VERSION, 5] == [2, 5]
+    assert runtime.main(args + ["--proposal-version", "6"]) == 0
+    assert versions == [VERSION, 5, 6] == [2, 5, 6]
     capsys.readouterr()

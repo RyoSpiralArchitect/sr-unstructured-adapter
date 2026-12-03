@@ -19,7 +19,7 @@ from .relation_dataset import Column, RelationDataset, RelationTable
 from .relation_dataset_store import (MAX_BYTES, _create_sql, _hashes, _key, _load_dataset,
     _read_sql_table, _verify_payloads, _write_sqlite_dataset)
 from .relation_receiver import ReceiverConflict, _collection, _snapshot
-from .relation_semantics import _Semantics, normalize_overlay, trace_semantic_claim
+from .relation_semantics import PROFILES as SEMANTIC_PROFILES, _Semantics, normalize_overlay, trace_semantic_claim
 from .tables import canonical_json, identifier
 
 _SCHEMA = {
@@ -193,7 +193,7 @@ def _archive_files(bundle):
     else:
         semantic, files = _load_dataset(root, allow_view=True)
         semantic_files = files
-    if semantic.profile not in {"relation_semantics/1", "relation_semantics/2"}:
+    if semantic.profile not in SEMANTIC_PROFILES.values():
         raise ValueError("Import a semantic overlay or completed semantic proposal bundle")
     inputs = {name.removeprefix("input/"): data for name, data in semantic_files.items() if name.startswith("input/")}
     source = _verify_payloads(json.loads(inputs.pop("manifest.json")), inputs, allow_view=False)
@@ -286,6 +286,8 @@ def _claim_search_parts(semantics, claim):
     parts = [claim.id, claim.context, claim.attributed_to]
     predicates = []
     for expr in _reachable(semantics, claim.expression_id):
+        if semantics.model.version >= 3:
+            parts.append(expr.operator)
         if expr.predicate is not None:
             term = semantics.terms[expr.predicate]
             predicates.append({"iri": term.iri, "label": term.label})
@@ -322,10 +324,13 @@ def list_ontologies(database, *, collection="default", limit=DEFAULT_LIST_LIMIT,
         schemas = _dataset_schemas(connection) if min(total - offset, limit) > 1 else None
         for name, _, snapshot in _selected(connection, collection, limit=limit, offset=offset):
             compiled, semantic = _read_semantics(connection, snapshot, schemas=schemas)
-            entries.append({"name": name, "snapshot_id": snapshot, "profile": semantic.profile,
+            entry = {"name": name, "snapshot_id": snapshot, "profile": semantic.profile,
                 "source_snapshot_id": compiled.source.snapshot, "author": compiled.model.author,
                 "term_count": len(compiled.terms), "claim_count": len(compiled.claims),
-                "sources": list(compiled.source.sources.values())})
+                "sources": list(compiled.source.sources.values())}
+            if compiled.model.version >= 3:
+                entry["axiom_count"] = len(compiled.model.axioms)
+            entries.append(entry)
     return {**_receipt(collection), "entries": entries, "total": total,
             "limit": limit, "offset": offset, "has_more": offset + limit < total}
 
@@ -373,12 +378,21 @@ def _search_rows(semantics, *, claims=True, terms=True, max_text_chars=None):
                 "context": claim.context, "predicates": predicates, "scope_included": False,
             })
     if terms:
+        axiom_parts = {}
+        if semantics.model.version >= 3:
+            for axiom in semantics.model.axioms:
+                for iri in {axiom.left, axiom.right}:
+                    peer = axiom.right if iri == axiom.left else axiom.left
+                    axiom_parts.setdefault(iri, []).extend((
+                        axiom.kind, axiom.id, peer, semantics.terms[peer].label, axiom.note,
+                    ))
         for key in sorted(semantics.terms):
             term = semantics.terms[key]
             summary = term.model_dump()
             summary["term_kind"] = summary.pop("kind")
             summary["declarations_included"] = False
-            text = _fold_search_text((term.iri, term.label, term.description), max_text_chars)
+            parts = [term.iri, term.label, term.description, *axiom_parts.get(key, ())]
+            text = _fold_search_text(parts, max_text_chars)
             yield ("term", key, text, summary)
 
 
@@ -599,15 +613,23 @@ def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocab
         else:
             term = semantics.term(id)
             roles = [r.model_dump() for r in semantics.model.roles if id in (r.predicate, r.role)]
-            axioms = [a.model_dump() for a in semantics.model.axioms if id in (a.left, a.right)]
-            referenced = {id} | {v[k] for v in roles for k in ("predicate", "role")} | {v[k] for v in axioms for k in ("left", "right")}
+            axioms = [a for a in semantics.model.axioms if id in (a.left, a.right)]
+            referenced = {id} | {v[k] for v in roles for k in ("predicate", "role")} | {iri for a in axioms for iri in (a.left, a.right)}
             claims = []
             for claim in semantics.claims.values():
                 if any(expr.predicate == id or any(arg.role == id or (arg.value.kind == "term" and arg.value.iri == id)
                     for arg in expr.arguments) for expr in _reachable(semantics, claim.expression_id)):
                     claims.append({"collection": collection, "name": name, "snapshot_id": snapshot, "kind": "claim", "id": claim.id})
             value = {"term": term.model_dump(), "terms": [semantics.terms[key].model_dump() for key in sorted(referenced)],
-                     "roles": roles, "axioms": axioms, "claim_references": claims}
+                     "roles": roles, "axioms": [a.model_dump() for a in axioms], "claim_references": claims}
+            if semantics.model.version >= 3:
+                value.update(semantics.axiom_provenance(axioms))
+                units = {(row["record"]["package_id"], row["record"]["unit_id"])
+                         for row in value["axiom_source_records"] if row["table"] == "evidence"}
+                if units:
+                    value["source_context"] = {"locations": [
+                        row for row in semantics.source.rows["locations"] if (row["package_id"], row["unit_id"]) in units
+                    ]}
         review = inspect_vocabulary(connection, semantics, snapshot, referenced, vocabulary_offset)
         if review["has_more"]:
             review["next_inspect"] = {"name": "inspect_ontology", "arguments": {"collection": collection, "name": name,
