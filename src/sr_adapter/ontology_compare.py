@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .knowledge import sha256
-from .local_ontology import inspect_ontology
+from .local_ontology import _inspection_loader, _reader, inspect_ontology
 from .ontology_context import pack_ontology_context
 from .tables import canonical_json
 
@@ -46,7 +46,7 @@ def _primary(inspection):
     return claim, selected, [t for t in value["terms"] if t["iri"] in symbols]
 
 
-def compare_ontology_claims(database, *, left, right, include_evidence=True, _connect=None):
+def compare_ontology_claims(database, *, left, right, include_evidence=True, _connect=None, _load_semantics=None):
     """Expose differences for a selected pair. This is not contradiction detection."""
     for reference in (left, right):
         if (
@@ -57,7 +57,14 @@ def compare_ontology_claims(database, *, left, right, include_evidence=True, _co
             raise ValueError("Compare two exact pinned claim references")
     if type(include_evidence) is not bool:
         raise ValueError("Use a boolean evidence selection")
-    inspections = [inspect_ontology(database, _connect=_connect, **ref) for ref in (left, right)]
+    with _reader(database, _connect=_connect) as connection:
+        load_semantics = _inspection_loader() if _load_semantics is None else _load_semantics
+        inspections = [
+            inspect_ontology(database, _connect=lambda: connection, _load_semantics=load_semantics, **ref)
+            for ref in (left, right)
+        ]
+    # A standalone pair only needs its inspection receipts while packing evidence.
+    del load_semantics
     claims, expressions, terms = zip(*(_primary(value) for value in inspections))
     same_entry = (left["collection"], left["name"]) == (
         right["collection"],

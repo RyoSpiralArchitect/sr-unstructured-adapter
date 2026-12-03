@@ -67,6 +67,12 @@ inspections and request bytes; exhaustion returns `incomplete`, never silent
 truncation or automatic retries. Request/response files and successful tool
 results survive later failures. Host callbacks own credentials and network use.
 
+Within a turn, successive inspection and comparison actions on the same
+snapshot share its verified SQLite rows. Each action still checks that its
+reference belongs to the named collection and document, and uses the existing
+operation and inspection budgets. The next turn verifies the data again.
+Hosts collecting their own search hits can also [inspect several exact references together](local-ontology.md#read-several-search-hits-together).
+
 Both `answer_ontology_question` and the provider wrapper
 `sr_adapter.ontology_ask.ask_ontology` accept `snapshot_mode="wal"` for an already-WAL
 database on a local filesystem. The loop starts one read transaction before its

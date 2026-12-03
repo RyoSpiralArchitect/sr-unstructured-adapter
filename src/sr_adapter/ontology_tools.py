@@ -137,7 +137,7 @@ class OntologyTools(RelationEvidenceTools):
             ]
         ]
 
-    def call(self, name, arguments):
+    def call(self, name, arguments, *, _load_semantics=None):
         if name not in {definition["name"] for definition in self.definitions()}:
             return _failure(
                 "unknown_tool",
@@ -167,6 +167,7 @@ class OntologyTools(RelationEvidenceTools):
                     right=references[1],
                     include_evidence=False,
                     _connect=self._connect,
+                    _load_semantics=_load_semantics,
                 )
             elif name == "list_ontologies":
                 result = list_ontologies(
@@ -207,7 +208,7 @@ class OntologyTools(RelationEvidenceTools):
                     }
             else:
                 result = inspect_ontology(
-                    self.database, _connect=self._connect, **arguments
+                    self.database, _connect=self._connect, _load_semantics=_load_semantics, **arguments
                 )
             result.update(tool=name, tool_contract_version=1, guidance=GUIDANCE)
             size = len(canonical_json(result))

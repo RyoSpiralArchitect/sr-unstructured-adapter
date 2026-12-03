@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 import json
 import sqlite3
+import weakref
 
 import pytest
 
@@ -227,7 +228,8 @@ def test_session_pins_catalog_before_model_changes_original(saved, tmp_path):
     assert result["status"] == "needs_review"
 
 
-def test_question_reuses_the_pinned_reader_across_tools(saved, tmp_path, monkeypatch):
+@pytest.mark.parametrize("next_tool", ["list_ontologies", "search_ontology"])
+def test_question_reuses_the_pinned_reader_across_tools(saved, tmp_path, monkeypatch, next_tool):
     db = tmp_path / "db"
     import_ontology(saved[1], db, name="policy")
     options = {"collection": "default", "kind": "claim", "query": ""}
@@ -236,6 +238,18 @@ def test_question_reuses_the_pinned_reader_across_tools(saved, tmp_path, monkeyp
     ]
     reader = local_ontology._reader
     opened = []
+    read_semantics = local_ontology._read_semantics
+    snapshots_read = []
+    readbacks = []
+
+    def count_readback(connection, snapshot, **kwargs):
+        assert all(ref() is None for ref in readbacks)
+        snapshots_read.append(snapshot)
+        result = read_semantics(connection, snapshot, **kwargs)
+        readbacks.extend(weakref.ref(dataset) for dataset in result)
+        return result
+
+    monkeypatch.setattr(local_ontology, "_read_semantics", count_readback)
 
     @contextmanager
     def record_reader(database, *, _connect=None):
@@ -262,22 +276,40 @@ def test_question_reuses_the_pinned_reader_across_tools(saved, tmp_path, monkeyp
         },
         {"name": "inspect_ontology", "arguments": left},
     ]
+    inspection = actions[-1]
+    discovery_args = (
+        {"collection": "default"} if next_tool == "list_ontologies"
+        else {**options, "verification": "canonical"}
+    )
+    actions.append({"name": next_tool, "arguments": discovery_args})
+
+    def complete(request):
+        if not request["history"]:
+            return {"actions": actions, "answer": None}
+        # Compare and inspect share one readback, between two discovery reads.
+        assert snapshots_read == [left["snapshot_id"]] * 3
+        return {"actions": [inspection], "answer": None}
+
     run = tmp_path / "run"
     result = answer_ontology_question(
         db,
         collections=("default",),
         question="q",
         target_names=("policy",),
-        complete=lambda _: {"actions": actions, "answer": None},
+        complete=complete,
         destination=run,
-        max_rounds=1,
+        max_rounds=2,
     )
     assert result["reason"] == "round_budget" and result["inspection_count"] == 1
+    # Repeating the inspection on the next turn rechecks the version and still
+    # charges a tool call. The distinct inspected page count remains one.
+    assert snapshots_read == [left["snapshot_id"]] * 4
+    assert result["tool_calls"] == 6
     assert result["target_sources"] == [
         {key: left[key] for key in ("collection", "name", "snapshot_id")}
     ]
     history = json.loads((run / "history.json").read_bytes())
-    assert [step["result"]["status"] for step in history] == ["complete"] * 4
+    assert [step["result"]["status"] for step in history] == ["complete"] * 6
     [(copied, connection)] = opened
     assert copied != db and not copied.exists()
     with pytest.raises(sqlite3.ProgrammingError):

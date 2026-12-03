@@ -10,7 +10,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 
 from .knowledge_store import atomic_json
-from .local_ontology import _PinnedSearchCache, _reader, pin_ontology_targets
+from .local_ontology import _PinnedSearchCache, _inspection_loader, _reader, pin_ontology_targets
 from .ontology_context import pack_ontology_context
 from .ontology_response import (
     MAX_ACTIONS_PER_TURN,
@@ -238,6 +238,7 @@ def answer_ontology_question(
                 if receipt["tool_calls"] + len(actions) > max_tool_calls:
                     receipt.update(status="incomplete", reason="tool_budget")
                     break
+                load_semantics = None
                 for action in actions:
                     if type(action) is not dict or set(action) != {"name", "arguments"}:
                         raise ValueError("Invalid tool action")
@@ -273,7 +274,13 @@ def answer_ontology_question(
                             "error": {"code": "inspection_budget"},
                         }
                     else:
-                        result = tools.call(name, args)
+                        # Only consecutive inspections and comparisons share a full readback.
+                        # Discovery tools can reconstruct a snapshot independently.
+                        if name not in ("inspect_ontology", "compare_ontology_claims"):
+                            load_semantics = None
+                        elif load_semantics is None:
+                            load_semantics = _inspection_loader()
+                        result = tools.call(name, args, _load_semantics=load_semantics)
                     if result.get("status") == "complete" and name == "search_ontology":
                         discovered.update(
                             _key(hit["reference"]) for hit in result["hits"]
@@ -295,6 +302,7 @@ def answer_ontology_question(
                             "evidence_in_packed_context": True,
                         }
                     history.append({"action": action, "result": result})
+                del load_semantics
                 atomic_json(root / "history.json", history)
                 atomic_json(root / "inspections.json", list(inspections.values()))
             else:
