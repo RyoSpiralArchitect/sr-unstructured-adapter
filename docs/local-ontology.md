@@ -238,6 +238,20 @@ ontology for the selected reference. The index build receipt reports how many
 snapshots were indexed or exceeded the budget. Search is read-only and the index
 survives restarts.
 
+For a search that verifies the stored ontology tables for every selected
+snapshot, including a search with zero hits, pass `verification="canonical"`
+to `search_ontology` in Python or include `"verification": "canonical"` in the
+tool arguments. Pagination preserves the verification mode. Canonical search
+reads the selected snapshots within one read transaction and checks their
+source datasets and semantic projections. A successful receipt sets
+`readback_verified` to `true`. The default `auto` uses the available search
+index and falls back to the ontology tables for uncovered snapshots.
+
+```bash
+sr-adapt knowledge ontology search 'approval' --name policy.docx \
+  --verification canonical --database ontology.sqlite
+```
+
 `ontology list --limit 25 --offset 50` opens a catalog page without loading the
 other documents' ontology details. The CLI and local API default to 50 entries
 per page. Model-facing tools advertise smaller pages and provide `next_list`
