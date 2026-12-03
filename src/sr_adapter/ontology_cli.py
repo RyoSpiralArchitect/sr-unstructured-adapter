@@ -1,11 +1,13 @@
 """Local ontology CLI; provider calls require an explicit --execute."""
+from contextlib import nullcontext
 import json
 from pathlib import Path
+import sys
 import uuid
 
 
 def add_parser(commands):
-    from .local_ontology import DEFAULT_LIST_LIMIT, SEARCH_VERIFICATION_MODES
+    from .local_ontology import DEFAULT_LIST_LIMIT, MAX_BATCH_INSPECTIONS, SEARCH_VERIFICATION_MODES
 
     parser = commands.add_parser("ontology", help="Ingest raw sources into one reusable local SQLite ontology")
     sub = parser.add_subparsers(dest="ontology_command", required=True)
@@ -56,6 +58,11 @@ def add_parser(commands):
         if name == "call":
             command.add_argument("tool")
             command.add_argument("--arguments", type=Path, required=True, help="JSON object of tool arguments")
+    batch = sub.add_parser("inspect-batch", help="Read an ordered list of exact search references together")
+    batch.add_argument("--database", required=True, type=Path)
+    batch.add_argument("--references", required=True, type=Path,
+                       help=f"JSON array of 1..{MAX_BATCH_INSPECTIONS} search references (128 KiB maximum); use - for stdin")
+    batch.add_argument("--packed", action="store_true", help="Return losslessly packed evidence for a model")
     index = sub.add_parser("index", help="Build or refresh the local search index")
     index.add_argument("--database", required=True, type=Path)
     ask = sub.add_parser("ask", help="Ask Luna about named documents and save the answer")
@@ -106,6 +113,20 @@ def handle(args):
         return read_ontology_answer(
             args.run, citation=args.citation, database=args.database, source_out=args.source_out,
         )
+    if command == "inspect-batch":
+        from .local_ontology import inspect_ontology_batch
+
+        source = nullcontext(sys.stdin.buffer) if args.references == Path("-") else args.references.open("rb")
+        with source as stream:
+            raw = stream.read(128 * 1024 + 1)
+        if len(raw) > 128 * 1024:
+            raise ValueError("Reference list exceeds 128 KiB")
+        inspections = inspect_ontology_batch(args.database, references=json.loads(raw))
+        if args.packed:
+            from .ontology_context import pack_ontology_context
+
+            return {"status": "complete", "context": pack_ontology_context(inspections)}
+        return {"status": "complete", "inspections": inspections}
     if command == "ingest":
         from .ontology_ingest import ingest_ontology_source
         return ingest_ontology_source(args.source, args.database, model=args.model, collection=args.collection,

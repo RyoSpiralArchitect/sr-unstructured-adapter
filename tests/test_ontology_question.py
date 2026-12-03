@@ -236,6 +236,14 @@ def test_question_reuses_the_pinned_reader_across_tools(saved, tmp_path, monkeyp
     ]
     reader = local_ontology._reader
     opened = []
+    read_semantics = local_ontology._read_semantics
+    snapshots_read = []
+
+    def count_readback(connection, snapshot, **kwargs):
+        snapshots_read.append(snapshot)
+        return read_semantics(connection, snapshot, **kwargs)
+
+    monkeypatch.setattr(local_ontology, "_read_semantics", count_readback)
 
     @contextmanager
     def record_reader(database, *, _connect=None):
@@ -262,22 +270,34 @@ def test_question_reuses_the_pinned_reader_across_tools(saved, tmp_path, monkeyp
         },
         {"name": "inspect_ontology", "arguments": left},
     ]
+    def complete(request):
+        if not request["history"]:
+            return {"actions": actions, "answer": None}
+        # List verifies the catalog entry once. Compare and inspect share a
+        # second full readback of the same immutable version during this turn.
+        assert snapshots_read == [left["snapshot_id"]] * 2
+        return {"actions": [actions[-1]], "answer": None}
+
     run = tmp_path / "run"
     result = answer_ontology_question(
         db,
         collections=("default",),
         question="q",
         target_names=("policy",),
-        complete=lambda _: {"actions": actions, "answer": None},
+        complete=complete,
         destination=run,
-        max_rounds=1,
+        max_rounds=2,
     )
     assert result["reason"] == "round_budget" and result["inspection_count"] == 1
+    # Repeating the inspection on the next turn rechecks the version and still
+    # charges a tool call. The distinct inspected page count remains one.
+    assert snapshots_read == [left["snapshot_id"]] * 3
+    assert result["tool_calls"] == 5
     assert result["target_sources"] == [
         {key: left[key] for key in ("collection", "name", "snapshot_id")}
     ]
     history = json.loads((run / "history.json").read_bytes())
-    assert [step["result"]["status"] for step in history] == ["complete"] * 4
+    assert [step["result"]["status"] for step in history] == ["complete"] * 5
     [(copied, connection)] = opened
     assert copied != db and not copied.exists()
     with pytest.raises(sqlite3.ProgrammingError):

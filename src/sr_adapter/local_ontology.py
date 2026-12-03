@@ -6,13 +6,14 @@ SQLite, with no Parquet, external folders, model, or cloud service.
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
-from functools import cache
+from functools import cache, lru_cache
 import json
 from pathlib import Path
 import sqlite3
 from unicodedata import unidata_version
 
 from .knowledge import sha256
+from .ontology_context import MAX_RAW_BYTES
 from .ontology_vocabulary import inspect_vocabulary
 from .relation_dataset import Column, RelationDataset, RelationTable
 from .relation_dataset_store import (MAX_BYTES, _create_sql, _hashes, _key, _load_dataset,
@@ -35,6 +36,7 @@ _SEARCH_INDEX_SQL = (
 _SEARCH_INDEX_FORMAT = f"literal_casefold/1/{unidata_version}"
 _MAX_INDEX_BYTES = 8 * 1024 * 1024
 MAX_TARGET_NAMES = 50
+MAX_BATCH_INSPECTIONS = 12
 DEFAULT_LIST_LIMIT = 50
 SEARCH_VERIFICATION_MODES = ("auto", "canonical")
 GUIDANCE = (
@@ -557,16 +559,23 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
         "total": total, "limit": limit, "offset": offset, "has_more": offset + limit < total, "hits": hits}
 
 
-def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocabulary_offset=0, _connect=None):
+def _inspection_loader():
+    """Create a single-entry semantic readback cache for one pinned read transaction."""
+    return lru_cache(maxsize=1)(_read_semantics)
+
+
+def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocabulary_offset=0,
+                     _connect=None, _load_semantics=None):
     """Use the exact search reference, retaining the whole claim and its dissent."""
     _snapshot(snapshot_id)
     if type(vocabulary_offset) is not int or not 0 <= vocabulary_offset <= 9223372036854775807:
         raise ValueError("Use a nonnegative vocabulary archive offset")
-    if kind not in {"claim", "term"} or not isinstance(id, str) or not 1 <= len(id) <= 256:
+    if kind not in ("claim", "term") or not isinstance(id, str) or not 1 <= len(id) <= 256:
         raise ValueError("Use a claim/term reference returned by search")
     with _reader(database, _connect=_connect) as connection:
         _, active, snapshot = next(_selected(connection, collection, name, snapshot_id))
-        semantics, _ = _read_semantics(connection, snapshot)
+        load = _read_semantics if _load_semantics is None else _load_semantics
+        semantics, _ = load(connection, snapshot)
         if kind == "claim":
             value = trace_semantic_claim(semantics.source.dataset, semantics.data, claim_id=id)
             referenced = set()
@@ -596,6 +605,45 @@ def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocab
         value["vocabulary_review"] = review
     return {**_receipt(collection), "reference": {"collection": collection, "name": name,
         "snapshot_id": snapshot, "kind": kind, "id": id}, "active_snapshot_id": active, "value": value}
+
+
+def inspect_ontology_batch(database, *, references):
+    """Inspect 1..12 exact search references in one read-only transaction, in input order.
+
+    Each item has the same fields as a search reference, plus an optional
+    vocabulary_offset. The entire JSON result must fit the context packing
+    input budget. Invalid inputs and failed readbacks raise without returning
+    a partial batch.
+    """
+    fields = {"collection", "name", "snapshot_id", "kind", "id"}
+    grouped = {}
+    count = 0
+    for count, reference in enumerate(references, start=1):
+        if count > MAX_BATCH_INSPECTIONS:
+            raise ValueError(f"Use 1..{MAX_BATCH_INSPECTIONS} inspection references")
+        if (type(reference) is not dict or not fields <= reference.keys()
+                or not reference.keys() <= fields | {"vocabulary_offset"}):
+            raise ValueError("Use exact search references with an optional vocabulary_offset")
+        _snapshot(reference["snapshot_id"])
+        grouped.setdefault(reference["snapshot_id"], []).append((count - 1, reference.copy()))
+    if not count:
+        raise ValueError(f"Use 1..{MAX_BATCH_INSPECTIONS} inspection references")
+
+    results = [None] * count
+    size = 2 + count - 1  # Array brackets and commas in compact JSON.
+    with _reader(database) as connection:
+        def connect():
+            return connection
+
+        load = _inspection_loader()
+        for entries in grouped.values():
+            for index, reference in entries:
+                item = inspect_ontology(database, **reference, _connect=connect, _load_semantics=load)
+                size += len(canonical_json(item))
+                if size > MAX_RAW_BYTES:
+                    raise ValueError("Batch inspections exceed the expanded context byte budget")
+                results[index] = item
+    return results
 
 
 def read_ontology_source(database, *, collection, name, snapshot_id, package_id):

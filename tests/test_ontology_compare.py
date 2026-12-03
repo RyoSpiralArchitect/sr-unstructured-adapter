@@ -2,6 +2,7 @@ from copy import deepcopy
 
 import pytest
 
+from sr_adapter import local_ontology
 from sr_adapter.local_ontology import import_ontology, search_ontology
 from sr_adapter.ontology_compare import (
     compare_ontology_claims,
@@ -91,6 +92,25 @@ def test_compare_keeps_primary_dissent_and_both_complete_scopes(saved, tmp_path)
         reviewed["review_status"] == "unverified"
         and not reviewed["identity_established"]
     )
+
+
+def test_comparison_readback_is_shared_within_each_pair(saved, tmp_path, monkeypatch):
+    db = tmp_path / "pairs.sqlite"
+    imported = import_ontology(saved[1], db)
+    left, right = [hit["reference"] for hit in search_ontology(db, kind="claim")["hits"]]
+    reads = []
+    read_semantics = local_ontology._read_semantics
+
+    def record(connection, snapshot, **kwargs):
+        reads.append((connection, snapshot))
+        return read_semantics(connection, snapshot, **kwargs)
+
+    monkeypatch.setattr(local_ontology, "_read_semantics", record)
+    for _ in range(2):
+        result = compare_ontology_claims(db, left=left, right=right)
+        assert result["references"] == [left, right]
+    assert [snapshot for _, snapshot in reads] == [imported["snapshot_id"]] * 2
+    assert reads[0][0] is not reads[1][0]
 
 
 def test_versions_and_shared_names_never_choose_winner(saved, tmp_path):

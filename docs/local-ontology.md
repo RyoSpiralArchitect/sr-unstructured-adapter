@@ -166,6 +166,40 @@ Claim evidence remains available. Unknown aliases, wrong source-table selectors,
 malformed selectors and role constraints that exclude unknown still reject the
 proposal. Earlier protocols retain their strict selector validation.
 
+### Read several search hits together
+
+When a search finds a policy and an exception in another document, copy the
+`reference` from each hit. Pass those references in the order you want to cite
+them. The batch reads all requested versions in one SQLite transaction. Each
+inspection includes its own document name, snapshot ID and original evidence.
+A missing reference fails the whole batch.
+
+```python
+import json
+from pathlib import Path
+
+from sr_adapter.local_ontology import inspect_ontology_batch, search_ontology
+
+hits = search_ontology("ontology.sqlite", collection="default",
+                       query="approval", kind="claim", limit=4)["hits"]
+references = [hit["reference"] for hit in hits]
+if references:
+    inspections = inspect_ontology_batch("ontology.sqlite", references=references)
+    Path("refs.json").write_text(json.dumps(references), encoding="utf-8")
+```
+
+The saved references can also supply evidence to a model.
+
+```bash
+sr-adapt knowledge ontology inspect-batch --database ontology.sqlite --references refs.json --packed
+```
+
+The CLI accepts a JSON array of 1–12 exact references. Use `--references -` to
+read that array from standard input. Omit `--packed` to return the individual
+receipts under `inspections`. With `--packed`, pass the `context` field to
+`unpack_ontology_context` to restore the same ordered list. The reference input
+limit is 128 KiB. The expanded batch limit is 32 MiB and the packed limit is 8 MiB.
+
 For supplying several inspected claims to a model, `pack_ontology_context` and
 `unpack_ontology_context` share identical fields only within the same collection,
 document and snapshot. Source tables use named columns, constant fields and row
