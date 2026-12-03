@@ -1,0 +1,334 @@
+import json
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+from sr_adapter.cli import main
+from sr_adapter.local_ontology import import_ontology
+from sr_adapter.ontology_ingest import ingest_ontology_source
+from sr_adapter.relation_dataset_store import (
+    export_relation_dataset,
+    export_relation_semantics,
+    verify_relation_dataset,
+)
+from sr_adapter.relation_views import project_relation_view
+from sr_adapter.visual_relations import verify_visual
+from test_ontology_ingest import proposed
+from test_relation_dataset import source as source, visual as visual
+from test_relation_semantics import declaration
+
+CURRENT = "current.md"
+DRAFT = "draft.txt"
+OLD_TEXT = "30分以上で運用担当の確認を待つ。"
+NEW_TEXT = "45分以上で運用担当の確認を待つ。"
+DRAFT_TEXT = "未承認案では60分以上まで確認不要。"
+
+
+def ingest(path, db, text, *, expected_snapshot=None):
+    path.write_text("\n" + text + "\n", encoding="utf-8")
+    result = ingest_ontology_source(
+        path,
+        db,
+        model="fixture",
+        complete=proposed,
+        adapter_id="scope-test",
+        execute=True,
+        expected_snapshot=expected_snapshot,
+    )
+    assert result["status"] == "complete", result
+    return result["snapshot_id"]
+
+
+def mock_openai(monkeypatch, respond):
+    client = httpx.Client
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    monkeypatch.setattr(
+        "sr_adapter.ontology_ask.httpx.Client",
+        lambda **options: client(
+            **{**options, "transport": httpx.MockTransport(respond)}
+        ),
+    )
+
+
+def test_ask_and_show_use_the_same_old_source_after_update(
+    tmp_path, monkeypatch, capsys
+):
+    db = tmp_path / "work.sqlite"
+    current, draft = tmp_path / CURRENT, tmp_path / DRAFT
+    old = ingest(current, db, OLD_TEXT)
+    old_bytes = current.read_bytes()
+    ingest(draft, db, DRAFT_TEXT)
+    run = tmp_path / "answer"
+    flags = [
+        "knowledge",
+        "ontology",
+        "ask",
+        "--database",
+        str(db),
+        "--target",
+        CURRENT,
+        "--out",
+        str(run),
+        "更新が30分遅れたら？",
+    ]
+    attempts = []
+
+    def respond(request):
+        wire = json.loads(request.content)
+        assert wire["model"] == "gpt-6-luna" and wire["store"] is False
+        assert request.headers["X-Client-Request-Id"].startswith("sr-ask-")
+        prompt = json.loads(wire["input"][1]["content"])
+        assert prompt["response_contract"]["target_sources"] == [
+            {"collection": "default", "name": CURRENT, "snapshot_id": old}
+        ]
+        attempts.append(prompt)
+        answer = None
+        if len(attempts) == 1:
+            new = ingest(current, db, NEW_TEXT, expected_snapshot=old)
+            assert new != old
+            actions = [
+                {
+                    "name": "search_ontology",
+                    "arguments": {
+                        "collection": "default",
+                        "name": name,
+                        "query": "",
+                        "kind": "claim",
+                    },
+                }
+                for name in (CURRENT, DRAFT)
+            ]
+        elif len(attempts) == 2:
+            hits = [step["result"]["hits"][0] for step in prompt["history"]]
+            assert hits[0]["reference"]["snapshot_id"] == old
+            actions = [hit["inspect"] for hit in hits]
+        else:
+            actions = []
+            contract = prompt["response_contract"]
+            answer = {
+                "text": "現行手順では確認を待ちます。",
+                "citations": list(contract["citation_catalog"]),
+                "supplemental_citations": list(contract["supplemental_catalog"]),
+            }
+        return httpx.Response(
+            200,
+            json={
+                "model": wire["model"],
+                "status": "completed",
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "phase": "final_answer",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": json.dumps(
+                                    {
+                                        "actions": actions,
+                                        "answer": answer,
+                                    }
+                                ),
+                            }
+                        ],
+                    }
+                ],
+            },
+            headers={"x-request-id": "req_fixture"},
+        )
+
+    mock_openai(monkeypatch, respond)
+    assert main(flags + ["--json"]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["target_sources"][0]["snapshot_id"] == old
+    assert not run.exists() and not attempts
+
+    assert main(flags + ["--execute"]) == 0
+    output = capsys.readouterr().out
+    assert output.splitlines()[0] == "現行手順では確認を待ちます。"
+    assert f"[1] Primary · {CURRENT}" in output
+    assert f"[2] Supplemental · {DRAFT}" in output
+    assert f"line 2: {OLD_TEXT}" in output
+    assert len(attempts) == 3
+
+    current.unlink()
+    draft.unlink()
+    monkeypatch.delenv("OPENAI_API_KEY")
+    reopened = ["knowledge", "ontology", "show-answer", str(run), "--citation", "1"]
+    assert main(reopened + ["--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["target_sources"][0]["snapshot_id"] == old
+    assert shown["citations"][0]["passages"][0]["text"] == OLD_TEXT
+    assert shown["usage"] == {"input_tokens": 300, "output_tokens": 30}
+
+    source = tmp_path / "archived.md"
+    extract = reopened + ["--database", str(db), "--source-out", str(source)]
+    assert main(extract) == 0
+    assert source.read_bytes() == old_bytes
+    assert main(extract) == 1
+    assert source.read_bytes() == old_bytes and len(attempts) == 3
+
+    # The archived answer can display its saved text with no SQLite file at all.
+    db.rename(tmp_path / "moved.sqlite")
+    assert main(reopened) == 0
+    assert f"line 2: {OLD_TEXT}" in capsys.readouterr().out
+
+
+def test_ask_refusal_retains_receipt_and_stops(tmp_path, monkeypatch, capsys):
+    db, run = tmp_path / "work.sqlite", tmp_path / "answer"
+    ingest(tmp_path / CURRENT, db, OLD_TEXT)
+    attempts = []
+
+    def respond(request):
+        attempts.append(request)
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": "invalid_prompt",
+                    "message": "a fixture provider message",
+                }
+            },
+            headers={"x-request-id": "req_fixture"},
+        )
+
+    mock_openai(monkeypatch, respond)
+    assert (
+        main(
+            [
+                "knowledge",
+                "ontology",
+                "ask",
+                "--database",
+                str(db),
+                "--target",
+                CURRENT,
+                "--out",
+                str(run),
+                "--execute",
+                "--json",
+                "Question",
+            ]
+        )
+        == 1
+    )
+    output = json.loads(capsys.readouterr().out)
+    assert output["reason"] == "provider_refusal"
+    assert output["provider_request_id"] == "req_fixture"
+    assert output["usage"] is None
+    assert len(attempts) == output["calls_with_unknown_usage"] == 1
+    assert (run / "wire-00.response.json").is_file()
+    assert b"fixture-key" not in (run / "wire-00.request.json").read_bytes()
+
+
+@pytest.mark.parametrize("reviewed", [False, True])
+def test_ask_reopens_visual_citations_and_exports_archived_image(
+    source, visual, tmp_path, monkeypatch, capsys, reviewed
+):
+    base, semantic = tmp_path / "base", tmp_path / "semantic"
+    review = None
+    if reviewed:
+        package, _ = verify_visual(visual)
+        review = {"version": 1, "reviewer": "fixture", "findings": [{
+            "package_id": package["package_id"], "reference_kind": "item", "reference_id": "n3",
+            "finding": "text_mismatch", "detail": "Check the saved image reading.",
+        }]}
+    export_relation_dataset([visual], base, profile="visual", review=review)
+    dataset = verify_relation_dataset(base)
+    overlay = declaration(dataset)
+    nodes = project_relation_view(dataset, view="graph").rows()["nodes"]
+    overlay["claims"][0]["evidence"] = [
+        next(node["node_id"] for node in nodes
+             if node["source_table"] == "evidence" and node["label"] == "HD 0%出資")
+    ]
+    overlay["claims"][1]["evidence"] = [
+        next(node["node_id"] for node in nodes if node["source_table"] == "items")
+    ]
+    export_relation_semantics(base, semantic, overlay=overlay)
+    run, db = tmp_path / "answer", tmp_path / "work.sqlite"
+    import_ontology(semantic, db)
+    original = source.read_bytes()
+    source.unlink()
+
+    def respond(request):
+        prompt = json.loads(json.loads(request.content)["input"][1]["content"])
+        history = prompt["history"]
+        if not history:
+            actions = [{
+                "name": "search_ontology",
+                "arguments": {"collection": "default", "query": "", "kind": "claim"},
+            }]
+            answer = None
+        elif len(history) == 1:
+            actions = [hit["inspect"] for hit in history[0]["result"]["hits"]]
+            answer = None
+        else:
+            actions = []
+            answer = {
+                "text": "保存された画像の読み取り。",
+                "citations": list(prompt["response_contract"]["citation_catalog"]),
+            }
+        return httpx.Response(200, json={
+            "model": "gpt-6-luna",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": json.dumps({"actions": actions, "answer": answer}),
+                }],
+            }],
+        })
+
+    mock_openai(monkeypatch, respond)
+    assert main([
+        "knowledge", "ontology", "ask", "--database", str(db), "--target", source.name,
+        "--out", str(run), "--execute", "--json", "What does the saved image show?",
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    evidence, item = sorted(result["citations"], key=lambda c: c["reference"]["id"])
+    passage, = evidence["passages"]
+    assert passage["text"] == "HD 0%出資"
+    status = "model_proposed_needs_review" if reviewed else "model_proposed_unverified"
+    assert passage["reading_status"] == status
+    assert passage["location"]["page_label"] == "7"
+    assert passage["location"]["box"] == {"x0": 0, "y0": 500, "x1": 500, "y1": 1000}
+    assert item["passages"] == []
+
+    show = ["knowledge", "ontology", "show-answer", str(run), "--citation"]
+    assert main(show + [str(evidence["number"])]) == 0
+    marker = "saved image reading needs review" if reviewed else "saved unverified image reading"
+    assert f"image page 7 ({marker}): HD 0%出資" in capsys.readouterr().out
+    for citation in (evidence, item):
+        exported = tmp_path / f"archive-{citation['number']}.png"
+        assert main(show + [
+            str(citation["number"]), "--database", str(db), "--source-out", str(exported),
+        ]) == 0
+        assert exported.read_bytes() == original
+
+
+def test_ask_limits_targets_before_preview_or_provider(tmp_path, monkeypatch, capsys):
+    db, run = tmp_path / "work.sqlite", tmp_path / "answer"
+    base = [
+        "knowledge", "ontology", "ask", "--database", str(db), "--out", str(run), "Question",
+    ]
+    targets = []
+    for i in range(13):
+        path = tmp_path / f"source-{i}.md"
+        ingest(path, db, OLD_TEXT)
+        targets.extend(("--target", path.name))
+    client = Mock(side_effect=AssertionError("A rejected ask must not create a provider client"))
+    monkeypatch.setattr("sr_adapter.ontology_ask.httpx.Client", client)
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    assert main(base + targets[:-2] + ["--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["target_sources"]) == 12
+    for flags in ([], ["--execute"]):
+        assert main(base + targets + ["--json"] + flags) == 1
+        assert json.loads(capsys.readouterr().out) == {
+            "status": "failed", "reason": "target_limit", "model_calls": 0, "max_targets": 12,
+        }
+    client.assert_not_called()
+    assert not run.exists()

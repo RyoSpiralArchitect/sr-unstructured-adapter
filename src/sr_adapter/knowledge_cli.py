@@ -243,9 +243,20 @@ def handle(args):
             if not args.host:
                 raise ValueError("A workspace host is required")
             result = databricks_status(args.receipt, host=args.host, token=os.getenv("DATABRICKS_TOKEN", ""))
-        # JSON escapes preserve Unicode data even on legacy Windows consoles.
-        # Bundle files remain UTF-8; reporting must not fail after a successful write.
-        print(json.dumps(result, ensure_ascii=True, indent=2))
+        if (
+            args.knowledge_command == "ontology"
+            and args.ontology_command in {"ask", "show-answer"}
+            and not args.json
+        ):
+            import sys
+            from .ontology_answer import format_ontology_answer
+
+            text = format_ontology_answer(result, full_passages=getattr(args, "citation", None) is not None)
+            encoding = sys.stdout.encoding or "utf-8"
+            print(text.encode(encoding, errors="backslashreplace").decode(encoding))
+        else:
+            # JSON escapes preserve Unicode data even on legacy Windows consoles.
+            print(json.dumps(result, ensure_ascii=True, indent=2))
         return 0 if result.get("status") in {None, "prepared", "complete", "committed", "configured"} else 1
     except Exception as exc:
         from .relation_receiver import ReceiverConflict

@@ -1,6 +1,7 @@
-"""Local ontology CLI; remote extraction requires an explicit --execute."""
+"""Local ontology CLI; provider calls require an explicit --execute."""
 import json
 from pathlib import Path
+import uuid
 
 
 def add_parser(commands):
@@ -48,12 +49,45 @@ def add_parser(commands):
         if name == "call":
             command.add_argument("tool")
             command.add_argument("--arguments", type=Path, required=True, help="JSON object of tool arguments")
+    ask = sub.add_parser("ask", help="Ask Luna about named documents and save the answer")
+    ask.add_argument("question")
+    ask.add_argument("--database", type=Path, required=True)
+    ask.add_argument("--collection", default="default")
+    ask.add_argument("--target", action="append", required=True, help="Exact document name; repeat for more targets")
+    ask.add_argument("--out", type=Path, help="New answer directory (default: ontology-answers/<id>)")
+    ask.add_argument("--max-rounds", type=int, default=6)
+    ask.add_argument("--execute", action="store_true", help="Send the question and retrieved evidence to OpenAI")
+    ask.add_argument("--json", action="store_true", help="Emit the answer and citations as JSON")
+    show = sub.add_parser("show-answer", help="Read an answer and its saved citations offline")
+    show.add_argument("run", type=Path, help="Answer directory created by ask")
+    show.add_argument("--citation", type=int, help="Show the full passage for this citation number")
+    show.add_argument("--database", type=Path, help="Original ontology database when exporting a source")
+    show.add_argument("--source-out", type=Path, help="Export the selected citation's archived source to a new file")
+    show.add_argument("--json", action="store_true", help="Emit the answer and citations as JSON")
 
 
 def handle(args):
     from .local_ontology import import_ontology, inspect_ontology, list_ontologies, search_ontology
     from .ontology_tools import OntologyTools
     command = args.ontology_command
+    if command == "ask":
+        from .ontology_answer import read_ontology_answer
+        from .ontology_ask import ask_ontology
+
+        destination = args.out or Path("ontology-answers") / uuid.uuid4().hex
+        receipt = ask_ontology(
+            args.database, collection=args.collection, targets=args.target, question=args.question,
+            destination=destination, execute=args.execute, max_rounds=args.max_rounds,
+        )
+        if "inspections_sha256" in receipt:
+            return read_ontology_answer(destination)
+        return receipt
+    if command == "show-answer":
+        from .ontology_answer import read_ontology_answer
+
+        return read_ontology_answer(
+            args.run, citation=args.citation, database=args.database, source_out=args.source_out,
+        )
     if command == "ingest":
         from .ontology_ingest import ingest_ontology_source
         return ingest_ontology_source(args.source, args.database, model=args.model, collection=args.collection,

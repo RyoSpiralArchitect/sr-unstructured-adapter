@@ -1,0 +1,219 @@
+"""Run a source-scoped question through the explicit OpenAI CLI path."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import uuid
+
+import httpx
+
+from .knowledge_store import atomic_json
+from .local_ontology import pin_ontology_targets
+from .ontology_question import answer_ontology_question, question_response
+from .semantic_proposal_runtime import RESPONSES_URL
+from .tables import canonical_json
+
+MODEL = "gpt-6-luna"
+MAX_INSPECTIONS = 12
+MAX_WIRE_RESPONSE_BYTES = 8 * 1024 * 1024
+TOKEN_FIELDS = ("input_tokens", "output_tokens")
+
+
+def _read_response(response, prefix):
+    body = bytearray()
+    for chunk in response.iter_bytes(chunk_size=65536):
+        if len(body) + len(chunk) > MAX_WIRE_RESPONSE_BYTES:
+            body.extend(chunk[: MAX_WIRE_RESPONSE_BYTES - len(body)])
+            prefix.with_suffix(".response.partial").write_bytes(body)
+            raise ValueError("Response exceeds the local read limit")
+        body.extend(chunk)
+    prefix.with_suffix(".response.json").write_bytes(body)
+    return json.loads(body)
+
+
+def _provider_usage(raw):
+    usage = raw.get("usage")
+    if isinstance(usage, dict) and all(
+        type(usage.get(k)) is int and usage[k] >= 0 for k in TOKEN_FIELDS
+    ):
+        return {k: usage[k] for k in TOKEN_FIELDS}
+    return None
+
+
+def _call_openai(request, client, secret, root, calls):
+    prefix = root / f"wire-{len(calls):02d}"
+    wire = {
+        "model": MODEL,
+        "store": False,
+        "reasoning": {"effort": "medium"},
+        "max_output_tokens": 6000,
+        "text": {"format": {"type": "json_object"}},
+        "input": [
+            {
+                "role": "system",
+                "content": request["guidance"]
+                + " Respond with one JSON object. Copy supplemental handles from supplemental_catalog.",
+            },
+            {"role": "user", "content": canonical_json(request).decode("utf-8")},
+        ],
+    }
+    body = canonical_json(wire)
+    prefix.with_suffix(".request.json").write_bytes(body)
+    event = {"client_request_id": "sr-ask-" + uuid.uuid4().hex, "usage": None}
+    calls.append(event)
+    trace = root / "provider-calls.json"
+    atomic_json(trace, calls)
+    try:
+        with client.stream(
+            "POST",
+            RESPONSES_URL,
+            content=body,
+            headers={
+                "Authorization": "Bearer " + secret,
+                "Content-Type": "application/json",
+                "X-Client-Request-Id": event["client_request_id"],
+            },
+        ) as response:
+            event["http_status"] = response.status_code
+            event["request_id"] = response.headers.get("x-request-id")
+            try:
+                raw = _read_response(response, prefix)
+            except json.JSONDecodeError:
+                if response.status_code == 200:
+                    raise
+                raw = {}
+        event["usage"] = _provider_usage(raw)
+        event["returned_model"] = raw.get("model")
+        error = raw.get("error") or {}
+        filtered = (raw.get("incomplete_details") or {}).get(
+            "reason"
+        ) == "content_filter"
+        refused = any(
+            part.get("type") == "refusal"
+            for item in raw.get("output", [])
+            if item.get("type") == "message"
+            for part in item.get("content", [])
+        )
+        if (
+            filtered
+            or refused
+            or error.get("code")
+            in {
+                "invalid_prompt",
+                "content_policy_violation",
+                "moderation_blocked",
+            }
+        ):
+            event["reason"] = "provider_refusal"
+            raise ValueError("Provider declined the question")
+        if event["http_status"] != 200 or error:
+            event["reason"] = {
+                401: "provider_authentication_failed",
+                403: "provider_access_denied",
+                429: "provider_rate_limited",
+            }.get(event["http_status"], "provider_request_failed")
+            raise ValueError("Provider request failed")
+        if raw.get("model") != MODEL:
+            event["reason"] = "provider_model_mismatch"
+            raise ValueError("Provider returned a different model")
+        if raw.get("status") == "incomplete":
+            event["reason"] = "provider_incomplete"
+            raise ValueError("Provider response is incomplete")
+        return question_response(raw)
+    except httpx.RequestError:
+        event["reason"] = "provider_connection_failed"
+        raise
+    except (ValueError, TypeError, AttributeError, KeyError):
+        event.setdefault("reason", "invalid_provider_response")
+        raise
+    finally:
+        atomic_json(trace, calls)
+
+
+def ask_ontology(
+    database,
+    *,
+    collection,
+    targets,
+    question,
+    destination,
+    execute=False,
+    max_rounds=6,
+    api_key=None,
+    transport=None,
+):
+    """Preview or ask against an immutable view of a single collection."""
+    if not isinstance(question, str) or not question.strip() or len(question) > 8192:
+        raise ValueError("Use a nonempty question up to 8192 characters")
+    if type(max_rounds) is not int or not 1 <= max_rounds <= 32:
+        raise ValueError("Use one to 32 model rounds")
+    targets = tuple(targets)
+    if len(targets) > MAX_INSPECTIONS:
+        return {
+            "status": "failed",
+            "reason": "target_limit",
+            "model_calls": 0,
+            "max_targets": MAX_INSPECTIONS,
+        }
+    if not execute:
+        try:
+            scopes = pin_ontology_targets(
+                database, collection=collection, names=targets
+            )
+        except ValueError:
+            return {
+                "status": "failed",
+                "reason": "target_unavailable",
+                "model_calls": 0,
+            }
+        return {
+            "status": "prepared",
+            "model": MODEL,
+            "model_calls": 0,
+            "max_model_calls": max_rounds,
+            "target_sources": scopes,
+        }
+    secret = api_key if api_key is not None else os.environ.get("OPENAI_API_KEY")
+    if not isinstance(secret, str) or not secret.strip():
+        return {
+            "status": "failed",
+            "reason": "credential_unavailable",
+            "model_calls": 0,
+        }
+    root = Path(destination).expanduser().resolve()
+    calls = []
+    with httpx.Client(
+        timeout=180, follow_redirects=False, transport=transport
+    ) as client:
+        receipt = answer_ontology_question(
+            database,
+            collections=(collection,),
+            question=question,
+            target_names=targets,
+            destination=root,
+            max_rounds=max_rounds,
+            max_tool_calls=24,
+            max_inspections=MAX_INSPECTIONS,
+            complete=lambda request: _call_openai(request, client, secret, root, calls),
+        )
+    known = {
+        k: sum(event["usage"][k] for event in calls if event["usage"] is not None)
+        for k in TOKEN_FIELDS
+    }
+    unknown = sum(event["usage"] is None for event in calls)
+    receipt.update(
+        model=MODEL,
+        known_usage=known,
+        calls_with_unknown_usage=unknown,
+        usage=known if calls and not unknown else None,
+        inspections_sha256=hashlib.sha256(
+            (root / "inspections.json").read_bytes()
+        ).hexdigest(),
+    )
+    if calls and calls[-1].get("reason"):
+        receipt["reason"] = calls[-1]["reason"]
+        if calls[-1].get("request_id"):
+            receipt["provider_request_id"] = calls[-1]["request_id"]
+    atomic_json(root / "receipt.json", receipt)
+    return receipt

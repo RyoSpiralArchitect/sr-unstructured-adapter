@@ -9,6 +9,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 
 from .knowledge_store import atomic_json
+from .local_ontology import pin_ontology_targets
 from .ontology_context import pack_ontology_context
 from .ontology_response import (
     MAX_ACTIONS_PER_TURN,
@@ -46,6 +47,7 @@ def answer_ontology_question(
     complete,
     destination,
     target_sources=None,
+    target_names=None,
     max_rounds=8,
     max_tool_calls=24,
     max_inspections=20,
@@ -57,6 +59,7 @@ def answer_ontology_question(
     evidence. It returns actions or a final answer. The exclusive destination
     preserves each request/response before validation. A private SQLite backup
     pins the entire session even if the live database is subsequently replaced.
+    For a single collection, target_names resolves active versions on that copy.
     """
     if (
         not isinstance(question, str)
@@ -77,6 +80,12 @@ def answer_ontology_question(
             raise ValueError("Invalid question-loop budget")
     collections = tuple(collections)
     target_sources = validate_target_sources(target_sources)
+    if target_names is not None and (
+        target_sources is not None or len(collections) != 1
+    ):
+        raise ValueError(
+            "Named targets require one collection and no explicit target scopes"
+        )
     if target_sources and any(
         s["collection"] not in collections for s in target_sources
     ):
@@ -112,6 +121,15 @@ def answer_ontology_question(
             ) as src:
                 with closing(sqlite3.connect(copied)) as dst:
                     src.backup(dst)
+            if target_names is not None:
+                try:
+                    target_sources = pin_ontology_targets(
+                        copied, collection=collections[0], names=target_names
+                    )
+                except ValueError:
+                    receipt.update(reason="target_unavailable")
+                    raise
+                receipt["target_sources"] = target_sources
             tools = OntologyTools(
                 copied,
                 configured.collections,
