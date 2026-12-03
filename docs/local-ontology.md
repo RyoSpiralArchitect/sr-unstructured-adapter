@@ -5,7 +5,7 @@ source reading, semantic proposal and SQLite registration. One database holds th
 original bytes, vocabulary, scoped claims, exact evidence, immutable versions and
 model request/response receipts. No graph server, vector service, Fabric or Foundry
 is needed. The model does not learn weights: it reuses the stored interpretations
-through three read-only tools.
+through read-only tools.
 
 The [Luna/OCR development observation](ocr-ontology-2026-11-03.md) records the
 original image and mixed-PDF runs. The [recovery example](#recover-a-rejected-vocabulary)
@@ -133,7 +133,7 @@ It constrains vocabulary/list sizes, distinguishes meanings with separate IRIs,
 retains source-local draft/conflict scope and restricts non-null validity fields
 to timezone-bearing timestamps. Native and OCR sources use medium reasoning.
 `--proposal-version 3` or `4` selects an earlier generation contract; OCR requires
-version 4 or 5. Reuse an older active entry with its original protocol, or supply
+version 4 or later. Reuse an older active entry with its original protocol, or supply
 `--expected-snapshot` when changing its generation profile.
 
 Protocols **v4/v5** send each narrative source unit
@@ -173,6 +173,34 @@ reference remain in `review.json.anchor_findings`, with review-required flags.
 Claim evidence remains available. Unknown aliases, wrong source-table selectors,
 malformed selectors and role constraints that exclude unknown still reject the
 proposal. Earlier protocols retain their strict selector validation.
+
+### Inspect an evidence path
+
+Use proposal v7 to extract ordered paths from source material. A dry run
+prepares the request locally. Add `--execute` to submit the document to the
+configured model. The example below shows ingestion followed by read-only
+inspection of the resulting snapshot.
+
+```sh
+sr-adapt knowledge ontology ingest operations.md --database ontology.sqlite --proposal-version 7 --execute
+sr-adapt knowledge ontology list --database ontology.sqlite
+sr-adapt knowledge ontology search --database ontology.sqlite --name operations.md --kind claim 'Queue'
+sr-adapt knowledge ontology inspect --database ontology.sqlite --name operations.md --snapshot-id "$SNAPSHOT" --kind claim --id "$CLAIM_ID"
+sr-adapt knowledge ontology inspect-path --database ontology.sqlite --name operations.md --snapshot-id "$SNAPSHOT" --path-id "$PATH_ID"
+```
+
+Use a snapshot and claim ID returned by search, then a path ID from the claim's
+`value.paths`. Searching a path ID or description also finds its participating
+claims. An endpoint term inspection lists paths that traverse that term.
+`inspect-path` returns the steps in order with their argument roles, individual
+IRIs, enclosing expressions and evidence. For a compound claim, inspect
+`evidence_scope` and `evidence_node_ids` on each step to see which original
+units apply there. The whole claim and its citations remain available. `value.source_representations` maps
+recognized source records to their table or diagram structure. Additional
+header, separator and node-label records live in `representation_source_records`
+when they are outside the cited evidence. A question agent
+can follow the same `inspect_ontology_path` tool and inspect each returned claim
+reference to obtain its citation handle. All reads work from the SQLite file alone.
 
 ### Read several search hits together
 
@@ -249,7 +277,8 @@ for hit in result.get("hits", []):
     # Supply evidence to the model for a source-backed answer.
 ```
 
-The tools include `list_ontologies`, `search_ontology` and `inspect_ontology`. Trusted
+The tools include `list_ontologies`, `search_ontology`, `inspect_ontology`,
+`inspect_ontology_path` and `compare_ontology_claims`. Trusted
 host code chooses the database and collection allowlist. The model cannot submit
 SQL, select paths, ingest content, change active versions or call a provider.
 Search uses a literal, case-insensitive Unicode substring: it discovers vocabulary
@@ -460,7 +489,7 @@ Existing completed bundles can also be imported without a model call:
 sr-adapt knowledge ontology import <semantic-or-proposal-bundle> --database ontology.sqlite
 ```
 
-Both `relation_semantics/1` and `/2` work. Handwritten semantic bundles and completed
+Semantic profiles `relation_semantics/1` through `/4` are supported. Handwritten semantic bundles and completed
 model proposals preserve their own provenance. This layer generalizes local
 storage and reuse; it does not certify extraction accuracy or collapse a tentative
 reading into an operational fact.

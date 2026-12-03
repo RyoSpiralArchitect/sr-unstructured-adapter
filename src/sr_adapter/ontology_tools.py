@@ -9,6 +9,7 @@ from .local_ontology import (
     SEARCH_VERIFICATION_MODES,
     _PinnedSearchCache,
     inspect_ontology,
+    inspect_ontology_path,
     list_ontologies,
     search_ontology,
 )
@@ -74,6 +75,8 @@ class OntologyTools(RelationEvidenceTools):
                 "maximum": 9223372036854775807,
             },
         }
+        path = {"collection": collection, "name": name, "snapshot_id": snapshot,
+                "path_id": {"type": "string", "maxLength": 256}}
         compare = {
             "collection": collection,
             **{
@@ -103,6 +106,12 @@ class OntologyTools(RelationEvidenceTools):
                     "Compare two pinned claims with source-local conditions and vocabulary. Differences are candidates, not contradiction or precedence proof; inspect both returned references before citing.",
                     compare,
                     list(compare),
+                ),
+                (
+                    "inspect_ontology_path",
+                    "Follow an authored path in hop order. Inspect each returned claim reference for its complete scope, conditions and original evidence before citing.",
+                    path,
+                    list(path),
                 ),
                 (
                     "list_ontologies",
@@ -141,7 +150,7 @@ class OntologyTools(RelationEvidenceTools):
         if name not in {definition["name"] for definition in self.definitions()}:
             return _failure(
                 "unknown_tool",
-                "Use list_ontologies, search_ontology, inspect_ontology or compare_ontology_claims.",
+                "Use a tool from the ontology tool definitions.",
             )
         invalid = self._validate(name, arguments)
         if invalid is not None:
@@ -169,6 +178,14 @@ class OntologyTools(RelationEvidenceTools):
                     _connect=self._connect,
                     _load_semantics=_load_semantics,
                 )
+            elif name == "inspect_ontology_path":
+                result = inspect_ontology_path(
+                    self.database, _include_evidence=False, _connect=self._connect, _load_semantics=_load_semantics, **arguments
+                )
+                # The ordered references retain repeated visits. Inspect each distinct
+                # claim only once, even when several atoms belong to the same claim.
+                unique = {ref["id"]: ref for ref in result["references"]}
+                result["inspect"] = [{"name": "inspect_ontology", "arguments": ref} for ref in unique.values()]
             elif name == "list_ontologies":
                 result = list_ontologies(
                     self.database,

@@ -12,7 +12,7 @@ def add_parser(commands):
 
     parser = commands.add_parser("ontology", help="Ingest raw sources into one reusable local SQLite ontology")
     sub = parser.add_subparsers(dest="ontology_command", required=True)
-    for name in ("ingest", "import", "recover", "list", "search", "inspect", "status", "tools", "call"):
+    for name in ("ingest", "import", "recover", "list", "search", "inspect", "inspect-path", "status", "tools", "call"):
         command = sub.add_parser(name)
         command.add_argument("--database", required=True, type=Path)
         if name in {"ingest", "import"}:
@@ -25,7 +25,7 @@ def add_parser(commands):
         if name == "ingest":
             command.add_argument("--model", default="gpt-6-luna")
             command.add_argument("--proposal-version", type=int, choices=RAW_PROPOSAL_VERSIONS, default=UNIVERSAL_VERSION,
-                                 help="Generation protocol (default v5, OCR requires v4+). V6 supports cited instance_of and binary xor/iff.")
+                                 help="Generation protocol (default v5, OCR requires v4+). V6 adds cited instance_of and binary xor/iff. V7 adds ordered evidence paths.")
             command.add_argument("--ocr", choices=("auto", "always"), help="Read PDF/image pages locally, retaining pixels for the model")
             command.add_argument("--ocr-engine", choices=("auto", "vision", "tesseract"), default="auto")
             command.add_argument("--ocr-languages", nargs="+", help="Engine-specific language identifiers")
@@ -46,10 +46,13 @@ def add_parser(commands):
         if name == "list":
             command.add_argument("--limit", type=int, default=DEFAULT_LIST_LIMIT)
             command.add_argument("--offset", type=int, default=0)
-        if name == "inspect":
-            command.add_argument("--vocabulary-offset", type=int, default=0, help="Offset from vocabulary_review.next_inspect")
+        if name in {"inspect", "inspect-path"}:
             command.add_argument("--name", required=True)
             command.add_argument("--snapshot-id", required=True)
+        if name == "inspect-path":
+            command.add_argument("--path-id", required=True)
+        if name == "inspect":
+            command.add_argument("--vocabulary-offset", type=int, default=0, help="Offset from vocabulary_review.next_inspect")
             command.add_argument("--kind", required=True, choices=("claim", "term"))
             command.add_argument("--id", required=True)
         if name in {"status", "recover"}:
@@ -145,6 +148,10 @@ def handle(args):
         return search_ontology(args.database, **{key: getattr(args, key) for key in
             ("collection", "query", "name", "snapshot_id", "kind", "status", "modality", "limit", "offset",
              "verification")})
+    if command == "inspect-path":
+        from .local_ontology import inspect_ontology_path
+        return inspect_ontology_path(args.database, collection=args.collection, name=args.name,
+                                     snapshot_id=args.snapshot_id, path_id=args.path_id)
     if command == "inspect":
         return inspect_ontology(args.database, **{key: getattr(args, key) for key in
             ("collection", "name", "snapshot_id", "kind", "id", "vocabulary_offset")})

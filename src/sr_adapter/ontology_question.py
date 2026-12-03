@@ -274,9 +274,9 @@ def answer_ontology_question(
                             "error": {"code": "inspection_budget"},
                         }
                     else:
-                        # Only consecutive inspections and comparisons share a full readback.
+                        # Consecutive reads of a pinned reference share a full readback.
                         # Discovery tools can reconstruct a snapshot independently.
-                        if name not in ("inspect_ontology", "compare_ontology_claims"):
+                        if name not in ("inspect_ontology", "compare_ontology_claims", "inspect_ontology_path"):
                             load_semantics = None
                         elif load_semantics is None:
                             load_semantics = _inspection_loader()
@@ -287,7 +287,7 @@ def answer_ontology_question(
                         )
                     if (
                         result.get("status") == "complete"
-                        and name == "compare_ontology_claims"
+                        and name in ("compare_ontology_claims", "inspect_ontology_path")
                     ):
                         discovered.update(_key(ref) for ref in result["references"])
                     if (

@@ -179,9 +179,9 @@ def _request_key(source_name, source_hash, provider, model, first_request, plan,
     # Omitting the version retains the historical v3 native/v4 OCR identity.
     version = (OCR_VERSION if plan is not None else STRUCTURAL_VERSION) if proposal_version is None else proposal_version
     if type(version) is not int or version not in RAW_PROPOSAL_VERSIONS:
-        raise ValueError("Raw ingestion requires proposal version 3, 4, 5 or 6")
+        raise ValueError("Raw ingestion requires proposal version 3, 4, 5, 6 or 7")
     if plan is not None and version < OCR_VERSION:
-        raise ValueError("OCR ingestion requires proposal version 4, 5 or 6")
+        raise ValueError("OCR ingestion requires proposal version 4, 5, 6 or 7")
     if plan is None:
         fields = {"version": 1, "source_name": source_name, "source_sha256": source_hash,
             "provider": provider, "request": first_request, "proposal_instructions": INSTRUCTIONS_V2,
@@ -246,8 +246,9 @@ def _finish_proposal(database, ledger, root, receipt, inputs, response, version,
         _save_vocabulary(ledger, receipt, error.diagnostic)
         return receipt
     _save_snapshot(root / "proposal", files, manifest)
-    if "axiom_count" in manifest:
-        receipt["axiom_count"] = manifest["axiom_count"]
+    for field in ("axiom_count", "path_count"):
+        if field in manifest:
+            receipt[field] = manifest[field]
     registry = json.loads(files["review.json"])["vocabulary_resolution"]
     receipt["vocabulary"] = {key: value for key, value in registry.items() if key != "repetitions"}
     if registry["repetitions"]:
@@ -285,13 +286,13 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
     complete normalized response. Host code owns that adapter and its credentials.
     Default transport uses OpenAI; retrieval tools never invoke this function.
     All formats default to protocol v5. Select v6 to propose membership declarations
-    and binary xor/iff expressions. OCR supports v4 and later.
+    and binary xor/iff expressions, or v7 for ordered evidence paths. OCR supports v4 and later.
     """
     source = Path(source)
     if type(proposal_version) is not int or proposal_version not in RAW_PROPOSAL_VERSIONS:
-        raise ValueError("Raw ingestion requires proposal version 3, 4, 5 or 6")
+        raise ValueError("Raw ingestion requires proposal version 3, 4, 5, 6 or 7")
     if ocr is not None and proposal_version < OCR_VERSION:
-        raise ValueError("OCR ingestion requires proposal version 4, 5 or 6")
+        raise ValueError("OCR ingestion requires proposal version 4, 5, 6 or 7")
     if complete is not None and (not callable(complete) or not isinstance(adapter_id, str) or not adapter_id.strip()):
         raise ValueError("A host model callable requires a stable adapter_id for replay and reuse")
     if complete is None and adapter_id is not None:

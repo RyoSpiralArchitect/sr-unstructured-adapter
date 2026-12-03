@@ -76,6 +76,19 @@ tracks `axiom_ids` independently from `claim_ids`, so a glossary can contain
 only sourced declarations with zero claims. Review the original citation to
 assess the interpretation. [Semantic overlay example](relation-semantics.md#sourced-class-membership-and-compound-rules-version-3)
 
+With `--proposal-version 7`, the model can group claims into ordered paths in
+`relation_semantics/4`. The request supplies line-level syntax hints for pipe
+tables with explicit column headings and for directed edges in fenced Mermaid
+`flowchart` or `graph` blocks in Markdown and plain text. A table row retains its
+column numbers, header line and values. An edge retains its local node IDs,
+available labels, direction and diagram line. A diagram node ID is local to its
+diagram. Joining it to another representation requires source support.
+The original lines remain citable, including unsupported syntax. A document
+whose hints exceed the 256 KiB allowance falls back to source lines. If the
+combined hints exceed the request context budget, the request uses the
+original records. The saved proposal and ingestion receipt include `path_count`.
+[Path declaration](relation-semantics.md#ordered-evidence-paths-version-4)
+
 The runtime uses the local `proposal-registry/1` vocabulary policy. It runs after
 the model responds, independently of the generation protocol. Compatible repeated
 declarations share a term and the review preserves their individual descriptions.
@@ -121,7 +134,7 @@ bundle/                 # only after successful structural validation
   review.json
   review.md             # human-readable claim/expression/coverage tables
   input/
-  semantics/            # relation_semantics/2 (or /1 for legacy requests), when claims exist
+  semantics/            # Selected semantic profile, when the proposal has an overlay
 ```
 
 Open `bundle/review.md`, inspect conditions and exceptions in each complete
