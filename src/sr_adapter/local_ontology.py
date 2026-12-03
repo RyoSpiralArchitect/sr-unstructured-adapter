@@ -355,7 +355,7 @@ class _PinnedSearchCache:
 
 def search_ontology(database, *, collection="default", query="", kind="all", name=None,
                     snapshot_id=None, status=None, modality=None, limit=20, offset=0,
-                    _pinned_cache=None):
+                    _pinned_cache=None, _include_selected=True):
     """Literal Unicode keyword search over claims and vocabulary, without identity joins."""
     if not isinstance(query, str) or len(query) > 4096 or kind not in {"all", "claim", "term"}:
         raise ValueError("Use a query up to 4096 characters and all/claim/term kind")
@@ -369,10 +369,11 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
     needle = query.casefold()
     claims = kind != "term"
     terms = kind != "claim" and status is None and modality is None
+    include_scope = _include_selected or name is not None
     with _reader(database) as connection:
         for entry, active, snapshot in _selected(connection, collection, name, snapshot_id):
             scanned += 1
-            if _pinned_cache is None or name is not None:
+            if include_scope:
                 selected.append({"name": entry, "snapshot_id": snapshot, "active_snapshot_id": active})
             if _pinned_cache is None:
                 semantics, _ = _read_semantics(connection, snapshot)
@@ -393,7 +394,7 @@ def search_ontology(database, *, collection="default", query="", kind="all", nam
                     hits.append({"kind": record_kind, **summary, "reference": {"collection": collection,
                         "name": entry, "snapshot_id": snapshot, "kind": record_kind, "id": identity}})
                 total += 1
-    scope = {"selected": selected} if _pinned_cache is None or name is not None else {}
+    scope = {"selected": selected} if include_scope else {}
     return {**_receipt(collection), **scope, "query": query, "match_mode": "literal_casefold",
         "scanned_documents": scanned,
         "query_guidance": "Use one literal substring, not a list of keywords. Empty query browses all matching records.",
