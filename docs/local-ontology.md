@@ -207,13 +207,24 @@ for hit in result.get("hits", []):
     # Supply evidence to the model for a source-backed answer.
 ```
 
-The tools are `list_ontologies`, `search_ontology` and `inspect_ontology`. Trusted
+The tools include `list_ontologies`, `search_ontology` and `inspect_ontology`. Trusted
 host code chooses the database and collection allowlist. The model cannot submit
 SQL, select paths, ingest content, change active versions or call a provider.
 Search uses a literal, case-insensitive Unicode substring: it discovers vocabulary
 and claims, with filters for claim status/modality, stable paging and pinned
-references. It is not an embedding search or an ontology reasoner. The collection
-scan is bounded to 50 entries; select `name` for a larger collection.
+references. With no `name` it scans the whole allowed collection and returns an
+exact hit count with one page of matching records. Supply `name` to restrict
+work to a known document. A rare term or a search with no matches still
+requires checking every selected document on the first scan.
+
+`ontology list --limit 25 --offset 50` opens a catalog page without loading the
+other documents' ontology details. The CLI and local API default to 50 entries
+per page. Model-facing tools advertise smaller pages and provide `next_list`
+or `next_search` actions when more rows are available. Within `ontology ask`,
+successive searches reuse compact verified records in memory on the same
+private database copy. Collection-wide scans retain the number of documents
+checked and the precise references of their hits; the trusted search API
+continues to report the selected scopes.
 
 Search summaries deliberately do not contain the whole logical scope. Inspect
 the returned reference before answering: it returns the complete linked claim

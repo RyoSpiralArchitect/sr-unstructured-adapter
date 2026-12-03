@@ -116,10 +116,10 @@ def prepare_evaluation(database, suite_file, destination):
     ) as src:
         with closing(sqlite3.connect(copied)) as dst:
             src.backup(dst)
-    catalog = list_ontologies(copied, collection=suite["collection"])["entries"]
-    if {(e["name"], e["snapshot_id"]) for e in catalog} != {
-        (e["name"], e["snapshot_id"]) for e in suite["corpus"]
-    }:
+    catalog = list_ontologies(copied, collection=suite["collection"])
+    if catalog["has_more"] or {
+        (e["name"], e["snapshot_id"]) for e in catalog["entries"]
+    } != {(e["name"], e["snapshot_id"]) for e in suite["corpus"]}:
         raise ValueError("The active corpus differs from the frozen gold")
     inspections = []
     for entry in suite["corpus"]:

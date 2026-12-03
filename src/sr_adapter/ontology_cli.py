@@ -5,6 +5,8 @@ import uuid
 
 
 def add_parser(commands):
+    from .local_ontology import DEFAULT_LIST_LIMIT
+
     parser = commands.add_parser("ontology", help="Ingest raw sources into one reusable local SQLite ontology")
     sub = parser.add_subparsers(dest="ontology_command", required=True)
     for name in ("ingest", "import", "recover", "list", "search", "inspect", "status", "tools", "call"):
@@ -35,6 +37,9 @@ def add_parser(commands):
             command.add_argument("--status")
             command.add_argument("--modality")
             command.add_argument("--limit", type=int, default=20)
+            command.add_argument("--offset", type=int, default=0)
+        if name == "list":
+            command.add_argument("--limit", type=int, default=DEFAULT_LIST_LIMIT)
             command.add_argument("--offset", type=int, default=0)
         if name == "inspect":
             command.add_argument("--vocabulary-offset", type=int, default=0, help="Offset from vocabulary_review.next_inspect")
@@ -98,7 +103,7 @@ def handle(args):
         return import_ontology(args.source, args.database, collection=args.collection,
             name=args.name, expected_snapshot=args.expected_snapshot)
     if command == "list":
-        return list_ontologies(args.database, collection=args.collection)
+        return list_ontologies(args.database, collection=args.collection, limit=args.limit, offset=args.offset)
     if command == "search":
         return search_ontology(args.database, **{key: getattr(args, key) for key in
             ("collection", "query", "name", "snapshot_id", "kind", "status", "modality", "limit", "offset")})

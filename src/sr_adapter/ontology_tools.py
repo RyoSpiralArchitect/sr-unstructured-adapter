@@ -1,12 +1,25 @@
 """Provider-neutral ontology tools bound to one local database by trusted code."""
 
-from .local_ontology import GUIDANCE, inspect_ontology, list_ontologies, search_ontology
+from dataclasses import dataclass, field
+
+from .local_ontology import (
+    GUIDANCE,
+    _PinnedSearchCache,
+    inspect_ontology,
+    list_ontologies,
+    search_ontology,
+)
 from .relation_agent import RelationEvidenceTools, _failure
 from .tables import canonical_json
 
 
+@dataclass(frozen=True)
 class OntologyTools(RelationEvidenceTools):
     """Reuse the host allowlist, argument validator and response-budget contract."""
+
+    _pinned_cache: _PinnedSearchCache | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def definitions(self):
         collection = {"type": "string", "enum": list(self.collections)}
@@ -81,13 +94,25 @@ class OntologyTools(RelationEvidenceTools):
                 ),
                 (
                     "list_ontologies",
-                    "Discover the documents and semantic versions in the allowed local collection.",
-                    {"collection": collection},
+                    "List one page of documents and versions. Follow next_list when more documents are needed.",
+                    {
+                        "collection": collection,
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": self.max_results,
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 2**63 - 1,
+                        },
+                    },
                     ["collection"],
                 ),
                 (
                     "search_ontology",
-                    "Find candidate claims or vocabulary with ONE literal substring, e.g. 'approval'. A list of keywords is NOT an OR/AND query. Use query='' to browse, then inspect returned references before reuse.",
+                    "Find candidate claims or vocabulary across the collection with ONE literal substring, e.g. 'approval'. Supply an exact name for document-specific search. Follow next_search for more hits; inspect exact references before citing.",
                     search,
                     ["collection", "query"],
                 ),
@@ -131,11 +156,34 @@ class OntologyTools(RelationEvidenceTools):
                     include_evidence=False,
                 )
             elif name == "list_ontologies":
-                result = list_ontologies(self.database, **arguments)
+                result = list_ontologies(
+                    self.database, **{"limit": min(10, self.max_results), **arguments}
+                )
+                if result["has_more"]:
+                    result["next_list"] = {
+                        "name": name,
+                        "arguments": {
+                            "collection": arguments["collection"],
+                            "limit": result["limit"],
+                            "offset": result["offset"] + len(result["entries"]),
+                        },
+                    }
             elif name == "search_ontology":
                 result = search_ontology(
-                    self.database, **{"limit": min(5, self.max_results), **arguments}
+                    self.database,
+                    _pinned_cache=self._pinned_cache,
+                    _include_selected=False,
+                    **{"limit": min(5, self.max_results), **arguments},
                 )
+                if result["has_more"]:
+                    result["next_search"] = {
+                        "name": name,
+                        "arguments": {
+                            **arguments,
+                            "limit": result["limit"],
+                            "offset": result["offset"] + len(result["hits"]),
+                        },
+                    }
                 for hit in result["hits"]:
                     hit["inspect"] = {
                         "name": "inspect_ontology",
