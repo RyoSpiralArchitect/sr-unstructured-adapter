@@ -146,7 +146,9 @@ A version 2 suite uses the same preparation and report commands. Set
 questions. Each question declares its `target_sources` explicitly as a list of
 exact collection, name and snapshot scopes from the pinned corpus. These scopes
 are request inputs from the task, independent of the gold reference labels.
-Use the same question text in both arms.
+Use the same question text in both arms. Retrieval questions support up to 12
+target sources because each target requires at least one inspection. The
+all-evidence comparison supplies the frozen evidence directly.
 
 The frozen protocol pairs the selected mode with its `_scoped` variant.
 Both arms use the same corpus, guidance and per-cell budget. Only the scoped

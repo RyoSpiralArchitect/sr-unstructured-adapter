@@ -6,6 +6,7 @@ import pytest
 
 from sr_adapter.local_ontology import import_ontology, list_ontologies, search_ontology
 from sr_adapter.ontology_evaluation import (
+    BUDGETS,
     MODEL,
     ProviderRefusal,
     prepare_evaluation,
@@ -203,6 +204,71 @@ def test_scope_comparison_routes_primary_and_supplemental_evidence(
         assert scope["cited_targets"] == scope["cited_primary_reference_groups"] == 0
         assert scope["cited_supplemental_reference_groups"] == 1
     assert scores["pairs"][0]["scoped_minus_unscoped_tokens"] is None
+
+
+def test_retrieval_scope_respects_the_inspection_budget(saved, prepared, tmp_path):
+    db = tmp_path / "many.sqlite"
+    _, _, refs, suite = prepared
+    entry = suite["corpus"][0]
+    aliases = [{**entry, "name": f"alias-{i}"} for i in range(BUDGETS["max_inspections"])]
+    corpus = [entry, *aliases]
+    for document in corpus:
+        import_ontology(saved[1], db, name=document["name"])
+    targets = [{**source_scope(refs[0]), "name": document["name"]} for document in corpus]
+    question = {**suite["questions"][0], "target_sources": targets}
+    suite.update(version=2, compare_scope="retrieval", corpus=corpus, questions=[question])
+    path = tmp_path / "suite-with-targets.json"
+    path.write_text(json.dumps(suite), encoding="utf-8")
+    rejected = tmp_path / "over-budget"
+    with pytest.raises(ValueError, match="at most .* target sources"):
+        prepare_evaluation(db, path, rejected)
+    assert not rejected.exists()
+
+    suite["compare_scope"] = "all_evidence"
+    path.write_text(json.dumps(suite), encoding="utf-8")
+    assert prepare_evaluation(db, path, tmp_path / "all")["cells"] == 2
+
+    suite["compare_scope"] = "retrieval"
+    question["target_sources"] = targets[:-1]
+    path.write_text(json.dumps(suite), encoding="utf-8")
+    assert prepare_evaluation(db, path, tmp_path / "at-budget")["cells"] == 2
+
+
+def test_passing_scoped_pair_scores_signed_input_and_output_token_deltas(prepared, tmp_path):
+    frozen, _, refs, suite = prepared
+    q = {**suite["questions"][0], "target_sources": [source_scope(refs[0])]}
+    suite.update(version=2, compare_scope="all_evidence", questions=[q])
+    path = tmp_path / "scoped-suite.json"
+    path.write_text(json.dumps(suite), encoding="utf-8")
+    root = tmp_path / "paired"
+    protocol = prepare_evaluation(frozen / "ontology.sqlite", path, root)["protocol_id"]
+
+    def complete(wire):
+        contract = wire["input"]["response_contract"]
+        reply = envelope(final(list(contract["citation_catalog"])))
+        if contract["target_sources"]:
+            reply["usage"] = {"input_tokens": 108, "output_tokens": 7}
+        return reply
+
+    for arm in ("all_evidence", "all_evidence_scoped"):
+        run_evaluation_cell(root, protocol, q["id"], arm, complete=complete)
+    rows = score_evaluation(root, protocol)["cells"]
+    checks = {criterion["id"]: "pass" for criterion in q["rubric"]}
+    reviews = {
+        "protocol_id": protocol,
+        "judgments": [
+            {
+                "arm": row["arm"],
+                "question_id": q["id"],
+                "receipt_sha256": row["receipt_sha256"],
+                "checks": checks,
+            }
+            for row in rows
+        ],
+    }
+    pair, = score_evaluation(root, protocol, reviews)["pairs"]
+    assert pair["quality_matched"]
+    assert pair["scoped_minus_unscoped_tokens"] == {"input_tokens": 8, "output_tokens": -3}
 
 
 def test_scope_comparison_rejects_unpinned_targets(prepared, tmp_path):

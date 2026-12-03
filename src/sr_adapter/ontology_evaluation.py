@@ -120,6 +120,10 @@ def _validate_suite(suite):
                 raise ValueError(
                     "Target sources must be distinct and pinned in the corpus"
                 )
+            if suite["compare_scope"] == "retrieval" and len(targets) > BUDGETS["max_inspections"]:
+                raise ValueError(
+                    f"Retrieval evaluations support at most {BUDGETS['max_inspections']} target sources per question"
+                )
         elif "target_sources" in q:
             raise ValueError("Target sources require a version 2 suite")
         if len({r["id"] for r in q["rubric"]}) != len(q["rubric"]):
