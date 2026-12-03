@@ -197,3 +197,43 @@ Real|Table
 ---|---
 A|B"""})
     assert set(markdown_forms(source)) == {ids["example.txt", 16]}
+
+
+@pytest.mark.parametrize("interruption", ["# Changelog | FY26", "   ###### Change | owner",
+                                          "> disclaimer | example", "- retired | item", "1. open | issue"])
+def test_table_never_promotes_a_following_block_to_a_row_or_a_header(ontology, interruption):
+    text = f"Name | Owner\n- | -\nA | B\n{interruption}\n--- | ---\nC | D\n"
+    source, ids = source_and_ids(ontology, {"boundary.md": text})
+    assert set(markdown_forms(source)) == {ids["boundary.md", 3]}
+
+
+def test_mermaid_unsupported_redeclaration_keeps_supported_edge_and_independent_labels(ontology):
+    source, ids = source_and_ids(ontology, {"mixed.md": """```mermaid
+flowchart LR
+A[Old]
+B[Safe]
+A[New] -.-> X["B[example]"]
+X -.->|B[text]| Y
+A --> B
+```"""})
+    edge_line = ids["mixed.md", 7]
+    forms = markdown_forms(source)
+    assert set(forms) == {edge_line}
+    edge, = forms[edge_line]["edges"]
+    assert edge == {"source_id": "A", "source_label": "A", "source_label_node_id": edge_line,
+                    "target_id": "B", "target_label": "Safe", "target_label_node_id": ids["mixed.md", 4],
+                    "label": None}
+
+
+@pytest.mark.parametrize("example", [
+    "> ```text\n> code | only",
+    "- ```text\n  code | only",
+    "- example\n  ```text\n  code | only",
+    "> - ```text\n>   code | only",
+    "- > ```text\n  > code | only",
+])
+@pytest.mark.parametrize("gap", ["\n", "\n\n"])
+def test_fence_ends_on_container_exit_and_reprocesses_first_top_level_line(ontology, example, gap):
+    source, ids = source_and_ids(ontology, {"boundary.md": example + gap + "Name | Owner\n--- | ---\nA | B"})
+    line = example.count("\n") + len(gap) + 3
+    assert set(markdown_forms(source)) == {ids["boundary.md", line]}

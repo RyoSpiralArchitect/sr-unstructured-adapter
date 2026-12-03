@@ -46,13 +46,15 @@ class _DocumentForms:
 
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})([^\n]*)")
-_CONTAINER = re.compile(r"^(?: {0,3}(?:>[ \t]?|(?:[-+*]|[0-9]{1,9}[.)])[ \t]+))+")
+_QUOTE = re.compile(r" {0,3}> ?")
+_LIST = re.compile(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)]) +")
+_HEADING = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 _PIPE_TOKENS = re.compile(r"\\[\\|]|\||[^\\|]+|\\")
 _DELIMITER = re.compile(r":?-+:?")
 
 
 def _pipe_cells(text):
-    if text.startswith("    ") or text.lstrip(" ").startswith("\t"):
+    if text.startswith("    ") or text.lstrip(" ").startswith("\t") or _HEADING.match(text):
         return None
     cells, fragments = [], []
     for match in _PIPE_TOKENS.finditer(text.strip()):
@@ -135,11 +137,30 @@ def _statement(text):
         pos = arrow.end()
 
 
+# In unsupported statements only identify possible redeclarations. Skip quoted
+# text, edge labels and nested shapes so words inside labels stay literal.
+_MERMAID_TOKENS = re.compile(r'"[^"]*"|\|[^|]*\||(?P<node>\w+(?:-\w+)*)|[\[({\])}]')
+_SHAPE_START = re.compile(r"\s*(?:[\[({>]|@\{)")
+
+
+def _uncertain_labels(text):
+    depth = 0
+    for token in _MERMAID_TOKENS.finditer(text):
+        if token["node"] is not None:
+            if depth == 0 and _SHAPE_START.match(text, token.end()):
+                yield token["node"]
+        elif token[0] in ("[", "(", "{"):
+            depth += 1
+        elif token[0] in ("]", ")", "}"):
+            depth = max(0, depth - 1)
+
+
 def _mermaid_forms(lines, forms):
     if not lines or not _CHART.fullmatch(lines[0].text.strip()):
         return
     names = defaultdict(dict)
     statements = []
+    uncertain = set()
     for line in lines[1:]:
         text = line.text.strip()
         if text.startswith("%%"):
@@ -153,6 +174,7 @@ def _mermaid_forms(lines, forms):
             if (text.count('"') % 2 or any(text.count(left) != text.count(right)
                                             for left, right in (("[", "]"), ("{", "}"), ("(", ")")))):
                 return
+            uncertain.update(_uncertain_labels(text))
             continue
         nodes, labels = statement
         for name, label in nodes:
@@ -165,7 +187,7 @@ def _mermaid_forms(lines, forms):
         endpoints = []
         for name, label in nodes:
             reference = line.node_id
-            if label is None and len(names[name]) == 1:
+            if label is None and name not in uncertain and len(names[name]) == 1:
                 label, reference = next(iter(names[name].items()))
             endpoints.append((name, label or name, reference))
         metadata = {"kind": "mermaid_edge", "line": line.number, "diagram_node_id": lines[0].node_id}
@@ -201,48 +223,77 @@ def _html_terminator(text):
 
 def _document_forms(lines, forms):
     prose, diagram = [], []
-    marker = None
-    mermaid = container = False
+    marker, mermaid = None, False
+    # A quote continues with a quote marker; a list item continues at its
+    # content indentation. A fence ends when any enclosing container ends.
+    containers = []
     html_end = None
     previous = 0
     for line in lines:
-        if html_end == "" and line.number > previous + 1:
-            html_end = None
+        text = line.text.expandtabs(4)
+        gap = line.number > previous + 1
         previous = line.number
-        if marker is None:
-            if html_end is None:
-                html_end = _html_terminator(line.text.lstrip())
-            if html_end is not None:
-                if html_end and html_end in line.text.lower():
-                    html_end = None
+        pos = 0
+        for depth, indent in enumerate(containers):
+            if indent is None:
+                quote = _QUOTE.match(text, pos)
+                if quote and not gap:
+                    pos = quote.end()
+                    continue
+            elif text.startswith(" " * indent, pos):
+                pos += indent
                 continue
-        fence = _FENCE.fullmatch(line.text)
-        nested = False
-        if not fence and (marker is None or container):
-            prefix = _CONTAINER.match(line.text)
-            if prefix:
-                # Nested lists and quotes have their own indentation rules.
-                # Keep their fenced examples raw rather than interpreting them.
-                fence = _FENCE.fullmatch(line.text[prefix.end():])
-                nested = True
-            elif container:
-                fence = _FENCE.fullmatch(line.text.lstrip())
+            del containers[depth:]
+            marker = None
+            break
         if marker is not None:
+            fence = _FENCE.fullmatch(text, pos)
             if fence and fence[1].startswith(marker) and not fence[2].strip():
                 if mermaid:
                     _mermaid_forms(diagram, forms)
                 diagram = []
                 marker = None
-                container = False
             elif mermaid:
                 diagram.append(line)
-        elif fence and not (fence[1][0] == "`" and "`" in fence[2]):
+            continue
+        if html_end == "" and gap:
+            html_end = None
+        if html_end is not None:
+            if html_end and html_end in text.lower():
+                html_end = None
+            continue
+        while True:
+            quote = _QUOTE.match(text, pos)
+            item = _LIST.match(text, pos)
+            if quote:
+                containers.append(None)
+                pos = quote.end()
+            elif item:
+                # A table delimiter such as "- | -" takes precedence over
+                # a new list when it immediately follows a matching header.
+                if (not containers and prose and line.number == prose[-1].number + 1
+                        and text[pos:].startswith("-")):
+                    cells = _pipe_cells(line.text)
+                    headings = _pipe_cells(prose[-1].text)
+                    if cells and headings and len(cells) == len(headings) and all(_DELIMITER.fullmatch(c) for c in cells):
+                        break
+                containers.append(item.end() - pos)
+                pos = item.end()
+            else:
+                break
+        if not containers:
+            html_end = _html_terminator(text.lstrip())
+            if html_end is not None:
+                if html_end and html_end in text.lower():
+                    html_end = None
+                continue
+        fence = _FENCE.fullmatch(text, pos)
+        if fence and not (fence[1][0] == "`" and "`" in fence[2]):
             _table_forms(prose, forms)
             prose = []
             marker = fence[1]
-            container = nested
-            mermaid = not container and fence[2].strip().casefold() == "mermaid"
-        else:
+            mermaid = not containers and fence[2].strip().casefold() == "mermaid"
+        elif not containers:
             prose.append(line)
     _table_forms(prose, forms)
 
