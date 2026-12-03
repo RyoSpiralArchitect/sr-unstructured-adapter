@@ -81,8 +81,9 @@ def propose_semantics(bundle, destination, *, model, execute=False, api_key=None
         manifest, files = render_semantic_proposal(inputs, model=model, response=raw, max_output_tokens=max_output_tokens,
                                                    version=version, vocabulary_policy=vocabulary_policy)
         receipt["stage"] = "saving"
-        if "axiom_count" in manifest:
-            receipt["axiom_count"] = manifest["axiom_count"]
+        for field in ("axiom_count", "path_count"):
+            if field in manifest:
+                receipt[field] = manifest[field]
         _save_snapshot(root / "bundle", files, manifest)
         receipt.update(status="complete", stage="complete", response_model=raw["model"], usage=raw.get("usage"),
                        proposal_status=manifest["proposal_status"], claim_count=manifest["claim_count"],

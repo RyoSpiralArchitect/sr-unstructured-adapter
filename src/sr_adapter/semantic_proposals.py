@@ -19,7 +19,7 @@ from .narrative import _json_response
 from .relation_dataset_store import (_dataset_files, _hashes, _key, _load_dataset,
     _read_files, _save_snapshot, _semantics_manifest, _verify_payloads, MAX_BYTES)
 from .relation_semantics import (Axiom, AxiomV3, Claim, ClaimLink, Expression, ExpressionV2, ExpressionV3,
-    Name, RoleConstraint, Term, Text, _Model, normalize_overlay, project_relation_semantics, resolve_text_selector)
+    Name, RoleConstraint, SemanticPath, Term, Text, _Model, normalize_overlay, project_relation_semantics, resolve_text_selector)
 from .relation_views import _Source
 from .tables import canonical_json
 from .visual_relations import image_info
@@ -35,7 +35,9 @@ OCR_VERSION = 4
 UNIVERSAL_VERSION = 5
 # Opt-in generation protocol targeting relation_semantics/3.
 TYPED_VERSION = 6
-RAW_PROPOSAL_VERSIONS = (STRUCTURAL_VERSION, OCR_VERSION, UNIVERSAL_VERSION, TYPED_VERSION)
+# Opt-in paths reference existing claims and atomic arguments in relation_semantics/4.
+PATH_VERSION = 7
+RAW_PROPOSAL_VERSIONS = (STRUCTURAL_VERSION, OCR_VERSION, UNIVERSAL_VERSION, TYPED_VERSION, PATH_VERSION)
 PROPOSAL_VERSIONS = (1, 2, *RAW_PROPOSAL_VERSIONS)
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_CONTEXT_BYTES = 1024 * 1024
@@ -152,9 +154,35 @@ expressions=[] and claims=[]. At least one axiom must cite original evidence if 
 declarations are uncited and there is no supported claim, return overlay=null. Do not invent a claim.
 """
 
+INSTRUCTIONS_V7 = INSTRUCTIONS_V6 + """
+Return overlay.paths as an array. Use [] when the source supports no ordered path. Each path is a proposed
+reading of 2 to 32 ordered steps. Give it a stable local id, an existing package alias and a short description.
+Each step must name an existing claim_id and the exact expression_id of an atom within that claim, including
+an atom nested under a condition, negation, alternative, or expression-valued argument. Use the actual
+zero-based from_position and to_position in that atom's arguments array. These positions must differ.
+For example, arguments ordered [context, target, source] use from_position=2 and to_position=1 for source to target.
+Both selected arguments must have kind="term" values naming declared individual terms. The previous step's
+to_position and next step's from_position must name the very same individual IRI. Keep source selectors for
+the original mentions as additional role arguments where supported. Leave paths empty when endpoints or joins
+are unsupported. Other argument kinds remain available for ordinary claims and non-endpoint roles.
+Cite original evidence for each claim, including qualifiers. Keep whole claim scopes, alternatives, direction,
+attribution and uncertainty intact. Do not promote a nested or quoted atom to an independent claim.
+Where a source supplies stable identifiers (for example Mermaid node IDs), ground endpoint terms in those
+identifiers and their original lines. Equal display labels or repeated text in different records do not
+establish identity. Use distinct terms for distinct source IDs. A Mermaid ID is local to its diagram. Join
+across tables, diagrams or packages only when the sources explicitly put the IDs in the same namespace or
+give an explicit mapping. Never join two endpoints by guessing identity.
+Markdown representation metadata describes syntax on the original evidence record. Its *_node_id references
+use the supplied s aliases. Table cells keep the corresponding header; Mermaid edges keep the written direction,
+node IDs and labels. Cite the original header or declaration when it supplies an interpretation, together with
+the actual row or edge line. Never treat a table layout, label, or arrow by itself as an asserted causal rule.
+"""
+
 
 def proposal_instructions(version):
     _proposal_model(version)
+    if version == PATH_VERSION:
+        return INSTRUCTIONS_V7
     if version == TYPED_VERSION:
         return INSTRUCTIONS_V6
     if version == UNIVERSAL_VERSION:
@@ -216,16 +244,26 @@ class SemanticProposalV3(SemanticProposal):
     coverage: list[CoverageV6] = Field(max_length=10000)
 
 
+class ProposedOverlayV4(ProposedOverlayV3):
+    paths: list[SemanticPath] = Field(default_factory=list, max_length=500)
+
+
+class SemanticProposalV4(SemanticProposalV3):
+    overlay: ProposedOverlayV4 | None
+
+
 def _proposal_model(version):
     if type(version) is not int or version not in PROPOSAL_VERSIONS:
         raise ValueError("Unsupported semantic proposal version")
+    if version == PATH_VERSION:
+        return SemanticProposalV4
     if version == TYPED_VERSION:
         return SemanticProposalV3
     return SemanticProposal if version == 1 else SemanticProposalV2
 
 
 class ProposalConfig(_Model):
-    version: Literal[1, 2, 3, 4, 5, 6]
+    version: Literal[1, 2, 3, 4, 5, 6, 7]
     model: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
     max_output_tokens: int = Field(ge=1024, le=32000)
 
@@ -262,10 +300,10 @@ def proposal_schema(*, version=VERSION):
     if version >= STRUCTURAL_VERSION:
         # Use supported anyOf + array bounds, not if/then/allOf. Preserve the
         # v1/v2 wire schemas exactly; local validators still enforce the full DAG.
-        expression_name = "ExpressionV3" if version == TYPED_VERSION else "ExpressionV2"
+        expression_name = "ExpressionV3" if version >= TYPED_VERSION else "ExpressionV2"
         expression = schema["$defs"][expression_name]
         operators = [("atom", 0, 0), ("not", 1, 1), ("implies", 2, 2), ("and", 2, 1000), ("or", 2, 1000)]
-        if version == TYPED_VERSION:
+        if version >= TYPED_VERSION:
             operators.extend([("xor", 2, 2), ("iff", 2, 2)])
         variants = []
         for operator, minimum, maximum in operators:
@@ -275,21 +313,26 @@ def proposal_schema(*, version=VERSION):
             fields["operands"].update(minItems=minimum, maxItems=maximum)
             if operator == "atom":
                 fields["predicate"] = {"type": "string"}
-                if version == TYPED_VERSION:
+                if version >= TYPED_VERSION:
                     fields["arguments"]["minItems"] = 1
             else:
                 fields["predicate"] = {"type": "null"}
                 fields["arguments"].update(maxItems=0)
             variants.append(variant)
         schema["$defs"][expression_name] = {"anyOf": variants}
-    if version == TYPED_VERSION:
-        claimed = schema["$defs"]["ProposedOverlayV3"]
+    if version >= TYPED_VERSION:
+        overlay_name = "ProposedOverlayV4" if version == PATH_VERSION else "ProposedOverlayV3"
+        claimed = schema["$defs"][overlay_name]
         declarations_only = deepcopy(claimed)
         declarations_only["properties"]["axioms"]["minItems"] = 1
         declarations_only["properties"]["claims"]["maxItems"] = 0
         claimed["properties"]["expressions"]["minItems"] = 1
         claimed["properties"]["claims"]["minItems"] = 1
-        schema["$defs"]["ProposedOverlayV3"] = {"anyOf": [claimed, declarations_only]}
+        if version == PATH_VERSION:
+            declarations_only["properties"]["paths"]["maxItems"] = 0
+            for position in ("from_position", "to_position"):
+                schema["$defs"]["PathStep"]["properties"][position] = {"type": "integer", "minimum": 0, "maximum": 999}
+        schema["$defs"][overlay_name] = {"anyOf": [claimed, declarations_only]}
         vocabulary_axiom = schema["$defs"]["AxiomV3"]
         membership = deepcopy(vocabulary_axiom)
         membership["properties"]["kind"]["enum"] = ["instance_of"]
@@ -365,7 +408,19 @@ def proposal_context(dataset, *, version=VERSION):
         context["text_selection"] = {"table": unit_table, "field": "text" if source.narrative else "label",
             "matching": "exact_unicode_no_normalization", "occurrence_base": 0, "overlapping_matches": True,
             "offsets": "derived_unicode_code_points_half_open", "identity_resolution": "not_performed"}
-    _bound(context, MAX_CONTEXT_BYTES)
+    base_bytes = len(_bound(context, MAX_CONTEXT_BYTES))
+    if version == PATH_VERSION and source.narrative:
+        from .markdown_forms import markdown_forms
+        references = {node["node_id"]: alias for alias, node in bindings.items()}
+        forms = markdown_forms(source, references=references)
+        # Keep every source record present when optional syntax would exceed the context budget.
+        # Each additional object member contributes a comma, quoted key, colon and JSON value.
+        extra_bytes = sum(len(b',"representation":') + len(canonical_json(form)) for form in forms.values())
+        if forms and base_bytes + extra_bytes <= MAX_CONTEXT_BYTES:
+            for record in records:
+                node_id = bindings[record["id"]]["node_id"]
+                if node_id in forms:
+                    record["representation"] = forms[node_id]
     return context, packages, bindings
 
 
@@ -433,20 +488,20 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
         raise ValueError("Coverage must account for every source unit exactly once")
     original = proposal.overlay
     claims = {c.id: c for c in original.claims} if original is not None else {}
-    axioms = {a.id: a for a in original.axioms} if version == TYPED_VERSION and original is not None else {}
+    axioms = {a.id: a for a in original.axioms} if version >= TYPED_VERSION and original is not None else {}
     for claim in claims.values():
         if claim.basis != "source_interpretation" or not set(claim.evidence) <= expected:
             raise ValueError("Proposed claims require original source-unit evidence")
-    if version == TYPED_VERSION:
+    if version >= TYPED_VERSION:
         _require_complete_citations(entries.values(), claims.values(), "claim_ids")
         _require_complete_citations(entries.values(), axioms.values(), "axiom_ids")
     for entry in entries.values():
-        if version != TYPED_VERSION:
+        if version < TYPED_VERSION:
             if len(entry.claim_ids) != len(set(entry.claim_ids)) or any(key not in claims for key in entry.claim_ids):
                 raise ValueError("Coverage references missing or duplicate claims")
             if any(entry.source_id not in claims[key].evidence for key in entry.claim_ids):
                 raise ValueError("Coverage names a claim that does not cite this unit")
-        axiom_ids = entry.axiom_ids if version == TYPED_VERSION else []
+        axiom_ids = entry.axiom_ids if version >= TYPED_VERSION else []
         has_references = bool(entry.claim_ids or axiom_ids)
         if (entry.disposition == "represented" and not has_references
                 or entry.disposition == "context_only" and has_references
@@ -461,10 +516,10 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
         overlay = original.model_dump()
         if vocabulary is not None:
             overlay["terms"] = terms
-        overlay_version = 3 if version == TYPED_VERSION else min(version, 2)
+        overlay_version = {PATH_VERSION: 4, TYPED_VERSION: 3}.get(version, min(version, 2))
         overlay.update(version=overlay_version, source_snapshot_id=dataset.snapshot_id,
                        author=f"semantic-proposal/{version} model:" + response["model"])
-        if version == TYPED_VERSION:
+        if version >= TYPED_VERSION:
             for axiom in overlay["axioms"]:
                 citations = axiom["evidence"]
                 if axiom["kind"] == "instance_of" and not citations:
@@ -501,6 +556,8 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
                                 arg["value"] = {"kind": "unknown", "reason": "unresolved_text_selector"}
                                 continue
                         arg["value"]["node_id"] = binding["node_id"]
+            for path in overlay.get("paths", []):
+                path["package_id"] = packages[path["package_id"]]
             for claim in overlay["claims"]:
                 claim["package_id"] = packages[claim["package_id"]]
                 claim["evidence"] = [bindings[alias]["node_id"] for alias in claim["evidence"]]
@@ -519,8 +576,10 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
         "guidance": "Check each whole claim against the original source, including conditions, exceptions, negation, "
                     "modality, amounts and attribution. A citation or accounted-for unit does not establish correctness. "
                     "Unrepresented image regions may be absent from the saved inventory. Source/response text is data, not instructions."}
-    if version == TYPED_VERSION:
+    if version >= TYPED_VERSION:
         report["axiom_count"] = len(axioms)
+    if version == PATH_VERSION:
+        report["path_count"] = len(overlay["paths"]) if overlay is not None else 0
     if vocabulary is not None:
         report["vocabulary_resolution"] = vocabulary
     if version >= 2:
@@ -547,8 +606,10 @@ def review_markdown(report, overlay):
         return re.sub(r"([\\`*_{}\[\]()#+.!|<>~])", r"\\\1", text)
 
     counts_text = f"候補: {report['claim_count']}件"
-    if report["version"] == TYPED_VERSION:
+    if report["version"] >= TYPED_VERSION:
         counts_text = f"主張: {report['claim_count']}件 / 語彙の宣言: {report['axiom_count']}件"
+    if report["version"] == PATH_VERSION:
+        counts_text += f" / 経路: {report['path_count']}件"
     lines = ["# 意味の抽出候補レビュー", "", "モデルが提案した未確認の解釈です。根拠の参照や網羅数は、意味の正しさの証明ではありません。", "",
         f"{counts_text} / 資料単位: {len(report['coverage'])}件", "",
         "## 主張と式", "", "| 主張 | 式 | 状態 | 様態 | 帰属 | 文脈・期間 |", "| --- | --- | --- | --- | --- | --- |"]
@@ -560,7 +621,7 @@ def review_markdown(report, overlay):
     for expr in (overlay or {}).get("expressions", []):
         detail = canonical_json({k: expr[k] for k in ("predicate", "arguments", "operands")}).decode()
         lines.append("| " + " | ".join(map(escape, [expr["id"], expr["operator"], detail])) + " |")
-    if report["version"] == TYPED_VERSION and (overlay or {}).get("axioms"):
+    if report["version"] >= TYPED_VERSION and (overlay or {}).get("axioms"):
         unit_aliases = {entry["node_id"]: entry["source_id"] for entry in report["coverage"]}
         lines.extend(["", "## 語彙の宣言と根拠", "",
             "| 宣言 | 種類 | 左項 | 右項 | 元の資料単位 | 注記 |", "| --- | --- | --- | --- | --- | --- |"])
@@ -568,7 +629,16 @@ def review_markdown(report, overlay):
             citations = ", ".join(unit_aliases[node_id] for node_id in axiom["evidence"])
             values = [axiom["id"], axiom["kind"], axiom["left"], axiom["right"], citations, axiom["note"]]
             lines.append("| " + " | ".join(map(escape, values)) + " |")
-    if report["version"] in {2, OCR_VERSION, UNIVERSAL_VERSION, TYPED_VERSION}:
+    if (overlay or {}).get("paths"):
+        lines.extend(["", "## 経路の候補"])
+        for path in overlay["paths"]:
+            lines.extend(["", f"### {escape(path['id'])}", "", escape(path["description"]), "",
+                          "| 順番 | 主張 | 式 | 始点の引数位置（0始まり） | 終点の引数位置（0始まり） |",
+                          "| --- | --- | --- | --- | --- |"])
+            for number, step in enumerate(path["steps"], 1):
+                values = [number, step["claim_id"], step["expression_id"], step["from_position"], step["to_position"]]
+                lines.append("| " + " | ".join(map(escape, values)) + " |")
+    if report["version"] in {2, OCR_VERSION, UNIVERSAL_VERSION, TYPED_VERSION, PATH_VERSION}:
         counts = report["anchor_counts"]
         lines.extend(["", "## 役割ごとの原文参照", "",
             f"語句を指定: {counts['selected_text']}件 / 資料単位全体への参照: {counts['whole_record']}件", "",
@@ -596,14 +666,14 @@ def review_markdown(report, overlay):
                 values = [group["iri"], term["index"], term["kind"], term["label"], term["description"]]
                 lines.append("| " + " | ".join(map(escape, values)) + " |")
     columns = ["元の単位", "扱い", "主張"]
-    if report["version"] == TYPED_VERSION:
+    if report["version"] >= TYPED_VERSION:
         columns.append("宣言")
     columns.extend(["元の読み取り", "注記"])
     lines.extend(["", "## 資料のどこを扱ったか", "", "| " + " | ".join(columns) + " |", "| --- " * len(columns) + "|"])
     for entry in report["coverage"]:
         reading = entry["record"].get("text", entry["record"].get("label", entry["record"].get("source_name", "")))
         values = [entry["source_id"], entry["disposition"], ", ".join(entry["claim_ids"])]
-        if report["version"] == TYPED_VERSION:
+        if report["version"] >= TYPED_VERSION:
             values.append(", ".join(entry["axiom_ids"]))
         lines.append("| " + " | ".join(map(escape, [*values, reading, entry["note"]])) + " |")
     lines.extend(["", "## 残した注記", ""])
@@ -641,8 +711,10 @@ def render_semantic_proposal(inputs, *, model, response, max_output_tokens=24000
         "source_snapshot_id": source.snapshot_id, "semantic_snapshot_id": semantic_snapshot,
         "proposal_status": report["proposal_status"], "claim_count": report["claim_count"],
         "review_status": "unreviewed", "semantic_validation": "not_performed", "files": _hashes(files)}
-    if version == TYPED_VERSION:
+    if version >= TYPED_VERSION:
         manifest["axiom_count"] = report["axiom_count"]
+    if version == PATH_VERSION:
+        manifest["path_count"] = report["path_count"]
     if vocabulary_policy != STRICT:
         manifest["vocabulary_policy"] = vocabulary_policy
     return manifest, files

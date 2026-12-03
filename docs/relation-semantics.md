@@ -51,7 +51,7 @@ combining narrative and visual inputs in one selection remains unsupported.
 `SemanticOverlayV2` version **2** adds exact text selectors on source arguments and
 produces **`relation_semantics/2`**. Version **3** keeps those selectors and adds
 sourced axioms, individual class membership, and two binary logical operators.
-All three use the same projection, export and trace APIs.
+Version **4** adds ordered evidence paths. Each version uses the same projection, export and claim-trace APIs.
 Each model's `model_json_schema()` exposes its strict input schema. Unknown
 fields, duplicate IDs, unresolved references and invalid forms are errors. IRIs
 are identifiers only; the implementation never fetches them.
@@ -88,6 +88,7 @@ The overlay includes `source_snapshot_id`, `author`, `description`, and these li
 | `roles` | Optional relation signatures: named roles, min/max occurrences, and permitted value kinds. Once a relation has a signature, its undeclared roles are rejected. |
 | `expressions` | Atoms have a declared relation and ordered, named arguments. Logical operators take expression IDs: `and`, `or`, `not`, `implies`, plus binary `xor` and `iff` in version 3. |
 | `claims` | A stance on a **whole expression**: status, modality, basis, attribution, free-text context, optional validity interval and ordered source citations. |
+| `paths` (v4) | Ordered steps across explicitly shared individual IRIs. Each step selects two arguments in an atom belonging to a cited claim. |
 | `claim_links` | Explicit `supports / challenges / alternative_to / derived_from / qualifies` annotations between claims, with a note. They record the author's relation, not a proof or automatically detected conflict. |
 
 Terms and all declarations are authored under the overlay's author/description;
@@ -96,6 +97,33 @@ The prototype validates vocabulary kinds, cardinality and allowed value kinds.
 It does not check membership of a source mention in a class, detect inconsistent
 disjointness, materialize subclasses, resolve individual identity or run rules.
 Class cycles are stored; recursive expression cycles are rejected.
+
+### Ordered evidence paths (version 4)
+
+An operations manual can put `Gateway → Queue` in a routing table and
+`Queue → Ops` in a diagram. A path retains the shared Queue identifier and
+the source for each step. A proposed, conditional or denied hop keeps its
+claim status, modality and full expression tree. The endpoint pair is never
+inserted as an additional claim.
+
+```json
+{"id": "gateway-to-ops", "package_id": "<source package>",
+ "description": "Routing and operations",
+ "steps": [
+   {"claim_id": "table-claim", "expression_id": "routes", "from_position": 0, "to_position": 1},
+   {"claim_id": "diagram-claim", "expression_id": "operates", "from_position": 1, "to_position": 0}
+ ]}
+```
+
+Positions are zero-based indices in the atom's ordered arguments. In this
+example `operates(Ops, Queue)` is traversed from Queue to Ops. Both endpoints
+must be declared individuals in the overlay. Adjacent endpoints must have the
+same IRI and each step's claim must cite an original evidence unit or visual
+item. Paths can revisit nodes and traverse nested expressions. A path has
+2–32 steps, and an overlay can declare up to 500 paths. SQL tables
+`paths` and `path_steps` retain their order and roles. The local inspection
+API returns the selected claims, expression scopes, source records and pinned
+references. [SQLite path inspection](local-ontology.md#inspect-an-evidence-path)
 
 ### Sourced class membership and compound rules (version 3)
 

@@ -5,6 +5,8 @@ assertion roles and evidence, never unconditional subject-to-object facts.
 """
 from __future__ import annotations
 
+from functools import cached_property
+
 from .knowledge import sha256
 from .relation_dataset import Column, RelationDataset, RelationTable
 from .relation_profiles import NARRATIVE_TABLES, VISUAL_TABLES
@@ -57,6 +59,11 @@ class _Source:
         if set(self.sources) != set(dataset.package_ids):
             raise ValueError("Each package requires its own source row")
         self.links = self._links()  # Validate joins for both consumers before producing a view.
+
+    @cached_property
+    def markdown_representations(self):
+        from .markdown_forms import markdown_forms
+        return markdown_forms(self)
 
     def common(self, package_id):
         return {"package_id": package_id, "source_snapshot_id": self.snapshot, "source_profile": self.dataset.profile}

@@ -330,6 +330,8 @@ def list_ontologies(database, *, collection="default", limit=DEFAULT_LIST_LIMIT,
                 "sources": list(compiled.source.sources.values())}
             if compiled.model.version >= 3:
                 entry["axiom_count"] = len(compiled.model.axioms)
+            if compiled.model.version >= 4:
+                entry["path_count"] = len(compiled.paths)
             entries.append(entry)
     return {**_receipt(collection), "entries": entries, "total": total,
             "limit": limit, "offset": offset, "has_more": offset + limit < total}
@@ -369,9 +371,14 @@ def _fold_search_text(parts, max_text_chars):
 
 def _search_rows(semantics, *, claims=True, terms=True, max_text_chars=None):
     if claims:
+        path_text = {}
+        for path in semantics.paths.values():
+            for claim_id in {step.claim_id for step in path.steps}:
+                path_text.setdefault(claim_id, []).extend((path.id, path.description))
         for key in sorted(semantics.claims):
             claim = semantics.claims[key]
             parts, predicates = _claim_search_parts(semantics, claim)
+            parts.extend(path_text.get(key, ()))
             yield ("claim", key, _fold_search_text(parts, max_text_chars), {
                 "id": key, "expression_id": claim.expression_id, "status": claim.status,
                 "modality": claim.modality, "attributed_to": claim.attributed_to,
@@ -588,6 +595,55 @@ def _inspection_loader():
     return load
 
 
+def _attach_representations(semantics, value, records):
+    """Annotate only cited original rows, using headers and labels from the same source."""
+    if not records or semantics.model.version < 4:
+        return
+    forms = semantics.source.markdown_representations
+    original = {row["node_id"] for row in records}
+    selected = {node: forms[node] for node in sorted(original) if node in forms}
+    if not selected:
+        return
+    value["source_representations"] = selected
+    context_ids = set()
+    for form in selected.values():
+        for item in (form, *form.get("edges", [])):
+            context_ids.update(ref for field, ref in item.items() if field.endswith("_node_id"))
+    context = []
+    for node in sorted(context_ids - original):
+        table, record = semantics.node(node)
+        context.append({"node_id": node, "table": table, "record": record})
+    if context:
+        value["representation_source_records"] = context
+
+
+def inspect_ontology_path(database, *, collection, name, snapshot_id, path_id,
+                          _include_evidence=True, _connect=None, _load_semantics=None):
+    """Inspect an authored traversal and return a pinned claim reference for each step."""
+    _snapshot(snapshot_id)
+    _name(name)
+    if not isinstance(path_id, str) or not 1 <= len(path_id) <= 256:
+        raise ValueError("Use a declared path ID")
+    with _reader(database, _connect=_connect) as connection:
+        _, active, snapshot = next(_selected(connection, collection, name, snapshot_id))
+        load = _read_semantics if _load_semantics is None else _load_semantics
+        semantics, _ = load(connection, snapshot)
+        if _include_evidence:
+            value = semantics.path_trace(path_id)
+            _attach_representations(semantics, value, value["source_records"])
+        else:
+            path = semantics.paths.get(path_id)
+            if path is None:
+                raise ValueError("Unknown semantic path")
+            value = {**semantics.common(path.package_id), "profile": semantics.profile, "path_id": path.id,
+                     "description": path.description, "steps": semantics.path_steps[path.id],
+                     "scope_included": False, "evidence_included": False}
+        scope = {"collection": collection, "name": name, "snapshot_id": snapshot}
+        references = [{**scope, "kind": "claim", "id": step["claim_id"]} for step in value["steps"]]
+    return {**_receipt(collection), "reference": {**scope, "path_id": path_id},
+            "active_snapshot_id": active, "references": references, "value": value}
+
+
 def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocabulary_offset=0,
                      _connect=None, _load_semantics=None):
     """Use the exact search reference, retaining the whole claim and its dissent."""
@@ -630,6 +686,20 @@ def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocab
                     value["source_context"] = {"locations": [
                         row for row in semantics.source.rows["locations"] if (row["package_id"], row["unit_id"]) in units
                     ]}
+        if semantics.model.version >= 4:
+            scope = {"collection": collection, "name": name, "snapshot_id": snapshot}
+            related = []
+            for path in semantics.paths.values():
+                steps = semantics.path_steps[path.id]
+                if kind == "claim":
+                    matches = any(step["claim_id"] == id for step in steps)
+                else:
+                    matches = any(id in (step["from_iri"], step["to_iri"]) for step in steps)
+                if matches:
+                    related.append({"path_id": path.id, "description": path.description, "hop_count": len(steps),
+                                    "inspect": {"name": "inspect_ontology_path", "arguments": {**scope, "path_id": path.id}}})
+            value["paths"] = related
+            _attach_representations(semantics, value, value.get("source_records", []) + value.get("axiom_source_records", []))
         review = inspect_vocabulary(connection, semantics, snapshot, referenced, vocabulary_offset)
         if review["has_more"]:
             review["next_inspect"] = {"name": "inspect_ontology", "arguments": {"collection": collection, "name": name,

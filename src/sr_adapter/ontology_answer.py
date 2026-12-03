@@ -45,6 +45,13 @@ def _bound_records(reference, value):
     return [source for source in value["source_records"] if source["node_id"] in bound]
 
 
+def _passage_records(records, value):
+    # V4 paths use direct inventory items as original visual evidence for each hop.
+    return [source for source in records if source["table"] == "evidence" or (
+        source["table"] == "items" and ("axiom_ids" in source or value.get("profile") == "relation_semantics/4")
+    )]
+
+
 def _passages(records, context):
     pages = {
         (row["package_id"], row["unit_id"]): int(row["value_text"])
@@ -53,8 +60,6 @@ def _passages(records, context):
     }
     passages = []
     for source in records:
-        if source["table"] != "evidence" and not (source["table"] == "items" and "axiom_ids" in source):
-            continue
         row = source["record"]
         passage = {
             "node_id": source["node_id"],
@@ -136,14 +141,14 @@ def read_ontology_answer(run, *, citation=None, database=None, source_out=None):
             ref = entry["reference"]
             value = inspections[canonical_json(ref)]["value"]
             records = _bound_records(ref, value)
-            entry["passages"] = _passages(records, value.get("source_context", {}))
+            entry["passages"] = _passages(_passage_records(records, value), value.get("source_context", {}))
     result = {**receipt, "run": str(root), "citations": entries}
     if source_out is not None:
         ref = entries[0]["reference"]
         value = inspections[canonical_json(ref)]["value"]
         records = _bound_records(ref, value)
         # Explicit evidence anchors identify the quoted source when available.
-        evidence = [record for record in records if ref["kind"] == "claim" and record["table"] == "evidence"]
+        evidence = _passage_records(records, value)
         rows = (source["record"] for source in (evidence or records))
         packages = {
             (row["package_id"], row.get("source_sha256", row.get("image_sha256")))

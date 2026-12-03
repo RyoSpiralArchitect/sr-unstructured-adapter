@@ -20,7 +20,7 @@ from .relation_views import _Source, _table
 from .tables import canonical_json
 
 PROFILE = "relation_semantics/1"
-PROFILES = {1: PROFILE, 2: "relation_semantics/2", 3: "relation_semantics/3"}
+PROFILES = {1: PROFILE, 2: "relation_semantics/2", 3: "relation_semantics/3", 4: "relation_semantics/4"}
 MAX_OVERLAY_BYTES = 4 * 1024 * 1024
 MAX_RESULT_BYTES = 64 * 1024 * 1024
 XSD = "http://www.w3.org/2001/XMLSchema#"
@@ -298,9 +298,34 @@ class SemanticOverlayV3(SemanticOverlayV2):
         return self
 
 
+class PathStep(_Model):
+    claim_id: Name
+    expression_id: Name
+    from_position: Annotated[int, Field(ge=0, lt=1000)]
+    to_position: Annotated[int, Field(ge=0, lt=1000)]
+
+    @model_validator(mode="after")
+    def check_positions(self):
+        if self.from_position == self.to_position:
+            raise ValueError("Path endpoints must select distinct argument positions")
+        return self
+
+
+class SemanticPath(_Model):
+    id: Name
+    package_id: Name
+    description: Text = ""
+    steps: list[PathStep] = Field(min_length=2, max_length=32)
+
+
+class SemanticOverlayV4(SemanticOverlayV3):
+    version: Literal[4]
+    paths: list[SemanticPath] = Field(default_factory=list, max_length=500)
+
+
 def _overlay_model(data):
     version = data.get("version") if isinstance(data, dict) else None
-    models = {2: SemanticOverlayV2, 3: SemanticOverlayV3}
+    models = {2: SemanticOverlayV2, 3: SemanticOverlayV3, 4: SemanticOverlayV4}
     cls = models.get(version, SemanticOverlay) if type(version) is int else SemanticOverlay
     return cls.model_validate(data)
 
@@ -333,6 +358,8 @@ def normalize_overlay(overlay):
             for role in data[name]:
                 role["value_kinds"].sort()
         data[name].sort(key=canonical_json)
+    if "paths" in data:
+        data["paths"].sort(key=lambda path: path["id"])
     _bounded(data, MAX_OVERLAY_BYTES)
     return data
 
@@ -351,6 +378,9 @@ class _Semantics:
         self.terms = _index(self.model.terms, lambda x: x.iri)
         self.expressions = _index(self.model.expressions, lambda x: x.id)
         self.claims = _index(self.model.claims, lambda x: x.id)
+        self.paths = _index(getattr(self.model, "paths", ()), lambda x: x.id)
+        self.path_steps = {}
+        self.path_evidence = {}
         _index(self.model.axioms, lambda x: x.id)
         _index(self.model.claim_links, lambda x: x.id)
         self.roles = _index(self.model.roles, lambda x: (x.predicate, x.role))
@@ -428,10 +458,10 @@ class _Semantics:
                 parents[ref].append(key)
         ready = deque(key for key, count in pending.items() if count == 0)
         depths = {key: 1 for key in pending}
-        visited = 0
+        leaf_first = []
         while ready:
             key = ready.popleft()
-            visited += 1
+            leaf_first.append(key)
             if depths[key] > 64:
                 raise ValueError("Expression nesting exceeds 64 levels")
             for parent in parents[key]:
@@ -439,7 +469,7 @@ class _Semantics:
                 pending[parent] -= 1
                 if pending[parent] == 0:
                     ready.append(parent)
-        if visited != len(pending):
+        if len(leaf_first) != len(pending):
             raise ValueError("Cyclic semantic expressions are not supported")
         self.dependencies = dependencies
         for claim in self.claims.values():
@@ -450,6 +480,95 @@ class _Semantics:
         for link in self.model.claim_links:
             if link.source_claim not in self.claims or link.target_claim not in self.claims:
                 raise ValueError("Dangling claim link")
+        if self.paths:
+            self._validate_paths(leaf_first)
+
+    def _validate_paths(self, leaf_first):
+        # Claim roots may share large subexpressions. Propagate one bit per root
+        # through the validated DAG once, including expression-valued arguments.
+        roots = sorted({claim.expression_id for claim in self.claims.values()})
+        root_bits = {root: 1 << position for position, root in enumerate(roots)}
+        scopes = dict(root_bits)
+        for key in reversed(leaf_first):
+            if key in scopes:
+                for child in self.dependencies[key]:
+                    scopes[child] = scopes.get(child, 0) | scopes[key]
+        unit_table = "evidence" if self.source.narrative else "items"
+        for path in self.paths.values():
+            if path.package_id not in self.source.dataset.package_ids:
+                raise ValueError("Path references an unselected package")
+            rows = []
+            for position, step in enumerate(path.steps):
+                claim = self.claims.get(step.claim_id)
+                atom = self.expressions.get(step.expression_id)
+                if claim is None or atom is None or atom.operator != "atom":
+                    raise ValueError("Path step requires a declared claim and atom")
+                if not scopes.get(atom.id, 0) & root_bits[claim.expression_id]:
+                    raise ValueError("Path atom is outside its own claim expression scope")
+                if max(step.from_position, step.to_position) >= len(atom.arguments):
+                    raise ValueError("Path argument position exceeds the selected atom's arity")
+                start, end = atom.arguments[step.from_position], atom.arguments[step.to_position]
+                for arg in (start, end):
+                    if arg.value.kind != "term" or self.terms[arg.value.iri].kind != "individual":
+                        raise ValueError("Path endpoints must be explicitly declared individual terms")
+                if rows and rows[-1]["to_iri"] != start.value.iri:
+                    raise ValueError("Consecutive path steps must share an exact individual IRI")
+                if claim.id not in self.path_evidence:
+                    evidence = [node for node in claim.evidence if self.node(node)[0] == unit_table]
+                    if not evidence:
+                        raise ValueError("Path step requires an original evidence unit cited by its own claim")
+                    self.path_evidence[claim.id] = evidence
+                rows.append(dict(path_id=path.id, position=position, claim_id=claim.id, claim_package_id=claim.package_id,
+                    root_expression_id=claim.expression_id, root_package_id=self.expressions[claim.expression_id].package_id,
+                    expression_id=atom.id, expression_package_id=atom.package_id, predicate=atom.predicate,
+                    from_position=step.from_position, to_position=step.to_position, from_role=start.role, to_role=end.role,
+                    from_iri=start.value.iri, to_iri=end.value.iri, status=claim.status, modality=claim.modality))
+            self.path_steps[path.id] = rows
+
+    def path_trace(self, path_id):
+        """Resolve an explicitly ordered path and its claim-local syntax and evidence."""
+        path = self.paths.get(path_id)
+        if path is None:
+            raise ValueError("Unknown semantic path")
+        steps = [dict(row, evidence_node_ids=self.path_evidence[row["claim_id"]]) for row in self.path_steps[path.id]]
+        claim_ids = {step.claim_id for step in path.steps}
+        claims = [self.claims[key] for key in sorted(claim_ids)]
+        scope = set()
+        pending = [claim.expression_id for claim in claims]
+        while pending:
+            key = pending.pop()
+            if key not in scope:
+                scope.add(key)
+                pending.extend(self.dependencies[key])
+        expressions = [self.expressions[key] for key in sorted(scope)]
+        nodes = {node for claim in claims for node in claim.evidence}
+        iris = {expr.predicate for expr in expressions if expr.predicate is not None}
+        for expr in expressions:
+            for arg in expr.arguments:
+                iris.add(arg.role)
+                if arg.value.kind == "term":
+                    iris.add(arg.value.iri)
+                elif arg.value.kind == "source":
+                    nodes.add(arg.value.node_id)
+        records = [dict(node_id=node, table=self.nodes[node][0], record=self.nodes[node][1]) for node in sorted(nodes)]
+        packages = {r["record"]["package_id"] for r in records}
+        origin = self.source.source_table
+        context = {origin: [self.source.sources[pid] for pid in sorted(packages)]}
+        if self.source.narrative:
+            units = {(r["record"]["package_id"], r["record"]["unit_id"]) for r in records if r["table"] == "evidence"}
+            context["locations"] = [r for r in self.source.rows["locations"] if (r["package_id"], r["unit_id"]) in units]
+        result = dict(self.common(path.package_id), profile=self.profile, path_id=path.id, description=path.description,
+            semantic_validation="not_performed", inference_performed=False, steps=steps,
+            claims=[claim.model_dump() for claim in claims], expressions=[expr.model_dump() for expr in expressions],
+            terms=[self.terms[iri].model_dump() for iri in sorted(iris)],
+            claim_links=[link.model_dump() for link in self.model.claim_links
+                         if link.source_claim in claim_ids or link.target_claim in claim_ids],
+            source_records=records, source_context=context,
+            argument_anchors=[anchor for anchor in self.anchors if anchor["expression_id"] in scope],
+            guidance="The path records an author's ordered traversal. Each step keeps its entire claim scope. "
+                     "Citations point to original readings. A path yields no inferred endpoint relation.")
+        _bounded(result, MAX_RESULT_BYTES)
+        return result
 
     def common(self, package_id):
         return {**self.source.common(package_id), "overlay_id": self.overlay_id}
@@ -466,7 +585,7 @@ class _Semantics:
         return result
 
     def project(self):
-        schemas = {1: SCHEMAS, 2: SCHEMAS_V2, 3: SCHEMAS_V3}[self.model.version]
+        schemas = {1: SCHEMAS, 2: SCHEMAS_V2, 3: SCHEMAS_V3, 4: SCHEMAS_V4}[self.model.version]
         rows = {name: [] for name in schemas}
         if self.model.version >= 2:
             rows["argument_anchors"] = self.anchors
@@ -519,6 +638,10 @@ class _Semantics:
         for link in self.model.claim_links:
             rows["claim_links"].append(dict(self.common(self.claims[link.source_claim].package_id), **link.model_dump(),
                 target_package_id=self.claims[link.target_claim].package_id))
+        for path in self.paths.values():
+            common = self.common(path.package_id)
+            rows["paths"].append(dict(common, id=path.id, description=path.description))
+            rows["path_steps"].extend(dict(common, **row) for row in self.path_steps[path.id])
         _bounded(rows, MAX_RESULT_BYTES)
         tables = tuple(_table(name, COMMON + " " + cols, "package_id " + keys, rows[name],
             nullable=set(nullable.split()), integers=set(integers.split()))
@@ -549,6 +672,11 @@ SCHEMAS_V2 = {**SCHEMAS, "argument_anchors": (
     "expression_id position", "", "position occurrence start end")}
 SCHEMAS_V3 = {**SCHEMAS_V2, "axiom_citations": (
     "axiom_id position node_id source_package_id", "axiom_id position", "", "position")}
+SCHEMAS_V4 = {**SCHEMAS_V3,
+    "paths": ("id description", "id", "", ""),
+    "path_steps": ("path_id position claim_id claim_package_id root_expression_id root_package_id "
+        "expression_id expression_package_id predicate from_position to_position from_role to_role from_iri to_iri status modality",
+        "path_id position", "", "position from_position to_position")}
 
 
 def project_relation_semantics(source, overlay):
@@ -605,7 +733,7 @@ def trace_semantic_claim(source, overlay, *, claim_id):
                     "Equal labels do not identify the same entity. No rule evaluation or identity merging occurred."}
     if semantics.model.version >= 2:
         result["argument_anchors"] = [anchor for anchor in semantics.anchors if anchor["expression_id"] in expressions]
-    if semantics.model.version == 3:
+    if semantics.model.version >= 3:
         result.update(semantics.axiom_provenance(semantics.model.axioms))
         result["guidance"] += " Axiom citations document the basis for vocabulary declarations. Claim evidence belongs to each claim."
     _bounded(result, MAX_RESULT_BYTES)
