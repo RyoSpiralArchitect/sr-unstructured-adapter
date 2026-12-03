@@ -89,6 +89,13 @@ combined hints exceed the request context budget, the request uses the
 original records. The saved proposal and ingestion receipt include `path_count`.
 [Path declaration](relation-semantics.md#ordered-evidence-paths-version-4)
 
+Proposal v8 adds `qualifiers` to path steps. The model can associate a
+source-supported condition, exception or status with the specific action it
+qualifies, including notes elsewhere in the source. Each entry selects an exact
+quote in a cited original record. The same receipt, SQLite readback and
+archive replay tools work with this opt-in version.
+[Qualified step example](relation-semantics.md#conditions-exceptions-and-status-on-a-path-step-version-5)
+
 The runtime uses the local `proposal-registry/1` vocabulary policy. It runs after
 the model responds, independently of the generation protocol. Compatible repeated
 declarations share a term and the review preserves their individual descriptions.

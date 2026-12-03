@@ -20,7 +20,7 @@ from .relation_views import _Source, _table
 from .tables import canonical_json
 
 PROFILE = "relation_semantics/1"
-PROFILES = {1: PROFILE, 2: "relation_semantics/2", 3: "relation_semantics/3", 4: "relation_semantics/4"}
+PROFILES = {1: PROFILE, 2: "relation_semantics/2", 3: "relation_semantics/3", 4: "relation_semantics/4", 5: "relation_semantics/5"}
 MAX_OVERLAY_BYTES = 4 * 1024 * 1024
 MAX_RESULT_BYTES = 64 * 1024 * 1024
 XSD = "http://www.w3.org/2001/XMLSchema#"
@@ -326,9 +326,36 @@ class SemanticOverlayV4(SemanticOverlayV3):
     paths: list[SemanticPath] = Field(default_factory=list, max_length=500)
 
 
+class PathQualifier(_Model):
+    kind: Literal["condition", "exception", "status"]
+    node_id: Name
+    selector: TextSelector
+
+
+class PathStepV5(PathStep):
+    qualifiers: list[PathQualifier] = Field(default_factory=list, max_length=32)
+
+    @field_validator("qualifiers")
+    @classmethod
+    def distinct_qualifiers(cls, qualifiers):
+        keys = {(q.kind, q.node_id, q.selector.exact, q.selector.occurrence) for q in qualifiers}
+        if len(keys) != len(qualifiers):
+            raise ValueError("Duplicate qualifier on one path step")
+        return qualifiers
+
+
+class SemanticPathV5(SemanticPath):
+    steps: list[PathStepV5] = Field(min_length=2, max_length=32)
+
+
+class SemanticOverlayV5(SemanticOverlayV4):
+    version: Literal[5]
+    paths: list[SemanticPathV5] = Field(default_factory=list, max_length=500)
+
+
 def _overlay_model(data):
     version = data.get("version") if isinstance(data, dict) else None
-    models = {2: SemanticOverlayV2, 3: SemanticOverlayV3, 4: SemanticOverlayV4}
+    models = {2: SemanticOverlayV2, 3: SemanticOverlayV3, 4: SemanticOverlayV4, 5: SemanticOverlayV5}
     cls = models.get(version, SemanticOverlay) if type(version) is int else SemanticOverlay
     return cls.model_validate(data)
 
@@ -383,6 +410,7 @@ class _Semantics:
         self.claims = _index(self.model.claims, lambda x: x.id)
         self.paths = _index(getattr(self.model, "paths", ()), lambda x: x.id)
         self.path_steps = {}
+        self._qualifiers = {}
         self.claim_unit_citations = {}
         _index(self.model.axioms, lambda x: x.id)
         _index(self.model.claim_links, lambda x: x.id)
@@ -525,6 +553,9 @@ class _Semantics:
                     claim_units[claim.id] = set(evidence)
                 if any(node not in claim_units[claim.id] for node in step.evidence):
                     raise ValueError("Path step evidence must select original units directly cited by its own claim")
+                if isinstance(step, PathStepV5) and step.qualifiers:
+                    units = set(step.evidence) if step.evidence else claim_units[claim.id]
+                    self._qualifiers[path.id, position] = self._resolve_qualifiers(step.qualifiers, units)
                 rows.append(dict(path_id=path.id, position=position, claim_id=claim.id, claim_package_id=claim.package_id,
                     root_expression_id=claim.expression_id, root_package_id=self.expressions[claim.expression_id].package_id,
                     expression_id=atom.id, expression_package_id=atom.package_id, predicate=atom.predicate,
@@ -533,6 +564,25 @@ class _Semantics:
                     evidence_scope="step" if step.evidence else "claim"))
             self.path_steps[path.id] = rows
 
+    def _resolve_qualifiers(self, qualifiers, units):
+        field = "text" if self.source.narrative else "label"
+        resolved = []
+        for position, qualifier in enumerate(qualifiers):
+            if qualifier.node_id not in units:
+                raise ValueError("Qualifier must cite an original unit in this step's evidence scope")
+            _, record = self.node(qualifier.node_id)
+            resolved.append(dict(position=position, kind=qualifier.kind, node_id=qualifier.node_id,
+                source_package_id=record["package_id"], field=field,
+                **resolve_text_selector(record[field], qualifier.selector)))
+        return resolved
+
+    def step_qualifiers(self, path_id, step_position, *, include_text=True):
+        """Read the step's declared source spans, optionally withholding their quoted text."""
+        rows = self._qualifiers.get((path_id, step_position), ())
+        if include_text:
+            return [dict(row) for row in rows]
+        return [{key: value for key, value in row.items() if key != "exact"} for row in rows]
+
     def path_trace(self, path_id):
         """Resolve an explicitly ordered path and its claim-local syntax and evidence."""
         path = self.paths.get(path_id)
@@ -540,6 +590,9 @@ class _Semantics:
             raise ValueError("Unknown semantic path")
         steps = [dict(row, evidence_node_ids=list(step.evidence or self.claim_unit_citations[step.claim_id]))
                  for row, step in zip(self.path_steps[path.id], path.steps)]
+        if self.model.version >= 5:
+            for row in steps:
+                row["qualifiers"] = self.step_qualifiers(path_id, row["position"])
         claim_ids = {step.claim_id for step in path.steps}
         claims = [self.claims[key] for key in sorted(claim_ids)]
         scope = set()
@@ -594,7 +647,7 @@ class _Semantics:
         return result
 
     def project(self):
-        schemas = {1: SCHEMAS, 2: SCHEMAS_V2, 3: SCHEMAS_V3, 4: SCHEMAS_V4}[self.model.version]
+        schemas = {1: SCHEMAS, 2: SCHEMAS_V2, 3: SCHEMAS_V3, 4: SCHEMAS_V4, 5: SCHEMAS_V5}[self.model.version]
         rows = {name: [] for name in schemas}
         if self.model.version >= 2:
             rows["argument_anchors"] = self.anchors
@@ -655,6 +708,9 @@ class _Semantics:
                 rows["path_step_evidence"].extend(dict(common, path_id=path.id, step_position=step_position,
                     position=i, node_id=node, source_package_id=self.node(node)[1]["package_id"])
                     for i, node in enumerate(step.evidence))
+                for qualifier in self._qualifiers.get((path.id, step_position), ()):
+                    rows["path_step_qualifiers"].append(dict(common, path_id=path.id,
+                        step_position=step_position, **qualifier))
         _bounded(rows, MAX_RESULT_BYTES)
         tables = tuple(_table(name, COMMON + " " + cols, "package_id " + keys, rows[name],
             nullable=set(nullable.split()), integers=set(integers.split()))
@@ -692,6 +748,10 @@ SCHEMAS_V4 = {**SCHEMAS_V3,
         "evidence_scope", "path_id position", "", "position from_position to_position"),
     "path_step_evidence": ("path_id step_position position node_id source_package_id",
         "path_id step_position position", "", "step_position position")}
+
+SCHEMAS_V5 = {**SCHEMAS_V4,
+    "path_step_qualifiers": ("path_id step_position position kind node_id source_package_id field exact occurrence start end",
+        "path_id step_position position", "", "step_position position occurrence start end")}
 
 
 def project_relation_semantics(source, overlay):

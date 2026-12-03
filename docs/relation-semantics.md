@@ -51,7 +51,7 @@ combining narrative and visual inputs in one selection remains unsupported.
 `SemanticOverlayV2` version **2** adds exact text selectors on source arguments and
 produces **`relation_semantics/2`**. Version **3** keeps those selectors and adds
 sourced axioms, individual class membership, and two binary logical operators.
-Version **4** adds ordered evidence paths. Each version uses the same projection, export and claim-trace APIs.
+Version **4** adds ordered evidence paths. Version **5** attaches quoted conditions, exceptions and status to individual steps. Each version uses the same projection, export and claim-trace APIs.
 Each model's `model_json_schema()` exposes its strict input schema. Unknown
 fields, duplicate IDs, unresolved references and invalid forms are errors. IRIs
 are identifiers only; the implementation never fetches them.
@@ -129,6 +129,36 @@ cannot supply step evidence. Paths can revisit nodes and traverse nested express
 `paths`, `path_steps` and `path_step_evidence` retain the order, roles and explicit source selections. The local inspection
 API returns the selected claims, expression scopes, source records and pinned
 references. [SQLite path inspection](local-ontology.md#inspect-an-evidence-path)
+
+### Conditions, exceptions and status on a path step (version 5)
+
+A paragraph can qualify an edge in a different table or diagram. A v5 step can
+carry up to 32 ordered qualifiers. Each qualifier identifies its kind and an
+exact occurrence in an original source unit. Two steps may refer to atoms in
+the same claim and have different qualifiers, even when they share endpoints.
+
+```json
+{"claim_id": "shipping-policy", "expression_id": "dispatch",
+ "from_position": 0, "to_position": 1,
+ "evidence": ["<edge unit>", "<dispatch note unit>"],
+ "qualifiers": [
+   {"kind": "exception", "node_id": "<dispatch note unit>",
+    "selector": {"kind": "text", "exact": "except on public holidays", "occurrence": 0}}
+ ]}
+```
+
+Supported kinds are `condition` (when it applies), `exception` (a stated
+exclusion), and `status` (for example, a draft). A qualifier's source unit
+must be directly cited by the step's claim and included in any explicit step
+evidence selection. Text offsets use half-open Unicode code-point ranges in
+the original evidence text or visual item label. The verifier checks the
+reference and exact occurrence. Interpreting the quote and selecting the
+affected hop remains an authored or model-proposed reading.
+
+The `path_step_qualifiers` table keys each quotation by path, step position
+and qualifier position. `inspect-path` returns the resolved quotation alongside
+the step. An empty array records that the submitted interpretation attached
+no qualifier to that step.
 
 ### Sourced class membership and compound rules (version 3)
 
