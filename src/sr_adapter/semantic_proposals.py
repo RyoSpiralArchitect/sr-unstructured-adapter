@@ -557,7 +557,8 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
     vocabulary = None
     anchor_findings = []
     if vocabulary_policy == REGISTRY:
-        terms, vocabulary = compile_vocabulary(original.terms if original is not None else [])
+        terms, vocabulary = compile_vocabulary(original.terms if original is not None else [],
+                                               expressions=original.expressions if original is not None else ())
     if original is not None:
         overlay = original.model_dump()
         if vocabulary is not None:

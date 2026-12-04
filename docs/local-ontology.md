@@ -57,6 +57,8 @@ saved answer with numbered citations and reopen the cited version later.
 | --- | --- | --- |
 | TXT / Markdown | Local text units | 1 |
 | CSV / TSV | Cells with row/column/header context | 1 |
+| CSV / TSV template with only empty records | Original bytes, ordered headers and empty-record count | 0 |
+| XLSX | Populated physical rows, including sheet name, visibility, row number and A1 cell references | 1 |
 | DOCX | Paragraphs, tables, supported document parts and locators | 1 |
 | PPTX | Native text and tables with slide/shape locators | 1 |
 | PDF without `--ocr` | Embedded text with physical page number | 1 |
@@ -72,6 +74,43 @@ PDF uses the existing embedded-text route: image-only pages produce warnings and
 an entirely scanned PDF is rejected. The general conversion pipeline's OCR
 settings do not change this ingestion route. The CLI and Python ingestion API
 default to `gpt-6-luna`; an explicit `--model` still overrides it.
+
+CSV and TSV default to strict UTF-8. For a known Japanese Windows-encoded
+file, pass `--csv-encoding cp932` to ingestion. The same decoder is recorded
+for offline recovery. If every field in every data row is empty (or the file
+contains only its header), the receipt has `status: source_only` and includes
+`csv_template.headers`, the physical header lines and the empty-record count.
+The ledger retains the original file. No ontology snapshot is activated.
+
+For a wide table, select columns by their **one-based positions in the
+original header**. This invocation prepares a request using four columns.
+
+```sh
+sr-adapt knowledge ontology ingest zmi2025aa.csv --database cpi.sqlite \
+  --csv-encoding cp932 --csv-columns 1 259 767 775 --proposal-version 8
+```
+
+Supply positions once each in increasing order. Every source row must match
+the full header width. Only selected cells enter the proposal, with their
+original row and column numbers. The request identifies the coverage limit.
+SQLite retains the complete input bytes, the selection and the full column
+count. When just the selected cells are empty, `source_only` describes that
+selection. An unselected column can still contain data.
+
+For XLSX, each populated worksheet row is a citable unit. Read the sheet
+and row from its locator and the A1 references from its ordered cells.
+Cell strings decode SpreadsheetML escapes once. Formula cells supply the authored
+formula text. Multi-cell array and data-table formula ranges are rejected because
+their member cells can contain cached values. Extracted dates/times from
+numeric cells include their original serial and number format. Blank styled
+rows, chart contents, comments and drawings supply no row evidence. Headers
+and merged cell values are not propagated. The bounds of 500 source units and
+64 KiB of extracted UTF-8 text apply to worksheet data and delimited tables.
+The CSV parser's per-field limit applies to all original fields, including
+unselected columns (131,072 characters with Python's default setting).
+
+The [public-document evaluation](validation/public-ontology-2026-12-04.md)
+records actual workbook and PDF outcomes, plus source-only CSV checks.
 
 ## Local OCR and mixed PDFs
 

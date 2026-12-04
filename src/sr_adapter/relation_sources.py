@@ -61,6 +61,7 @@ _MEDIA_TYPES = {
     ".tsv": "text/tab-separated-values",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".pdf": "application/pdf",
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -96,32 +97,58 @@ class _Units:
         self.text_bytes += size
 
 
-def _utf8(data: bytes, units: _Units) -> str:
+def _check_csv_encoding(extension: str, csv_encoding: str | None) -> None:
+    if csv_encoding is not None:
+        if extension not in (".csv", ".tsv"):
+            raise ValueError("csv_encoding is only valid for CSV and TSV sources")
+        if csv_encoding not in ("utf-8", "cp932"):
+            raise ValueError("CSV encoding must be utf-8 or cp932")
+
+
+def _decode_text(data: bytes, units: _Units, encoding: str = "utf-8") -> str:
     try:
-        text = data.decode("utf-8", errors="strict")
+        text = data.decode(encoding, errors="strict")
     except UnicodeDecodeError as exc:
-        raise ValueError("Text source must be valid UTF-8") from exc
+        raise ValueError(f"Text source must be valid {encoding.upper()}") from exc
     if "\x00" in text:
         raise ValueError("Text source contains a NUL character")
-    if text.startswith("\ufeff"):
+    if encoding == "utf-8" and text.startswith("\ufeff"):
         units.warn("The UTF-8 byte order mark is omitted from extracted text.")
         text = text[1:]
     return text
 
 
 def _read_text(data: bytes, units: _Units) -> None:
-    text = _utf8(data, units).replace("\r\n", "\n").replace("\r", "\n")
+    text = _decode_text(data, units).replace("\r\n", "\n").replace("\r", "\n")
     for number, line in enumerate(text.split("\n"), 1):
         if line.strip():
             units.add(line, {"kind": "text", "line_start": number, "line_end": number})
 
 
-def _read_csv(data: bytes, delimiter: str, units: _Units) -> None:
-    reader = csv.reader(io.StringIO(_utf8(data, units), newline=""), delimiter=delimiter, strict=True)
+def _csv_columns(selection, width, units):
+    if selection is None:
+        return range(1, width + 1)
+    if (not isinstance(selection, (list, tuple)) or not selection
+            or any(type(number) is not int or number < 1 or number > width for number in selection)
+            or any(a >= b for a, b in zip(selection, selection[1:]))):
+        raise ValueError("csv_columns must contain strictly increasing, unique one-based integers within the original header")
+    if len(selection) > _MAX_TEXT_BYTES:
+        raise ValueError("CSV column selection exceeds 64 KiB")
+    columns_text = ", ".join(str(column) for column in selection)
+    if len(columns_text) > _MAX_TEXT_BYTES:
+        raise ValueError("CSV column selection exceeds 64 KiB")
+    units.warn(f"CSV coverage is limited to original columns {columns_text} of {width} (one-based). "
+               "Other columns are outside this reading.")
+    return selection
+
+
+def _read_csv(data: bytes, delimiter: str, units: _Units, encoding: str = "utf-8", csv_columns=None) -> int:
+    reader = csv.reader(io.StringIO(_decode_text(data, units, encoding), newline=""), delimiter=delimiter, strict=True)
     try:
         headers = next(reader, None)
         if not headers:
             raise ValueError("CSV requires a nonempty header record")
+        selected = _csv_columns(csv_columns, len(headers), units)
         line_end = reader.line_num
         for row_number, row in enumerate(reader, 2):
             line_start = line_end + 1
@@ -129,8 +156,8 @@ def _read_csv(data: bytes, delimiter: str, units: _Units) -> None:
             if len(row) != len(headers):
                 raise ValueError(f"CSV row {row_number} has a different width from its header")
             cells = [
-                {"column": column, "header": header, "value": value}
-                for column, (header, value) in enumerate(zip(headers, row), 1)
+                {"column": column, "header": headers[column - 1], "value": row[column - 1]}
+                for column in selected
             ]
             units.add(
                 json.dumps({"cells": cells}, ensure_ascii=False, separators=(",", ":")),
@@ -139,6 +166,7 @@ def _read_csv(data: bytes, delimiter: str, units: _Units) -> None:
             )
     except csv.Error as exc:
         raise ValueError("Malformed CSV/TSV source") from exc
+    return len(headers)
 
 
 class _BoundedTreeBuilder(ET.TreeBuilder):
@@ -643,6 +671,42 @@ def _read_image(data: bytes, extension: str, transcription: dict | None, units: 
     return False
 
 
+def csv_template(data: bytes, source_name: str, *, csv_encoding=None, csv_columns=None) -> dict | None:
+    """Identify a header-only form before materializing one copy of its headers per empty row."""
+    extension = PurePosixPath(source_name).suffix.lower()
+    if extension not in (".csv", ".tsv") or not 0 < len(data) <= _MAX_INPUT_BYTES:
+        return None
+    _check_csv_encoding(extension, csv_encoding)
+    units = _Units(hashlib.sha256(data).hexdigest())
+    text = _decode_text(data, units, csv_encoding or "utf-8")
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter="," if extension == ".csv" else "\t", strict=True)
+    try:
+        header = next(reader, None)
+        if not header:
+            return None
+        selected = _csv_columns(csv_columns, len(header), units)
+        header_end = reader.line_num
+        empty_rows = 0
+        for row_number, row in enumerate(reader, 2):
+            if len(row) != len(header):
+                raise ValueError(f"CSV row {row_number} has a different width from its header")
+            values = row if csv_columns is None else (row[column - 1] for column in selected)
+            if any(values):
+                return None
+            empty_rows += 1
+    except csv.Error as exc:
+        raise ValueError("Malformed CSV/TSV source") from exc
+    selected_header = header if csv_columns is None else [header[column - 1] for column in selected]
+    if len(json.dumps(selected_header, ensure_ascii=False).encode()) > _MAX_TEXT_BYTES:
+        raise ValueError("CSV template header exceeds 64 KiB")
+    metadata = {}
+    if csv_columns is not None:
+        units.warn("Selected CSV columns contain no nonempty data cells.")
+        metadata = {"csv_columns": list(selected), "source_column_count": len(header)}
+    return {**metadata, "headers": selected_header, "header_line_start": 1, "header_line_end": header_end,
+            "empty_records": empty_rows, "populated_records": 0, "warnings": units.warnings}
+
+
 def _read_pdf(data: bytes, units: _Units) -> None:
     from pypdf import PdfReader
     from pypdf.errors import PyPdfError
@@ -661,7 +725,8 @@ def _read_pdf(data: bytes, units: _Units) -> None:
         raise ValueError("Cannot read embedded text from this PDF") from error
 
 
-def read_source(data: bytes, source_name: str, *, transcription: dict | None = None) -> dict:
+def read_source(data: bytes, source_name: str, *, transcription: dict | None = None,
+                csv_encoding: str | None = None, csv_columns=None, _legacy_xlsx=False) -> dict:
     """Read supported source bytes, or raise ``ValueError`` without partial output.
 
     Images without a transcription return no units and ``needs_transcription=True``.
@@ -674,6 +739,9 @@ def read_source(data: bytes, source_name: str, *, transcription: dict | None = N
     if not isinstance(source_name, str) or not source_name.strip() or "\x00" in source_name or len(source_name) > 1024:
         raise ValueError("Source name must be a nonempty filename of at most 1024 characters")
     extension = PurePosixPath(source_name.replace("\\", "/")).suffix.lower()
+    _check_csv_encoding(extension, csv_encoding)
+    if csv_columns is not None and extension not in (".csv", ".tsv"):
+        raise ValueError("csv_columns is only valid for CSV and TSV sources")
     if extension not in _MEDIA_TYPES:
         raise ValueError("Unsupported source format")
     if transcription is not None and extension not in _IMAGE_FORMATS:
@@ -681,10 +749,16 @@ def read_source(data: bytes, source_name: str, *, transcription: dict | None = N
     source_hash = hashlib.sha256(data).hexdigest()
     units = _Units(source_hash)
     needs_transcription = False
+    selection = {}
     if extension in (".md", ".txt"):
         _read_text(data, units)
     elif extension in (".csv", ".tsv"):
-        _read_csv(data, "," if extension == ".csv" else "\t", units)
+        width = _read_csv(data, "," if extension == ".csv" else "\t", units, csv_encoding or "utf-8", csv_columns)
+        if csv_columns is not None:
+            selection = {"csv_columns": list(csv_columns), "source_column_count": width}
+    elif extension == ".xlsx":
+        from .xlsx_source import read_xlsx
+        read_xlsx(data, units, legacy=_legacy_xlsx)
     elif extension == ".docx":
         _read_docx(data, units)
     elif extension == ".pptx":
@@ -697,6 +771,7 @@ def read_source(data: bytes, source_name: str, *, transcription: dict | None = N
         raise ValueError("Source contains no extractable text units")
     return {
         "schema_version": 1, "source_name": source_name, "source_sha256": source_hash,
-        "media_type": _MEDIA_TYPES[extension], "units": units.units,
+        "media_type": _MEDIA_TYPES[extension], "units": units.units, **selection,
+        **({"csv_encoding": csv_encoding} if csv_encoding == "cp932" else {}),
         "warnings": units.warnings, "needs_transcription": needs_transcription,
     }

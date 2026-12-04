@@ -159,3 +159,56 @@ def test_recovery_requires_expected_active_snapshot(tmp_path, monkeypatch):
     assert search_ontology(db, name=source.name, kind="claim", snapshot_id=active["snapshot_id"])["total"] == 1
     with pytest.raises(ValueError, match="original run"):
         recover_ontology_ingestion(db, result["run_id"])
+
+
+def test_failed_status_audits_expression_references_without_changing_the_response(tmp_path, monkeypatch):
+    source, db = tmp_path / "policy.txt", tmp_path / "memory.sqlite"
+    source.write_text("A conditional policy.", encoding="utf-8")
+    captured = []
+
+    def complete(wire):
+        answer = reading(wire, conflict={"kind": "class"})
+        content = answer["output"][0]["content"][0]
+        proposal = json.loads(content["text"])
+        original = proposal["overlay"]["expressions"][0]
+        disputed = "urn:test:source"
+        source_arg, = original["arguments"]
+        original["predicate"] = "urn:test:missing-predicate"
+        original["arguments"] = [
+            {"role": disputed, "value": {"kind": "term", "iri": disputed}} for _ in range(50)
+        ] + [{"role": "urn:test:missing-role", "value": {"kind": "term", "iri": "urn:test:missing-value"}}]
+        proposal["overlay"]["expressions"].append({**original, "id": "e2", "predicate": disputed, "arguments": [source_arg]})
+        content["text"] = json.dumps(proposal)
+        captured.append(canonical_json(answer))
+        return answer
+
+    failed = ingest_ontology_source(source, db, adapter_id="fixture", complete=complete, execute=True)
+    assert failed["failure_reason"] == "vocabulary_conflict" and len(captured) == 1
+    before = ontology_ingestion_status(db, failed["run_id"])
+    audit = before["vocabulary_details"]["expression_reference_audit"]
+    assert audit["scope"] == "/overlay/expressions"
+    expected = {"conflicted": {"predicate": 1, "argument_role": 51, "term_value": 50},
+                "undeclared": {"predicate": 1, "argument_role": 1, "term_value": 1}}
+    proposal = json.loads(json.loads(captured[0])["output"][0]["content"][0]["text"])
+    for reason, slots in expected.items():
+        for slot, count in slots.items():
+            bucket = audit[reason][slot]
+            assert bucket["count"] == count
+            assert len(bucket["examples"]) == min(count, audit["example_limit_per_slot"])
+            for item in bucket["examples"]:
+                value = proposal
+                for part in item["pointer"][1:].split("/"):
+                    value = value[int(part)] if isinstance(value, list) else value[part]
+                assert value == item["iri"]
+    assert audit["undeclared"]["predicate"]["examples"] == [{
+        "iri": "urn:test:missing-predicate", "pointer": "/overlay/expressions/0/predicate"}]
+    monkeypatch.setattr("httpx.Client", lambda *a, **kw: pytest.fail("Offline replay must not request a model"))
+    replay = recover_ontology_ingestion(db, failed["run_id"])
+    assert replay["failure_reason"] == "vocabulary_conflict" and replay["submitted_requests"] == 0
+    assert ontology_ingestion_status(db, replay["run_id"])["vocabulary_details"] == before["vocabulary_details"]
+    assert ontology_ingestion_status(db, failed["run_id"]) == before
+    with sqlite3.connect(db) as connection:
+        saved, = connection.execute("SELECT data FROM sro_ingestion_files WHERE run_id=? AND path='semantics-response.json'",
+                                    (failed["run_id"],)).fetchone()
+        assert saved == captured[0]
+        assert connection.execute("SELECT count(*) FROM sro_entries").fetchone() == (0,)
