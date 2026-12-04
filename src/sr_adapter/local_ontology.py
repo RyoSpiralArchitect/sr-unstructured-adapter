@@ -738,6 +738,32 @@ def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocab
         "snapshot_id": snapshot, "kind": kind, "id": id}, "active_snapshot_id": active, "value": value}
 
 
+def evaluate_ontology_claim(database, *, collection, name, snapshot_id, id, facts):
+    """Evaluate one pinned claim's saved guards using caller-supplied truth values."""
+    from .condition_logic import evaluate_logic
+
+    inspection = inspect_ontology(database, collection=collection, name=name, snapshot_id=snapshot_id, kind="claim", id=id)
+    value = inspection["value"]
+    claim = next(item for item in value["claims"] if item["id"] == id)
+    result = {**_receipt(collection), "reference": inspection["reference"],
+              "modality": claim["modality"], "claim_status": claim["status"]}
+    logic = value.get("grounded_rule", {}).get("condition_logic")
+    if logic is None:
+        if not isinstance(facts, dict) or facts:
+            raise ValueError("This claim has no evaluable fact IDs")
+        return {**result, "evaluation_performed": False, "applicability": "unavailable"}
+    assessment = evaluate_logic(logic, facts)
+    condition = assessment["condition_result"]
+    if (claim["status"] != "asserted" or claim["basis"] != "source_interpretation"
+            or claim["valid_from"] is not None or claim["valid_until"] is not None):
+        state = "unavailable"
+    elif claim["modality"] in ("descriptive", "possible", "hypothetical"):
+        state = claim["modality"]
+    else:
+        state = "applies" if condition is True else "does_not_apply" if condition is False else "undetermined"
+    return {**result, **assessment, "evaluation_performed": True, "applicability": state}
+
+
 def inspect_ontology_batch(database, *, references):
     """Inspect 1..12 exact search references in one read-only transaction, in input order.
 

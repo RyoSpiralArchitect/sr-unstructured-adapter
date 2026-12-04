@@ -172,6 +172,21 @@ mentions do not trigger this rule. The stored conditions and exact wording retai
 for reading. They remain text-backed arguments of a single atomic expression.
 [Nested-list experiment](validation/nested-pdf-lists-2026-12-04.md)
 
+Proposal v12 can turn the typed conditions and exceptions of a numbered PDF
+claim into saved Boolean expressions. Each guard keeps its full source quote.
+Each fact has a checkable label and a separate source span inside that quote.
+Evaluable guards use the existing AND and OR operators, with ordered
+references to their operands. Every condition guard is required, and any true
+exception excludes application of the claim. Explicit negation or ambiguous
+mixing of connectives inside one guard requires review.
+
+The compiler accepts a formula when every proposed condition and exception
+has a guard, every recognized intermediate limit has a source-backed input,
+and the original item supplies the cited connectives. A malformed or
+incomplete formula leaves the text-backed claim available for inspection and
+records its issue in `review.json`. The assessment uses the stored formula
+and only the supplied facts. [Evaluate a pinned claim](local-ontology.md#find-the-exception-attached-to-a-provision-or-table-row)
+
 Inspect `request.json` and the archived input. To execute, use a **new** directory
 and the existing `OPENAI_API_KEY` environment variable:
 
