@@ -190,8 +190,16 @@ def pdf_enumerations(blocks):
                 groups.setdefault(parent.id, {"lead": lead, "items": []})["items"].append(block)
             continue
         parent = block
-        candidates = list(_LIST_LEAD.finditer(block.text)) if markers else []
-        lead = candidates[0].span("statement") if len(candidates) == 1 else None
+        lead = None
+        marker = _MARKER_V2.match(block.text) if markers else None
+        if marker is not None:
+            # The lead can start after the written number on the same line.
+            # Convert the match in the remaining text back to block offsets.
+            start = marker.end()
+            candidates = list(_LIST_LEAD.finditer(block.text[start:]))
+            if len(candidates) == 1:
+                left, right = candidates[0].span("statement")
+                lead = start + left, start + right
     return {
         parent_id: (group["lead"], [item.id for item in group["items"]])
         for parent_id, group in groups.items()

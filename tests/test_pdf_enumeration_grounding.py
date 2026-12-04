@@ -116,6 +116,17 @@ def test_repeated_item_labels_and_ambiguous_intro_do_not_define_an_enumeration()
     assert pdf_enumerations(passages({"source_kind": "pdf", "text": text}, "evidence")) == {}
 
 
+def test_inline_numbered_lead_keeps_its_original_character_start():
+    for marker in ("４）", "第４条", "（４）"):
+        lead = "以下の資料については、対象外とする。"
+        line = f"　{marker}  {lead}\n"
+        text = line + "ア 第一の資料\nイ 第二の資料"
+        blocks = passages({"source_kind": "pdf", "text": text}, "evidence")
+        (start, end), items = pdf_enumerations(blocks)["b1"]
+        assert start == line.index("以下の") and text[start:end] == lead
+        assert items == ["b2", "b3"]
+
+
 def test_pdf_line_space_policy_requires_a_unique_original_line_ending():
     assert pdf_layout_quote("許諾済\r\n資料", "許諾済 資料", 0) is None
     assert pdf_layout_quote("許諾済\r\n資料", "許諾済 資料", 0, allow_line_space=True) == ("許諾済\r\n資料", 0)
