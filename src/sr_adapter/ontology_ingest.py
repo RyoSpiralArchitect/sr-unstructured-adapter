@@ -241,10 +241,11 @@ def _save_vocabulary(ledger, receipt, report):
     ledger.save(receipt, [("vocabulary.json", raw)])
 
 
-def _finish_proposal(database, ledger, root, receipt, inputs, response, version, expected_snapshot):
+def _finish_proposal(database, ledger, root, receipt, inputs, response, version, expected_snapshot, *, _legacy_rule_passages=False):
     try:
         manifest, files = render_semantic_proposal(inputs, model=receipt["model"], response=response,
-                                                   version=version, vocabulary_policy=REGISTRY)
+                                                   version=version, vocabulary_policy=REGISTRY,
+                                                   _legacy_rule_passages=_legacy_rule_passages)
     except VocabularyConflict as error:
         receipt.update(status="failed", failure_reason="vocabulary_conflict", error_type=type(error).__name__)
         _save_vocabulary(ledger, receipt, error.diagnostic)

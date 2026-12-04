@@ -20,6 +20,7 @@ from sr_adapter.relation_dataset_store import _save_snapshot
 from sr_adapter.rule_passages import passages, pdf_layout_quote
 from sr_adapter.semantic_proposals import proposal_request, render_semantic_proposal, verify_semantic_proposal
 from test_visual_relations import response
+from test_ocr_ontology import Reader
 
 
 def quote(passage, exact, occurrence=0):
@@ -102,25 +103,27 @@ def test_xlsx_decoded_quotes_in_repeated_cells_remain_in_the_correct_row_after_r
     assert read_ontology_answer(chat, citation=1)["citations"][0]["grounded_rule"] == r
 
 
-def test_invalid_rule_withheld_as_a_whole_and_coverage_stays_unresolved(tmp_path):
+@pytest.mark.parametrize("use_ocr", [False, True])
+def test_invalid_rule_withheld_as_a_whole_and_coverage_stays_unresolved(tmp_path, use_ocr):
     path, db = tmp_path / "terms.pdf", tmp_path / "db"
     pdf = Canvas(str(path))
     text = pdf.beginText(40, 760)
-    for line in ["1)Release", "Only when signed, release the record.", "2)Archive", "Archive unless expired."]:
+    for line in ["1. Release", "Only when signed, release the record.", "2. Archive", "Archive unless expired."]:
         text.textLine(line)
     pdf.drawText(text)
     pdf.save()
 
     def propose(record):
-        assert [b["markers"] for b in record["passages"]] == [["1)"], ["2)"]]
+        assert [b["markers"] for b in record["passages"]] == [["1."], ["2."]]
         bad = rule(quote("b2", "Archive"), {"kind": "condition", **quote("b1", "Only when signed")})
         # The phrase exists in the other block; never search that block to repair this quote.
         also_bad = rule(quote("b2", "Archive"), {"kind": "condition", **quote("b2", "Only when signed")})
         return [rule(quote("b1", "release the record"), {"kind": "condition", **quote("b1", "Only when signed")}),
                 bad, also_bad]
 
+    ocr_options = {"ocr": "auto", "ocr_reader": Reader()} if use_ocr else {}
     run = ingest_ontology_source(path, db, proposal_version=9, execute=True, adapter_id="fixture",
-                                 complete=lambda wire: units(wire, propose))
+                                 complete=lambda wire: units(wire, propose), **ocr_options)
     assert (run["status"], run["claim_count"], run["withheld_rule_count"]) == ("complete", 1, 2)
     with closing(sqlite3.connect(db)) as con:
         review = json.loads(con.execute("SELECT data FROM sro_files WHERE archive_id=? AND path='review.json'",
@@ -129,7 +132,7 @@ def test_invalid_rule_withheld_as_a_whole_and_coverage_stays_unresolved(tmp_path
     assert [item["pointer"] for item in review["withheld_rules"]] == ["/units/0/rules/1", "/units/0/rules/2"]
     result, = lookup(db, run, "Only when signed")
     q, = result["value"]["grounded_rule"]["qualifiers"]
-    assert q["page"] == 1 and q["markers"] == ["1)"] and q["exact"] == "Only when signed"
+    assert q["page"] == 1 and q["markers"] == ["1."] and q["exact"] == "Only when signed"
     assert lookup(db, run, "expired") == []
 
 
@@ -156,7 +159,7 @@ def test_cell_cannot_borrow_a_matching_phrase_from_another_row(tmp_path):
 
 
 def test_japanese_markers_keep_section_and_do_not_split_unmarked_wraps():
-    text = "前文\n２） 第三者\nア 確\n認する。\nウ API。\n５）準拠法\nア 地域。\n第十条の二 本文\n（１）項目\nイ 次。"
+    text = "前文\n２） 第三者\nア 確\n認する。\nウ API。\n５）準拠法\nア 地域。\n第十条の二本文\n（１）項目\nイ 次。"
     parts = passages({"source_kind": "pdf", "text": text}, "evidence")
     assert [p.location["markers"] for p in parts] == [
         [], ["２）"], ["２）", "ア"], ["２）", "ウ"], ["５）"], ["５）", "ア"],
@@ -176,8 +179,16 @@ def test_japanese_markers_keep_section_and_do_not_split_unmarked_wraps():
     ("開 示しない", "開示する", None), ("東 京。都", "東京都", None),
 ])
 def test_pdf_layout_resolution_preserves_every_nonlayout_character(reading, quote_text, expected):
-    assert pdf_layout_quote(reading, quote_text, 0) == expected
+    assert pdf_layout_quote(reading, quote_text, 0) == ((expected, 0) if expected is not None else None)
     assert pdf_layout_quote(reading, quote_text, 1) is None
+
+
+def test_pdf_layout_resolution_keeps_the_occurrence_selected_after_folding():
+    reading = "甲 承 認 乙\nX 承 認 Y"
+    exact, occurrence = pdf_layout_quote(reading, " 承認 ", 0)
+    passage, = passages({"source_kind": "pdf", "text": reading}, "evidence")
+    selector = passage.select(reading, exact, occurrence)
+    assert selector == {"kind": "text", "exact": " 承 認 ", "occurrence": 1}
 
 
 def test_same_pdf_response_replays_under_its_recorded_matching_policy(tmp_path):
@@ -194,8 +205,9 @@ def test_same_pdf_response_replays_under_its_recorded_matching_policy(tmp_path):
     wire = proposal_request(inputs, model="fixture", version=9)
     res = units(wire, lambda _: [rule(quote("b2", "開示する"),
                                       {"kind": "condition", **quote("b2", "承認の時に")})])
-    for allowed in (False, True):
-        manifest, files = render_semantic_proposal(inputs, model="fixture", response=res, version=9, allow_pdf_layout=allowed)
+    for allowed, legacy in [(False, False), (True, False), (True, True)]:
+        manifest, files = render_semantic_proposal(inputs, model="fixture", response=res, version=9,
+                                                   allow_pdf_layout=allowed, _legacy_rule_passages=legacy)
         assert manifest["claim_count"] == int(allowed)
         assert manifest["withheld_rule_count"] == int(not allowed)
         report = json.loads(files["review.json"])
@@ -203,7 +215,7 @@ def test_same_pdf_response_replays_under_its_recorded_matching_policy(tmp_path):
             match, = report["pdf_layout_matches"]
             assert (match["role"], match["proposed_exact"], match["source_exact"]) == ("condition", "承認の時に", "承 認の時に")
             assert json.loads(files["overlay.json"])["expressions"][0]["arguments"][1]["value"]["selector"]["exact"] == match["source_exact"]
-        folder = tmp_path / str(allowed)
+        folder = tmp_path / f"{allowed}-{legacy}"
         _save_snapshot(folder, files, manifest)
         assert verify_semantic_proposal(folder) == (manifest, files)
 

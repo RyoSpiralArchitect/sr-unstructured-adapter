@@ -101,7 +101,8 @@ exceptions or status from the same source unit. Native PDF pages expose marked
 blocks, XLSX rows expose cells by A1 address, and delimited rows expose cells by
 original column number. Other evidence units expose their saved text or label.
 The PDF reader recognizes line-leading numbered sections, Japanese article headings,
-parenthesized numbers and kana list markers. Unmarked text stays in its block.
+parenthesized numbers and kana list markers, including on embedded-text pages selected
+with `--ocr auto`. Unmarked text stays in its block.
 
 The adapter compiles each accepted rule into one claim over a fixed statement
 predicate in `relation_semantics/5`. Each distinct qualification becomes a typed

@@ -11,7 +11,8 @@ from .ontology_ingest import (_IngestionLedger, _finish_proposal, _request_key, 
                               _source_bundle, _validate_run_id)
 from .proposal_vocabulary import REGISTRY
 from .relation_dataset_store import _load_dataset, _save_snapshot, export_relation_dataset
-from .semantic_proposals import MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, OCR_VERSION, RAW_PROPOSAL_VERSIONS, STRUCTURAL_VERSION, proposal_request
+from .semantic_proposals import (MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, OCR_VERSION, RAW_PROPOSAL_VERSIONS,
+                                 RULE_VERSION, STRUCTURAL_VERSION, proposal_request)
 from .tables import canonical_json
 from .visual_relations import INVENTORY_VERSION, visual_request
 
@@ -114,6 +115,9 @@ def recover_ontology_ingestion(database, run_id, *, expected_snapshot=None):
             raise ValueError("Unknown original source-reading protocol")
 
         request = proposal_request(inputs, model=model, version=version)
+        legacy_passages = version == RULE_VERSION and canonical_json(request) != wire
+        if legacy_passages:
+            request = proposal_request(inputs, model=model, version=version, _legacy_rule_passages=True)
         if canonical_json(request) != wire:
             raise ValueError("Original semantic request cannot be reproduced")
         key = _request_key(name, parent["source_sha256"], parent["adapter_id"], model, first or request, plan,
@@ -138,7 +142,8 @@ def recover_ontology_ingestion(database, run_id, *, expected_snapshot=None):
             if reused is not None:
                 return reused
             try:
-                return _finish_proposal(database, ledger, root, receipt, inputs, json.loads(raw_response), version, expected_snapshot)
+                return _finish_proposal(database, ledger, root, receipt, inputs, json.loads(raw_response), version,
+                                        expected_snapshot, _legacy_rule_passages=legacy_passages)
             except Exception as error:
                 receipt.update(status="failed", failure_reason="recovery_not_completed", error_type=type(error).__name__)
                 ledger.save(receipt)

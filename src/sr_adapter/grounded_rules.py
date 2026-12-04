@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from .relation_semantics import ClaimModality, ClaimStatus, Name, Term, Text, _Model
-from .rule_passages import passages, pdf_layout_quote
+from .rule_passages import numbered_pdf, passages, pdf_layout_quote
 
 
 RULE_VERSION = 9
@@ -79,7 +79,7 @@ def rule_terms():
             *(Term(iri=NS + role, kind="role", label=role) for role in _ROLES)]
 
 
-def rule_context(context):
+def rule_context(context, *, legacy):
     units = set(context["coverage_units"])
     records = []
     for row in context["records"]:
@@ -90,12 +90,12 @@ def rule_context(context):
         locations = {k: v for k, v in row.get("locations", {}).items() if not k.startswith("/cells/")}
         metadata = {k: v for k, v in record.items() if k not in ("text", "label")}
         records.append({"source_id": row["id"], "package_id": row["package_id"], "record": metadata,
-                        "locations": locations, "passages": [p.wire() for p in passages(record, row["table"])]})
+                        "locations": locations, "passages": [p.wire() for p in passages(record, row["table"], legacy=legacy)]})
     return {k: context[k] for k in ("packages", "coverage_units", "source_profile", "source_snapshot_id",
                                      "source_limitations") if k in context} | {"records": records}
 
 
-def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout):
+def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout, legacy):
     refs = [("target", rule.target)]
     refs.extend(("subject", q) for q in rule.subjects)
     refs.extend(("detail", q) for q in rule.details)
@@ -107,17 +107,18 @@ def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout):
         passage = by_id.get(quote.passage)
         if passage is None:
             raise ValueError(f"{role}: passage outside bound source unit")
-        if record.get("source_kind") == "pdf" and passage.id != rule.target.passage:
+        if numbered_pdf(record, legacy=legacy) and passage.id != rule.target.passage:
             raise ValueError(f"{role}: quotation outside target PDF block")
         reading = record["text" if table == "evidence" else "label"]
         try:
             selector = passage.select(reading, quote.exact, quote.occurrence)
         except ValueError as error:
-            original = (pdf_layout_quote(passage.text, quote.exact, quote.occurrence)
-                        if allow_pdf_layout and record.get("source_kind") == "pdf" else None)
-            if original is None:
+            match = (pdf_layout_quote(passage.text, quote.exact, quote.occurrence)
+                     if allow_pdf_layout and numbered_pdf(record, legacy=legacy) else None)
+            if match is None:
                 raise ValueError(f"{role}: quotation or occurrence missing in nominated passage") from error
-            selector = passage.select(reading, original, 0)
+            original, occurrence = match
+            selector = passage.select(reading, original, 0 if legacy else occurrence)
             aligned.append({"position": len(arguments), "role": role, "passage": passage.id,
                             "proposed_exact": quote.exact, "source_exact": original})
         key = (role, selector["exact"], selector["occurrence"])
@@ -128,7 +129,7 @@ def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout):
     return arguments, aligned
 
 
-def compile_rules(proposal, context, bindings, *, allow_pdf_layout):
+def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy):
     """Return an ordinary typed overlay proposal. Retain failed rule indices in review, never strip a guard."""
     units = [u.source_id for u in proposal.units]
     if len(set(units)) != len(units) or set(units) != set(context["coverage_units"]):
@@ -140,12 +141,12 @@ def compile_rules(proposal, context, bindings, *, allow_pdf_layout):
     for unit_index, unit in enumerate(proposal.units):
         alias = unit.source_id
         binding = bindings[alias]
-        by_id = {p.id: p for p in passages(binding["record"], binding["table"])}
+        by_id = {p.id: p for p in passages(binding["record"], binding["table"], legacy=legacy)}
         claim_ids, rejected = [], 0
         for i, rule in enumerate(unit.rules):
             key = f"{alias}-rule-{i + 1}"
             try:
-                args, aligned = _arguments(rule, binding["record"], binding["table"], by_id, alias, allow_pdf_layout)
+                args, aligned = _arguments(rule, binding["record"], binding["table"], by_id, alias, allow_pdf_layout, legacy)
             except ValueError as error:
                 findings.append({"source_id": alias, "rule_id": key, "pointer": f"/units/{unit_index}/rules/{i}",
                                  "reason": str(error)})

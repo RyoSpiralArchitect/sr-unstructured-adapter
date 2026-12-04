@@ -14,6 +14,11 @@ _MARKER = re.compile(
     rf"^[ \t　]*(?:(?P<section>第{_NUMBER}条(?:の{_NUMBER})?(?=[ \t　（(]|$)|[0-9０-９]+[)）])"
     rf"|(?P<paragraph>[（(]{_NUMBER}[)）])|(?P<item>[ア-ン])(?=[ \t　]|$))", re.MULTILINE
 )
+_MARKER_V2 = re.compile(
+    rf"^[ \t　]*(?:(?P<section>第{_NUMBER}条(?:の{_NUMBER})?(?![のにでをがはと])|[0-9０-９]+[)）]"
+    rf"|[0-9０-９]+[.．](?=[ \t　]|$))|(?P<paragraph>[（(]{_NUMBER}[)）])"
+    rf"|(?P<item>[ア-ン])(?=[ \t　]|$))", re.MULTILINE
+)
 _JAPANESE = r"ぁ-ゖァ-ヺー一-鿿々〆"
 _LAYOUT_GAP = re.compile(rf"(?<=[{_JAPANESE}])(?: |\r\n|\n|\r)(?=[{_JAPANESE}])")
 PDF_LAYOUT_POLICY = "japanese_pdf_layout_v1"
@@ -55,7 +60,16 @@ def pdf_layout_quote(text, requested, occurrence):
         if requested.startswith(gap[0], consumed):
             consumed += len(gap[0])
         previous = gap.end()
-    return original if original[previous:] == requested[consumed:] else None
+    if original[previous:] != requested[consumed:]:
+        return None
+    # Preserve the location of the unique folded match even when an identical
+    # raw substring elsewhere has different layout gaps just outside its span.
+    prior = 0
+    offset = text.find(original)
+    while 0 <= offset < raw_start:
+        prior += 1
+        offset = text.find(original, offset + 1)
+    return original, prior
 
 
 @dataclass(frozen=True)
@@ -104,10 +118,11 @@ class Passage:
                 "start": len(prefix), "end": len(prefix) + len(quote)}
 
 
-def _blocks(text):
+def _blocks(text, legacy):
     positions = [(0, ())]
     section = paragraph = ()
-    for match in _MARKER.finditer(text):
+    pattern = _MARKER if legacy else _MARKER_V2
+    for match in pattern.finditer(text):
         marker = match[match.lastgroup]
         if match.lastgroup == "section":
             section, paragraph = (marker,), ()
@@ -150,7 +165,12 @@ def _cells(text, kind):
     return result
 
 
-def passages(record, table):
+def numbered_pdf(record, *, legacy=False):
+    kind = record.get("source_kind")
+    return kind == "pdf" or (not legacy and kind == "ocr_page" and record.get("grounding") == "source_text")
+
+
+def passages(record, table, *, legacy=False):
     if table not in ("evidence", "items"):
         return []
     text = record.get("text" if table == "evidence" else "label")
@@ -159,6 +179,6 @@ def passages(record, table):
     kind = record.get("source_kind")
     if kind in ("xlsx", "csv"):
         return _cells(text, kind)
-    if kind == "pdf":
-        return _blocks(text)
+    if numbered_pdf(record, legacy=legacy):
+        return _blocks(text, legacy)
     return [Passage("text", text, 0, {})]
