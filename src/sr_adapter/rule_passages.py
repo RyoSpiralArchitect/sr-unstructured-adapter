@@ -196,20 +196,23 @@ def pdf_enumerations(blocks, *, nested=False, unresolved_items=None):
     groups = {}
     parent = section = None
     leads = section_leads = []
+    nested_child = False
     for block in blocks:
         markers = block.location["markers"]
         if markers and _ITEM.fullmatch(markers[-1]):
-            if (len(leads) == 1 or (nested and leads)) and markers[:-1] == parent.location["markers"]:
+            if (len(leads) == 1 or (nested and (leads or nested_child))) and markers[:-1] == parent.location["markers"]:
                 groups.setdefault(parent.id, {"leads": leads, "items": []})["items"].append(block)
             continue
         marker = _MARKER_V2.match(block.text) if markers else None
         leads = _lead_statements(block, marker)
+        nested_child = False
         if nested and marker is not None:
             if marker.lastgroup == "section":
                 section, section_leads = block, leads
             elif (marker.lastgroup == "paragraph" and section_leads
                   and markers[:-1] == section.location["markers"]):
                 groups.setdefault(section.id, {"leads": section_leads, "items": []})["items"].append(block)
+                nested_child = True
         parent = block
     result = {}
     unresolved = []

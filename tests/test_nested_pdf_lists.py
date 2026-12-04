@@ -118,9 +118,11 @@ def test_ambiguous_child_hierarchies_keep_their_physical_members_for_validation(
             "次の資料については、月末に限る。\nア 甲\n"
             "第２条 以下の資料については、確認する。\n"
             "（１）以下の資料については、平日に限る。\nア 乙\n"
-            "（１）以下の資料については、休日に限る。\nア 丙\n")
+            "（１）以下の資料については、休日に限る。\nア 丙\n"
+            "第３条 以下の資料については、照合する。\n（１）区分\nア 丁\n")
     blocks = passages({"source_kind": "pdf", "text": text}, "evidence")
     unresolved = set()
     groups = pdf_enumerations(blocks, nested=True, unresolved_items=unresolved)
     assert groups["b1"][1] == ["b2"] and groups["b2"] == (None, [])
-    assert groups["b4"][1] == [] and unresolved == {"b3", "b5", "b6", "b7", "b8"}
+    assert groups["b4"][1] == [] and groups["b9"][1] == ["b10"] and groups["b10"] == (None, [])
+    assert unresolved == {"b3", "b5", "b6", "b7", "b8", "b11"}
