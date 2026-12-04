@@ -123,3 +123,39 @@ def test_pdf_logic_roundtrip_and_three_valued_evaluation(tmp_path, capsys):
     assert main(["knowledge", "ontology", "evaluate", "--database", str(db), "--snapshot-id", run["snapshot_id"],
                  "--name", run["name"], "--id", "s2-rule-1", "--facts", str(facts)]) == 0
     assert json.loads(capsys.readouterr().out)["applicability"] == "does_not_apply"
+
+
+def test_pdf_logic_requires_every_conjunct_and_exclusion_in_a_standalone_provision(tmp_path):
+    path, db = tmp_path / "policy.pdf", tmp_path / "policy.sqlite"
+    pdf = Canvas(str(path))
+    pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3"))
+    lines = pdf.beginText(40, 760)
+    lines.setFont("HeiseiMin-W3", 12)
+    lines.textLine("第１条 甲かつ乙かつ丙を満たす場合に持出を許可する。ただし凍結中は対象外。")
+    pdf.drawText(lines)
+    pdf.save()
+
+    def propose(_):
+        target = quote("b1", "持出を許可する")
+        requirement = stated("condition", "b1", "甲かつ乙かつ丙")
+        exception = stated("exception", "b1", "凍結中は対象外")
+        complete = guard(0, "甲", "乙", "丙", operator="and")
+        exclusion = guard(1, "凍結中")
+        return [
+            dict(rule(target, requirement, exception), logic=[complete, exclusion]),
+            dict(rule(target, requirement, exception), logic=[guard(0, "甲", "乙", operator="and"), exclusion]),
+            dict(rule(target, requirement), logic=[complete]),
+        ]
+
+    run = ingest_ontology_source(path, db, proposal_version=LOGIC_VERSION,
+                                 execute=True, complete=lambda wire: units(wire, propose), adapter_id="fixture")
+    value = {hit["reference"]["id"]: hit["value"]["grounded_rule"] for hit in lookup(db, run, "")}
+    assert len(value) == 3 and "condition_logic" in value["s2-rule-1"]
+    assert all("condition_logic" not in value[id] for id in ("s2-rule-2", "s2-rule-3"))
+    with closing(sqlite3.connect(db)) as connection:
+        review = json.loads(connection.execute(
+            "SELECT data FROM sro_files WHERE archive_id=? AND path='review.json'", (run["archive_id"],)
+        ).fetchone()[0])
+    assert [f["reason"] for f in review["logic_findings"]] == [
+        "A conjunct after a connective is missing", "An explicit item or provision exclusion is missing from the formula",
+    ]
