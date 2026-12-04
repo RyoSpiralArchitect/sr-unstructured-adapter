@@ -4,6 +4,7 @@ import json
 import sqlite3
 from contextlib import closing
 
+import pytest
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen.canvas import Canvas
@@ -15,7 +16,8 @@ from sr_adapter.rule_passages import passages, pdf_enumerations
 from test_grounded_rules import lookup, quote, rule, units
 
 
-def test_nested_list_keeps_the_parent_and_intermediate_scopes_in_sqlite(tmp_path):
+@pytest.mark.parametrize("draft_quote", ["", "このアの運用は現時点では案である。", "このアの運用は現時点では案で\nある。"])
+def test_nested_list_keeps_the_parent_and_intermediate_scopes_in_sqlite(tmp_path, draft_quote):
     pdf_path, db = tmp_path / "nested.pdf", tmp_path / "db"
     canvas = Canvas(str(pdf_path))
     pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3"))
@@ -25,7 +27,8 @@ def test_nested_list_keeps_the_parent_and_intermediate_scopes_in_sqlite(tmp_path
         "第１条 以下の資料については、閲覧を許可する。",
         "台帳を保管する。",
         "（１）以下の資料については、平日に限る。",
-        "ア 青の資料。このアの運用は現時点では案である。このイの運用は現在は案である。",
+        "ア 青の資料。このアの運用は現時点では案で",
+        "ある。このイの運用は現在は案である。",
         "イ 白の資料。「このイの運用は現時点では案である」と誤記されている。",
         "（２）以下の資料については、休日に限る。",
         "ア 赤の資料",
@@ -45,10 +48,11 @@ def test_nested_list_keeps_the_parent_and_intermediate_scopes_in_sqlite(tmp_path
         a, b = quote("b3", "青の資料"), quote("b6", "赤の資料")
         wrong_day = {"kind": "condition", **quote("b5", "休日に限る")}
         middle = quote("b2", "平日に限る")
+        supplied = [{"kind": "status", **quote("b3", draft_quote)}] if draft_quote else []
         return [
             # Inherited scope survives even when unquoted by the model. An item
             # explicitly stated to be a draft is outside the permission filter.
-            rule(action, subjects=[a]),
+            rule(action, *supplied, subjects=[a]),
             rule(action, subjects=[b]),
             rule(independent),
             rule(action, wrong_day, subjects=[a]),  # Sibling branch.
@@ -88,7 +92,7 @@ def test_nested_list_keeps_the_parent_and_intermediate_scopes_in_sqlite(tmp_path
     assert {h["id"] for h in permitted} == {"s2-rule-2", "s2-rule-14"} and hypothetical["id"] == "s2-rule-1"
     drafted, = lookup(db, run, "青の資料")
     q, = drafted["value"]["grounded_rule"]["qualifiers"]
-    assert q["kind"] == "status" and q["exact"] == "このアの運用は現時点では案である。"
+    assert q["kind"] == "status" and q["exact"] == "このアの運用は現時点では案で\nある。"
     with closing(sqlite3.connect(db)) as connection:
         review = json.loads(connection.execute(
             "SELECT data FROM sro_files WHERE archive_id=? AND path='review.json'", (run["archive_id"],)

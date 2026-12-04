@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from .relation_semantics import ClaimModality, ClaimStatus, Name, Term, Text, _Model, resolve_text_selector
-from .rule_passages import numbered_pdf, passages, pdf_enumerations, pdf_layout_quote
+from .rule_passages import numbered_pdf, passages, pdf_enumerations, pdf_layout_fold, pdf_layout_offsets, pdf_layout_quote
 
 
 RULE_VERSION = 9
@@ -238,7 +238,8 @@ def _draft_sentences(item):
     # Skip the written kana marker. Do not accept a reported quotation or a
     # parenthetical aside as a statement of the item's current status.
     start = len(item.text) - len(item.text.lstrip(" \t　")) + 1
-    text = item.text[start:]
+    original = item.text[start:]
+    text = pdf_layout_fold(original)
     quotes = []
     previous = 0
     for match in _DRAFT_SENTENCE.finditer(text):
@@ -250,27 +251,30 @@ def _draft_sentences(item):
                 quotes.append(_OPEN_QUOTE.get(char, char))
         previous = left
         if not quotes:
-            yield match["item"], start + left, start + right
+            raw_left, raw_right = pdf_layout_offsets(original, left, right)
+            yield match["item"], start + raw_left, start + raw_right
 
 
-def _item_modality(rule, item, reading, source_id):
+def _item_modality(rule, item, reading, source_id, arguments):
     spans = list(_draft_sentences(item))
     marker = item.location["markers"][-1]
     draft, added = None, None
-    for qualifier in rule.qualifiers:
+    start_position = 1 + len(rule.subjects) + len(rule.details)
+    for qualifier, argument in zip(rule.qualifiers, arguments[start_position:start_position + len(rule.qualifiers)], strict=True):
         if qualifier.kind != "status" or qualifier.passage != item.id:
             continue
-        match = _ITEM_DRAFT.fullmatch(qualifier.exact.strip())
+        selector = argument["value"]["selector"]
+        match = _ITEM_DRAFT.fullmatch(pdf_layout_fold(selector["exact"]).strip())
         if match is not None:
-            original = resolve_text_selector(item.text, {"kind": "text", "exact": qualifier.exact,
-                                                         "occurrence": qualifier.occurrence})
-            if not any(start <= original["start"] < original["end"] <= end
-                       or (start == original["start"] + len("ただし、") and original["end"] <= end)
+            original = resolve_text_selector(reading, selector)
+            left, right = original["start"] - item.start, original["end"] - item.start
+            if not any(start <= left < right <= end
+                       or (start == left + len("ただし、") and right <= end)
                        for _, start, end in spans):
                 raise ValueError("Draft quotation is outside an asserted item sentence")
             if match["item"] != marker:
                 raise ValueError("Draft statement explicitly names a different item")
-            draft = qualifier.exact
+            draft = selector["exact"]
     if draft is None:
         own = [(start, end) for name, start, end in spans if marker == name]
         if len(own) == 1:
@@ -309,7 +313,7 @@ def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enum
                 args, aligned, chain = _arguments(rule, record, table, by_id, alias, allow_pdf_layout, legacy, enumerations,
                                                   allow_line_space, nested, unresolved_items)
                 modality, draft, extra_status = (
-                    _item_modality(rule, by_id[chain[-1]], record["text"], alias) if apply_draft_scope and chain
+                    _item_modality(rule, by_id[chain[-1]], record["text"], alias, args) if apply_draft_scope and chain
                     else (rule.modality, None, None)
                 )
             except ValueError as error:

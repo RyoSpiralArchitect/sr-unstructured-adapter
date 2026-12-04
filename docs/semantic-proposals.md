@@ -166,8 +166,9 @@ labels repeated under different ancestors remain distinct.
 When a complete source sentence names its own terminal item as a draft or
 unapproved, v11 keeps that source span and stores a proposed permission or
 requirement as hypothetical. The review preserves the model's original modality
-and its supporting quote. Quoted or parenthetical mentions do not trigger this
-rule. The stored conditions and exact wording retain conjunctions and alternatives
+and its supporting quote. Layout-only gaps can be folded while identifying the
+sentence, and the citation keeps the original text. Quoted or parenthetical
+mentions do not trigger this rule. The stored conditions and exact wording retain conjunctions and alternatives
 for reading. They remain text-backed arguments of a single atomic expression.
 [Nested-list experiment](validation/nested-pdf-lists-2026-12-04.md)
 

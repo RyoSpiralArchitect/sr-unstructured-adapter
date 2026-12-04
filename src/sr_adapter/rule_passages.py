@@ -35,16 +35,12 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def pdf_layout_quote(text, requested, occurrence, *, allow_line_space=False):
-    """Recover a unique original substring through supported Japanese layout gaps."""
-    if occurrence != 0 or not requested or requested in text:
-        return None
-    needle = _LAYOUT_GAP.sub("", requested)
-    compact = _LAYOUT_GAP.sub("", text)
-    start = compact.find(needle)
-    if start == -1 or compact.find(needle, start + 1) != -1:
-        return None
-    end = start + len(needle)
+def pdf_layout_fold(text):
+    return _LAYOUT_GAP.sub("", text)
+
+
+def pdf_layout_offsets(text, start, end):
+    """Map a half-open interval from the folded reading into the original."""
     raw_start, raw_end, removed = start, end, 0
     for gap in _LAYOUT_GAP.finditer(text):
         position = gap.start() - removed
@@ -55,6 +51,19 @@ def pdf_layout_quote(text, requested, occurrence, *, allow_line_space=False):
             raw_start += width
         raw_end += width
         removed += width
+    return raw_start, raw_end
+
+
+def pdf_layout_quote(text, requested, occurrence, *, allow_line_space=False):
+    """Recover a unique original substring through supported Japanese layout gaps."""
+    if occurrence != 0 or not requested or requested in text:
+        return None
+    needle = pdf_layout_fold(requested)
+    compact = pdf_layout_fold(text)
+    start = compact.find(needle)
+    if start == -1 or compact.find(needle, start + 1) != -1:
+        return None
+    raw_start, raw_end = pdf_layout_offsets(text, start, start + len(needle))
     original = text[raw_start:raw_end]
     # Folded matching alone could add a space or alter whitespace. Allow only
     # omissions and, with v2, a single space in place of an original line ending.
