@@ -90,3 +90,14 @@ def test_claim_tool_can_use_verified_source_spans_when_qualifier_text_repeats(tm
     for related in value["paths"]:
         q, = related["qualified_steps"][0]["qualifiers"]
         assert "exact" not in q and records[q["node_id"]][q["field"]][q["start"]:q["end"]] == note
+
+    summary_tools = OntologyTools(db, ("default",), max_response_bytes=len(canonical_json(result)) - 1500)
+    summary = summary_tools.call("inspect_ontology", ref)
+    assert summary["status"] == "complete" and summary["reference"] == ref
+    related, = [p for p in summary["value"]["paths"] if p["path_id"] == "route-0"]
+    assert "qualified_steps" not in related
+    action = related["inspect"]
+    path_view = summary_tools.call(action["name"], action["arguments"])
+    q, = path_view["value"]["steps"][1]["qualifiers"]
+    original, = [x["record"] for x in summary["value"]["source_records"] if x["node_id"] == q["node_id"]]
+    assert original[q["field"]][q["start"]:q["end"]] == note

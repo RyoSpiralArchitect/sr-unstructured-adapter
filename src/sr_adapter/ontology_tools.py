@@ -243,6 +243,16 @@ class OntologyTools(RelationEvidenceTools):
                         "from start to end (half-open Unicode code-point offsets)."
                     )
                     size = len(canonical_json(result))
+                    if size > self.max_response_bytes:
+                        # Even interval pointers can dominate a claim referenced
+                        # by many paths. Keep each path's navigation action and
+                        # leave its step pointers to that path's own inspection.
+                        for path in result["value"]["paths"]:
+                            path.pop("qualified_steps", None)
+                        result["value"]["path_qualifier_text"] += (
+                            " To retrieve a path's qualifiers, call the inspect action for that path."
+                        )
+                        size = len(canonical_json(result))
             if size > self.max_response_bytes:
                 return _failure(
                     "response_too_large",
