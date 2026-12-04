@@ -98,8 +98,11 @@ class Passage:
     def select(self, reading, exact, occurrence):
         selector = {"kind": "text", "exact": exact, "occurrence": occurrence}
         span = resolve_text_selector(self.text, selector)
-        start = self.start + len(self.encoded(self.text[:span["start"]]))
-        raw = self.encoded(exact)
+        return self.select_span(reading, span["start"], span["end"])
+
+    def select_span(self, reading, left, right):
+        start = self.start + len(self.encoded(self.text[:left]))
+        raw = self.encoded(self.text[left:right])
         if reading[start:start + len(raw)] != raw:
             raise ValueError("Passage differs from saved source reading")
         # Occurrences in a cell/block are local; the overlay selector is relative
@@ -179,32 +182,54 @@ def numbered_pdf(record, *, legacy=False):
     return kind == "pdf" or (not legacy and kind == "ocr_page" and record.get("grounding") == "source_text")
 
 
-def pdf_enumerations(blocks):
+def _lead_statements(block, marker):
+    if marker is None:
+        return []
+    # The lead can start after the written number on the same line.
+    start = marker.end()
+    return [(start + m.start("statement"), start + m.end("statement"))
+            for m in _LIST_LEAD.finditer(block.text[start:])]
+
+
+def pdf_enumerations(blocks, *, nested=False, unresolved_items=None):
     """Find explicit enumerations under concrete parent blocks in source order."""
     groups = {}
-    parent = lead = None
+    parent = section = None
+    leads = section_leads = []
     for block in blocks:
         markers = block.location["markers"]
         if markers and _ITEM.fullmatch(markers[-1]):
-            if lead is not None and markers[:-1] == parent.location["markers"]:
-                groups.setdefault(parent.id, {"lead": lead, "items": []})["items"].append(block)
+            if (len(leads) == 1 or (nested and leads)) and markers[:-1] == parent.location["markers"]:
+                groups.setdefault(parent.id, {"leads": leads, "items": []})["items"].append(block)
             continue
-        parent = block
-        lead = None
         marker = _MARKER_V2.match(block.text) if markers else None
-        if marker is not None:
-            # The lead can start after the written number on the same line.
-            # Convert the match in the remaining text back to block offsets.
-            start = marker.end()
-            candidates = list(_LIST_LEAD.finditer(block.text[start:]))
-            if len(candidates) == 1:
-                left, right = candidates[0].span("statement")
-                lead = start + left, start + right
-    return {
-        parent_id: (group["lead"], [item.id for item in group["items"]])
-        for parent_id, group in groups.items()
-        if len({item.location["markers"][-1] for item in group["items"]}) == len(group["items"])
-    }
+        leads = _lead_statements(block, marker)
+        if nested and marker is not None:
+            if marker.lastgroup == "section":
+                section, section_leads = block, leads
+            elif (marker.lastgroup == "paragraph" and section_leads
+                  and markers[:-1] == section.location["markers"]):
+                groups.setdefault(section.id, {"leads": section_leads, "items": []})["items"].append(block)
+        parent = block
+    result = {}
+    unresolved = []
+    for parent_id, group in groups.items():
+        items = group["items"]
+        lead = group["leads"][0] if len(group["leads"]) == 1 else None
+        unique = len({item.location["markers"][-1] for item in items}) == len(items)
+        same_level = len({len(item.location["markers"]) for item in items}) == 1
+        if lead is not None and unique and (not nested or same_level):
+            result[parent_id] = (lead, [item.id for item in items])
+        elif nested:
+            result[parent_id] = (lead, [])
+            unresolved.extend(item.id for item in items)
+    if unresolved_items is not None:
+        while unresolved:
+            child = unresolved.pop()
+            if child not in unresolved_items:
+                unresolved_items.add(child)
+                unresolved.extend(item.id for item in groups.get(child, {}).get("items", []))
+    return result
 
 
 def passages(record, table, *, legacy=False):
