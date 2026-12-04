@@ -64,15 +64,27 @@ def inspect_vocabulary(connection, semantics, snapshot_id, selected_iris, offset
         if policy not in (STRICT, REGISTRY):
             raise ValueError("Unknown ontology vocabulary policy")
         from .narrative import _json_response
+        from .grounded_rules import RULE_AUTHOR, RULE_VERSION, rule_terms
         from .semantic_proposals import ProposalConfig, _proposal_model
         config = ProposalConfig.model_validate(read_json("config.json", 65536))
         response = read_json("response.json", 8 * 1024 * 1024)
-        if (config.version != manifest["version"]
-                or semantics.model.author != f"semantic-proposal/{config.version} model:" + response["model"]):
+        prefix = f"semantic-proposal/{config.version} model:"
+        if config.version == RULE_VERSION and manifest.get("rule_passage_revision") == 2:
+            prefix = RULE_AUTHOR
+        if config.version != manifest["version"] or semantics.model.author != prefix + response["model"]:
             raise ValueError("Ontology declaration model provenance differs")
         original = _proposal_model(config.version).model_validate(_json_response(response))
         proposal = read_json("proposal.json", 8 * 1024 * 1024)
-        if original.model_dump() != proposal or original.overlay is None:
+        if original.model_dump() != proposal:
+            raise ValueError("Ontology declarations differ from the model response")
+        if config.version == RULE_VERSION:
+            fixed = sorted((term.model_dump() for term in rule_terms()), key=canonical_json)
+            if fixed != expected_terms:
+                raise ValueError("Grounded rule vocabulary differs from its protocol")
+            archives.append({"archive_id": archive_id, "policy": policy, "response_model": response["model"],
+                             "declaration_origin": "adapter_fixed_rule_vocabulary", "declarations_recorded": False, "terms": []})
+            continue
+        if original.overlay is None:
             raise ValueError("Ontology declarations differ from the model response")
         terms = original.overlay.terms
         compiled, report = compile_vocabulary(terms)
@@ -91,7 +103,9 @@ def inspect_vocabulary(connection, semantics, snapshot_id, selected_iris, offset
                              "declarations": declarations})
         archives.append({"archive_id": archive_id, "policy": policy, "response_model": response["model"],
                          "declarations_recorded": True, "terms": selected})
-    complete = offset == 0 and not has_more and all(a["declarations_recorded"] for a in archives)
+    complete = offset == 0 and not has_more and all(
+        a["declarations_recorded"] or a.get("declaration_origin") == "adapter_fixed_rule_vocabulary" for a in archives
+    )
     required = any(term["review_required"] for archive in archives for term in archive["terms"])
     return {"scope": "selected_snapshot_and_archive_page", "snapshot_id": snapshot_id,
         "review_required": True if required else False if complete else None,

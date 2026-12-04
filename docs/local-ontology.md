@@ -250,6 +250,37 @@ The model's path navigation tool returns pointers; inspecting that claim makes
 the quoted text available under `value.paths[].qualified_steps`.
 [Qualified step example](relation-semantics.md#conditions-exceptions-and-status-on-a-path-step-version-5)
 
+### Find the exception attached to a provision or table row
+
+Use proposal v9 when the unit of interest is a single provision or a record in a table.
+The model selects the target, participants, details and individual qualifications as quotations.
+The adapter assigns the vocabulary and resolves each quotation in the named block or cell.
+
+```sh
+sr-adapt knowledge ontology ingest policy.pdf --database rules.sqlite --proposal-version 9 --execute
+sr-adapt knowledge ontology search "権利処理済" --database rules.sqlite --kind claim
+```
+
+Pass a search hit's `reference` to `inspect_ontology`. The same calls work on a machine
+that has only the SQLite database.
+
+```python
+from sr_adapter.local_ontology import inspect_ontology, search_ontology
+
+for hit in search_ontology("rules.sqlite", kind="claim", query="権利処理済")["hits"]:
+    rule = inspect_ontology("rules.sqlite", **hit["reference"])["value"]["grounded_rule"]
+    print(rule["target"]["exact"])
+    for q in rule["qualifiers"]:
+        print(q["kind"], q.get("markers", q.get("cell")), q["exact"])
+```
+
+A PDF quotation includes the physical input page and any recognized written section/item markers.
+An XLSX quotation includes the worksheet, physical row and A1 cell. `start` and `end` select the
+phrase in the passage text (in a spreadsheet, the decoded cell reading). `source_span` selects the
+same evidence in the original saved record. Both use half-open Unicode code-point intervals. A
+condition and a holiday exception in the same cell can have separate spans and the same rule target.
+The original document bytes remain exportable. See the [public document comparison](validation/public-grounded-rules-2026-12-04.md).
+
 ### Read several search hits together
 
 When a search finds a policy and an exception in another document, copy the
@@ -405,6 +436,8 @@ The CLI accepts `--vocabulary-offset` from that action. A null aggregate
 `review_required` means the complete declaration history has yet to be established,
 including explicit overlays that have no archived model declarations. Per-term
 flags apply to the displayed archive. Follow all pages when assessing its history.
+For v9, `declaration_origin` is `adapter_fixed_rule_vocabulary`. Inspection verifies the
+compiled terms against that fixed vocabulary and marks the model declaration list as absent.
 
 Readback verifies archive, manifest, configuration, response and proposal hashes,
 re-parses the original model response and compares its compiled vocabulary with

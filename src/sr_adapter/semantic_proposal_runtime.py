@@ -81,7 +81,7 @@ def propose_semantics(bundle, destination, *, model, execute=False, api_key=None
         manifest, files = render_semantic_proposal(inputs, model=model, response=raw, max_output_tokens=max_output_tokens,
                                                    version=version, vocabulary_policy=vocabulary_policy)
         receipt["stage"] = "saving"
-        for field in ("axiom_count", "path_count"):
+        for field in ("axiom_count", "path_count", "withheld_rule_count"):
             if field in manifest:
                 receipt[field] = manifest[field]
         _save_snapshot(root / "bundle", files, manifest)

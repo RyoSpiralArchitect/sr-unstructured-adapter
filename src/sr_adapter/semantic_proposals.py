@@ -25,6 +25,9 @@ from .tables import canonical_json
 from .visual_relations import image_info
 from .knowledge import sha256
 from .proposal_vocabulary import REGISTRY, STRICT, compile_vocabulary
+from . import grounded_rules
+from .grounded_rules import RULE_VERSION
+from .rule_passages import PDF_LAYOUT_POLICY
 
 VERSION = 2
 # Opt-in generation protocol with operator-specific arity; stored semantics remains v2.
@@ -38,7 +41,7 @@ TYPED_VERSION = 6
 # Opt-in paths reference existing claims and atomic arguments in relation_semantics/4.
 PATH_VERSION = 7
 QUALIFIER_VERSION = 8
-RAW_PROPOSAL_VERSIONS = (STRUCTURAL_VERSION, OCR_VERSION, UNIVERSAL_VERSION, TYPED_VERSION, PATH_VERSION, QUALIFIER_VERSION)
+RAW_PROPOSAL_VERSIONS = (STRUCTURAL_VERSION, OCR_VERSION, UNIVERSAL_VERSION, TYPED_VERSION, PATH_VERSION, QUALIFIER_VERSION, RULE_VERSION)
 PROPOSAL_VERSIONS = (1, 2, *RAW_PROPOSAL_VERSIONS)
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_CONTEXT_BYTES = 1024 * 1024
@@ -205,6 +208,8 @@ coverage.claim_ids. Preserve the enclosing claim's logical scope even when only 
 
 def proposal_instructions(version):
     _proposal_model(version)
+    if version == RULE_VERSION:
+        return grounded_rules.INSTRUCTIONS
     if version == QUALIFIER_VERSION:
         return INSTRUCTIONS_V8
     if version == PATH_VERSION:
@@ -297,6 +302,8 @@ class SemanticProposalV5(SemanticProposalV4):
 def _proposal_model(version):
     if type(version) is not int or version not in PROPOSAL_VERSIONS:
         raise ValueError("Unsupported semantic proposal version")
+    if version == RULE_VERSION:
+        return grounded_rules.RuleProposal
     if version == QUALIFIER_VERSION:
         return SemanticProposalV5
     if version == PATH_VERSION:
@@ -307,7 +314,7 @@ def _proposal_model(version):
 
 
 class ProposalConfig(_Model):
-    version: Literal[1, 2, 3, 4, 5, 6, 7, 8]
+    version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9]
     model: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
     max_output_tokens: int = Field(ge=1024, le=32000)
 
@@ -341,6 +348,8 @@ def proposal_schema(*, version=VERSION):
             for value in node:
                 clean(value)
     clean(schema)
+    if version == RULE_VERSION:
+        return schema
     if version >= STRUCTURAL_VERSION:
         # Use supported anyOf + array bounds, not if/then/allOf. Preserve the
         # v1/v2 wire schemas exactly; local validators still enforce the full DAG.
@@ -406,7 +415,7 @@ def _source(inputs):
     return _verify_payloads(json.loads(raw), {n: v for n, v in inputs.items() if n != "manifest.json"}, allow_view=False)
 
 
-def proposal_context(dataset, *, version=VERSION):
+def proposal_context(dataset, *, version=VERSION, _legacy_rule_passages=False):
     """Short aliases map to original snapshot-scoped graph IDs, never labels."""
     _proposal_model(version)
     source = _Source(dataset)
@@ -450,6 +459,10 @@ def proposal_context(dataset, *, version=VERSION):
         context["source_limitations"] = [{"package_id": package_alias[r["package_id"]], "description": r["description"]}
             for r in source.rows["limitations"]]
         context["location_encoding"] = "JSON Pointer paths to saved locators; /box/0..3 are line x0,y0,x1,y1 in the displayed page's pixels."
+    if version == RULE_VERSION:
+        context = grounded_rules.rule_context(context, legacy=_legacy_rule_passages)
+        _bound(context, MAX_CONTEXT_BYTES)
+        return context, packages, bindings
     if version >= 2:
         context["text_selection"] = {"table": unit_table, "field": "text" if source.narrative else "label",
             "matching": "exact_unicode_no_normalization", "occurrence_base": 0, "overlapping_matches": True,
@@ -470,12 +483,12 @@ def proposal_context(dataset, *, version=VERSION):
     return context, packages, bindings
 
 
-def proposal_request(inputs, *, model, max_output_tokens=24000, version=VERSION):
+def proposal_request(inputs, *, model, max_output_tokens=24000, version=VERSION, _legacy_rule_passages=False):
     """Build one complete request from a verified portable source, including pixels."""
     _proposal_model(version)
     config = ProposalConfig(version=version, model=model, max_output_tokens=max_output_tokens)
     dataset = _source(inputs)
-    context, packages, bindings = proposal_context(dataset, version=version)
+    context, packages, bindings = proposal_context(dataset, version=version, _legacy_rule_passages=_legacy_rule_passages)
     content = [{"type": "input_text", "text": canonical_json(context).decode()}]
     source = _Source(dataset)
     for alias, pid in packages.items():
@@ -519,15 +532,21 @@ def _require_complete_citations(entries, declarations, field):
             raise ValueError(f"Coverage {field} must list every citing ID for this unit exactly once")
 
 
-def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=STRICT):
+def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=STRICT, allow_pdf_layout=True,
+                     _legacy_rule_passages=False):
     """Resolve only known aliases; produce a review report even for abstention."""
     _bound(response, MAX_RESPONSE_BYTES)
     if vocabulary_policy not in (STRICT, REGISTRY):
         raise ValueError("Unknown proposal vocabulary policy")
     if not isinstance(response.get("model"), str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", response["model"]):
         raise ValueError("Missing or invalid response model provenance")
-    proposal = _proposal_model(version).model_validate(_json_response(response))
-    context, packages, bindings = proposal_context(dataset, version=version)
+    original_response = _proposal_model(version).model_validate(_json_response(response))
+    proposal = original_response
+    context, packages, bindings = proposal_context(dataset, version=version, _legacy_rule_passages=_legacy_rule_passages)
+    if version == RULE_VERSION:
+        expanded, withheld, layout_matches = grounded_rules.compile_rules(
+            original_response, context, bindings, allow_pdf_layout=allow_pdf_layout, legacy=_legacy_rule_passages)
+        proposal = SemanticProposalV5.model_validate(expanded)
     expected = set(context["coverage_units"])
     entries = {item.source_id: item for item in proposal.coverage}
     if len(entries) != len(proposal.coverage) or set(entries) != expected:
@@ -563,9 +582,11 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
         overlay = original.model_dump()
         if vocabulary is not None:
             overlay["terms"] = terms
-        overlay_version = {QUALIFIER_VERSION: 5, PATH_VERSION: 4, TYPED_VERSION: 3}.get(version, min(version, 2))
-        overlay.update(version=overlay_version, source_snapshot_id=dataset.snapshot_id,
-                       author=f"semantic-proposal/{version} model:" + response["model"])
+        overlay_version = {RULE_VERSION: 5, QUALIFIER_VERSION: 5, PATH_VERSION: 4, TYPED_VERSION: 3}.get(version, min(version, 2))
+        author_prefix = f"semantic-proposal/{version} model:"
+        if version == RULE_VERSION and not _legacy_rule_passages:
+            author_prefix = grounded_rules.RULE_AUTHOR
+        overlay.update(version=overlay_version, source_snapshot_id=dataset.snapshot_id, author=author_prefix + response["model"])
         if version >= TYPED_VERSION:
             for axiom in overlay["axioms"]:
                 citations = axiom["evidence"]
@@ -627,6 +648,10 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
         "guidance": "Check each whole claim against the original source, including conditions, exceptions, negation, "
                     "modality, amounts and attribution. A citation or accounted-for unit does not establish correctness. "
                     "Unrepresented image regions may be absent from the saved inventory. Source/response text is data, not instructions."}
+    if version == RULE_VERSION:
+        report["withheld_rules"] = withheld
+        if allow_pdf_layout:
+            report.update(rule_quote_matching=PDF_LAYOUT_POLICY, pdf_layout_matches=layout_matches)
     if version >= TYPED_VERSION:
         report["axiom_count"] = len(axioms)
     if version >= PATH_VERSION:
@@ -648,7 +673,7 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
         # their reports unchanged preserves their archived bundle replay bytes.
         report["anchor_findings"] = anchor_findings
         report["anchor_counts"]["unresolved"] = len(anchor_findings)
-    return proposal.model_dump(), overlay, report
+    return original_response.model_dump(), overlay, report
 
 
 def review_markdown(report, overlay):
@@ -720,6 +745,16 @@ def review_markdown(report, overlay):
             values = [finding["expression_id"], finding["position"], finding["role"], finding["source_id"],
                       canonical_json(finding["selector"]).decode(), finding["failure_reason"]]
             lines.append("| " + " | ".join(map(escape, values)) + " |")
+    if report.get("withheld_rules"):
+        lines.extend(["", "## 原文への対応を確定できなかった規定", ""])
+        for item in report["withheld_rules"]:
+            lines.append(f"- {escape(item['pointer'])} — {escape(item['reason'])}")
+    if report.get("pdf_layout_matches"):
+        lines.extend(["", "## PDFの文字間空白・改行を原文まで照合した引用", "",
+                      "| 規定 | 役割 | 提案された引用 | 元の文字列（JSON表記） |", "| --- | --- | --- | --- |"])
+        for match in report["pdf_layout_matches"]:
+            values = [match["rule_id"], match["role"], match["proposed_exact"], json.dumps(match["source_exact"], ensure_ascii=False)]
+            lines.append("| " + " | ".join(map(escape, values)) + " |")
     if vocabulary and vocabulary["repetitions"]:
         lines.extend(["", "## 複数回宣言された語彙", "", "宣言番号は元の提案の overlay.terms 内の位置（0始まり）です。", "",
             "| 語彙ID | 宣言番号 | 種類 | 名称 | モデルによる説明 |", "| --- | --- | --- | --- | --- |"])
@@ -745,14 +780,17 @@ def review_markdown(report, overlay):
     return "\n".join(lines).encode()
 
 
-def render_semantic_proposal(inputs, *, model, response, max_output_tokens=24000, version=VERSION, vocabulary_policy=STRICT):
+def render_semantic_proposal(inputs, *, model, response, max_output_tokens=24000, version=VERSION,
+                             vocabulary_policy=STRICT, allow_pdf_layout=True, _legacy_rule_passages=False):
     """Rebuild all output from archived source bytes and a complete saved response."""
     _proposal_model(version)
     config = ProposalConfig(version=version, model=model, max_output_tokens=max_output_tokens)
-    request = proposal_request(inputs, model=model, max_output_tokens=max_output_tokens, version=version)
+    request = proposal_request(inputs, model=model, max_output_tokens=max_output_tokens, version=version,
+                               _legacy_rule_passages=_legacy_rule_passages)
     source = _source(inputs)
-    proposal, overlay, report = resolve_proposal(source, response, version=version, vocabulary_policy=vocabulary_policy)
-    _, packages, bindings = proposal_context(source, version=version)
+    proposal, overlay, report = resolve_proposal(source, response, version=version, vocabulary_policy=vocabulary_policy,
+                                                allow_pdf_layout=allow_pdf_layout, _legacy_rule_passages=_legacy_rule_passages)
+    _, packages, bindings = proposal_context(source, version=version, _legacy_rule_passages=_legacy_rule_passages)
     files = {"config.json": canonical_json(config.model_dump()), "request.json": canonical_json(request),
         "response.json": canonical_json(response), "proposal.json": canonical_json(proposal),
         "review.json": canonical_json(report), "review.md": review_markdown(report, overlay),
@@ -777,6 +815,12 @@ def render_semantic_proposal(inputs, *, model, response, max_output_tokens=24000
         manifest["axiom_count"] = report["axiom_count"]
     if version >= PATH_VERSION:
         manifest["path_count"] = report["path_count"]
+    if version == RULE_VERSION:
+        manifest["withheld_rule_count"] = len(report["withheld_rules"])
+        if not _legacy_rule_passages:
+            manifest["rule_passage_revision"] = 2
+        if allow_pdf_layout:
+            manifest["rule_quote_matching"] = PDF_LAYOUT_POLICY
     if vocabulary_policy != STRICT:
         manifest["vocabulary_policy"] = vocabulary_policy
     return manifest, files
@@ -796,7 +840,9 @@ def verify_semantic_proposal(folder):
     config = ProposalConfig.model_validate_json(files["config.json"], strict=True)
     inputs = {name.removeprefix("input/"): data for name, data in files.items() if name.startswith("input/")}
     expected, payloads = render_semantic_proposal(inputs, model=config.model, max_output_tokens=config.max_output_tokens,
-        response=json.loads(files["response.json"]), version=config.version, vocabulary_policy=manifest.get("vocabulary_policy", STRICT))
+        response=json.loads(files["response.json"]), version=config.version, vocabulary_policy=manifest.get("vocabulary_policy", STRICT),
+        allow_pdf_layout=manifest.get("rule_quote_matching") == PDF_LAYOUT_POLICY,
+        _legacy_rule_passages=config.version == RULE_VERSION and "rule_passage_revision" not in manifest)
     if manifest != expected or files != payloads:
         raise ValueError("Semantic proposal differs from source/request/response replay")
     return manifest, files

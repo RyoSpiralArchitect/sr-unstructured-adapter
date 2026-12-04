@@ -228,12 +228,16 @@ def resolve_text_selector(text, selector):
             "start": start, "end": start + len(selector.exact)}
 
 
+ClaimStatus = Literal["asserted", "denied", "unknown", "ambiguous"]
+ClaimModality = Literal["descriptive", "required", "permitted", "prohibited", "possible", "hypothetical"]
+
+
 class Claim(_Model):
     id: Name
     package_id: Name
     expression_id: Name
-    status: Literal["asserted", "denied", "unknown", "ambiguous"]
-    modality: Literal["descriptive", "required", "permitted", "prohibited", "possible", "hypothetical"]
+    status: ClaimStatus
+    modality: ClaimModality
     basis: Literal["source_interpretation", "hypothesis"]
     attributed_to: Name
     context: Text = ""
@@ -811,6 +815,12 @@ def trace_semantic_claim(source, overlay, *, claim_id):
     if semantics.model.version >= 3:
         result.update(semantics.axiom_provenance(semantics.model.axioms))
         result["guidance"] += " Axiom citations document the basis for vocabulary declarations. Claim evidence belongs to each claim."
+    if semantics.model.version == 5:
+        from .grounded_rules import LEGACY_RULE_AUTHOR, RULE_AUTHOR, inspect_rule
+        if semantics.model.author.startswith((RULE_AUTHOR, LEGACY_RULE_AUTHOR)):
+            rule = inspect_rule(result)
+            if rule is not None:
+                result["grounded_rule"] = rule
     _bounded(result, MAX_RESULT_BYTES)
     return result
 
