@@ -96,6 +96,30 @@ quote in a cited original record. The same receipt, SQLite readback and
 archive replay tools work with this opt-in version.
 [Qualified step example](relation-semantics.md#conditions-exceptions-and-status-on-a-path-step-version-5)
 
+Proposal v9 collects a quoted rule target, subjects, details and typed conditions,
+exceptions or status from the same source unit. Native PDF pages expose marked
+blocks, XLSX rows expose cells by A1 address, and delimited rows expose cells by
+original column number. Other evidence units expose their saved text or label.
+The PDF reader recognizes line-leading numbered sections, Japanese article headings,
+parenthesized numbers and kana list markers. Unmarked text stays in its block.
+
+The adapter compiles each accepted rule into one claim over a fixed statement
+predicate in `relation_semantics/5`. Each distinct qualification becomes a typed
+source-valued argument with its own selector. A finite role vocabulary lets the
+model concentrate on scope and quotations. Modality, status, attribution and the
+summary apply to the whole proposed reading. V8 remains available for paths and
+cross-unit evidence.
+
+Literal matching has priority. For native PDFs the recorded `japanese_pdf_layout_v1`
+policy can recover a uniquely located phrase when the model omits a single space
+or line ending between Japanese characters. The match stays inside the nominated
+block. The overlay stores the original substring including whitespace.
+`review.json` records both spellings in `pdf_layout_matches`. Ambiguous matches,
+word substitutions, and sibling-block citations leave the entire affected rule in
+`withheld_rules`. Other supported rules can still be stored. A receipt includes
+`withheld_rule_count`. Archives created with literal-only matching replay under
+their original policy. [Read a grounded rule from SQLite](local-ontology.md#find-the-exception-attached-to-a-provision-or-table-row)
+
 The runtime uses the local `proposal-registry/1` vocabulary policy. It runs after
 the model responds, independently of the generation protocol. Compatible repeated
 declarations share a term and the review preserves their individual descriptions.

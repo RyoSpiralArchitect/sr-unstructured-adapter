@@ -1,17 +1,24 @@
 """Rule qualifications round-trip through source bytes, typed arguments, search and pinned inspection."""
 import json
 from contextlib import closing
+from io import BytesIO
 import sqlite3
 
+import pytest
 from openpyxl import Workbook
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen.canvas import Canvas
 
 from sr_adapter.cli import main
 from sr_adapter.grounded_rules import RULE_VERSION
 from sr_adapter.local_ontology import inspect_ontology, search_ontology
-from sr_adapter.ontology_ingest import ingest_ontology_source
+from sr_adapter.ontology_answer import read_ontology_answer
+from sr_adapter.ontology_ingest import _source_bundle, ingest_ontology_source
 from sr_adapter.ontology_recovery import recover_ontology_ingestion
-from sr_adapter.rule_passages import passages
+from sr_adapter.relation_dataset_store import _save_snapshot
+from sr_adapter.rule_passages import passages, pdf_layout_quote
+from sr_adapter.semantic_proposals import proposal_request, render_semantic_proposal, verify_semantic_proposal
 from test_visual_relations import response
 
 
@@ -84,9 +91,15 @@ def test_xlsx_decoded_quotes_in_repeated_cells_remain_in_the_correct_row_after_r
         assert read[span["start"]:span["end"]] == span["exact"]
         assert span["start"] > read.index('"D2"')
     assert value["vocabulary_review"]["archives"][0]["declaration_origin"] == "adapter_fixed_rule_vocabulary"
+    assert value["vocabulary_review"]["complete"] and not value["vocabulary_review"]["review_required"]
     south, = lookup(db, recovered, "other holidays")
     assert south["value"]["grounded_rule"]["subjects"][0]["exact"] == "South"
     assert [item["reference"] for item in lookup(db, recovered, '😀"夜"\n休止')] == [result["reference"]]
+    chat = tmp_path / "answer"
+    chat.mkdir()
+    (chat / "receipt.json").write_text(json.dumps({"version": 1, "linked_citations": [result["reference"]]}), encoding="utf-8")
+    (chat / "inspections.json").write_text(json.dumps([result]), encoding="utf-8")
+    assert read_ontology_answer(chat, citation=1)["citations"][0]["grounded_rule"] == r
 
 
 def test_invalid_rule_withheld_as_a_whole_and_coverage_stays_unresolved(tmp_path):
@@ -120,6 +133,28 @@ def test_invalid_rule_withheld_as_a_whole_and_coverage_stays_unresolved(tmp_path
     assert lookup(db, run, "expired") == []
 
 
+def test_cell_cannot_borrow_a_matching_phrase_from_another_row(tmp_path):
+    path, db = tmp_path / "sites.xlsx", tmp_path / "db"
+    wb = Workbook()
+    wb.active.append(["Depot", "open"])
+    wb.active.append(["Office", "except Sunday"])
+    wb.save(path)
+
+    def propose(record):
+        if record["locations"]["/row"] == 2:
+            return []
+        return [rule(quote("B1", "open"), {"kind": "exception", **quote("B2", "except Sunday")})]
+
+    run = ingest_ontology_source(path, db, proposal_version=9, execute=True, adapter_id="fixture",
+                                 complete=lambda wire: units(wire, propose))
+    assert (run["status"], run["claim_count"], run["withheld_rule_count"]) == ("abstained", 0, 1)
+    with closing(sqlite3.connect(db)) as con:
+        review = json.loads(con.execute("SELECT data FROM sro_ingestion_files WHERE run_id=? AND path='review.json'",
+                                        (run["run_id"],)).fetchone()[0])
+    assert review["coverage"][0]["disposition"] == "unresolved"
+    assert "outside bound source unit" in review["withheld_rules"][0]["reason"]
+
+
 def test_japanese_markers_keep_section_and_do_not_split_unmarked_wraps():
     text = "前文\n２） 第三者\nア 確\n認する。\nウ API。\n５）準拠法\nア 地域。\n第十条の二 本文\n（１）項目\nイ 次。"
     parts = passages({"source_kind": "pdf", "text": text}, "evidence")
@@ -128,6 +163,49 @@ def test_japanese_markers_keep_section_and_do_not_split_unmarked_wraps():
         ["第十条の二"], ["第十条の二", "（１）"], ["第十条の二", "（１）", "イ"]]
     assert all(text[p.start:p.start + len(p.text)] == p.text for p in parts)
     assert "確\n認する。" in parts[2].text
+
+
+@pytest.mark.parametrize("reading,quote_text,expected", [
+    ("契 約を締\r\n結する。", "契約を締結", "契 約を締\r\n結"),
+    ("契 約を締\n結する。", "契 約を締結", "契 約を締\n結"),
+    ("手 続は契 約を締 結した時", "契約を締結", "契 約を締 結"),
+    ("契 約を締結する", "契約を締 結", None),  # The proposed extra space is absent from the source.
+    ("契約を締結 契 約を締 結", "契約を締 結", None),  # Ambiguous folded occurrence.
+    ("契  約", "契約", None), ("契\n\n約", "契約", None), ("契\t約", "契約", None),
+    ("金額は1 00円", "金額は100円", None), ("ID A B", "ID AB", None),
+    ("開 示しない", "開示する", None), ("東 京。都", "東京都", None),
+])
+def test_pdf_layout_resolution_preserves_every_nonlayout_character(reading, quote_text, expected):
+    assert pdf_layout_quote(reading, quote_text, 0) == expected
+    assert pdf_layout_quote(reading, quote_text, 1) is None
+
+
+def test_same_pdf_response_replays_under_its_recorded_matching_policy(tmp_path):
+    buffer = BytesIO()
+    pdf = Canvas(buffer)
+    pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3"))
+    lines = pdf.beginText(40, 760)
+    lines.setFont("HeiseiMin-W3", 12)
+    lines.textLine("１）開示")
+    lines.textLine("ア 承 認の時に開示する。")
+    pdf.drawText(lines)
+    pdf.save()
+    inputs = _source_bundle(buffer.getvalue(), "policy.pdf", tmp_path)
+    wire = proposal_request(inputs, model="fixture", version=9)
+    res = units(wire, lambda _: [rule(quote("b2", "開示する"),
+                                      {"kind": "condition", **quote("b2", "承認の時に")})])
+    for allowed in (False, True):
+        manifest, files = render_semantic_proposal(inputs, model="fixture", response=res, version=9, allow_pdf_layout=allowed)
+        assert manifest["claim_count"] == int(allowed)
+        assert manifest["withheld_rule_count"] == int(not allowed)
+        report = json.loads(files["review.json"])
+        if allowed:
+            match, = report["pdf_layout_matches"]
+            assert (match["role"], match["proposed_exact"], match["source_exact"]) == ("condition", "承認の時に", "承 認の時に")
+            assert json.loads(files["overlay.json"])["expressions"][0]["arguments"][1]["value"]["selector"]["exact"] == match["source_exact"]
+        folder = tmp_path / str(allowed)
+        _save_snapshot(folder, files, manifest)
+        assert verify_semantic_proposal(folder) == (manifest, files)
 
 
 def test_cli_v9_prepares_without_a_provider_and_binds_only_evidence(tmp_path, capsys):

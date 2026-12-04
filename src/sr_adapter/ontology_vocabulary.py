@@ -101,7 +101,9 @@ def inspect_vocabulary(connection, semantics, snapshot_id, selected_iris, offset
                              "declarations": declarations})
         archives.append({"archive_id": archive_id, "policy": policy, "response_model": response["model"],
                          "declarations_recorded": True, "terms": selected})
-    complete = offset == 0 and not has_more and all(a["declarations_recorded"] for a in archives)
+    complete = offset == 0 and not has_more and all(
+        a["declarations_recorded"] or a.get("declaration_origin") == "adapter_fixed_rule_vocabulary" for a in archives
+    )
     required = any(term["review_required"] for archive in archives for term in archive["terms"])
     return {"scope": "selected_snapshot_and_archive_page", "snapshot_id": snapshot_id,
         "review_required": True if required else False if complete else None,

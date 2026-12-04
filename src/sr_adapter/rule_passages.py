@@ -14,10 +14,48 @@ _MARKER = re.compile(
     rf"^[ \t　]*(?:(?P<section>第{_NUMBER}条(?:の{_NUMBER})?(?=[ \t　（(]|$)|[0-9０-９]+[)）])"
     rf"|(?P<paragraph>[（(]{_NUMBER}[)）])|(?P<item>[ア-ン])(?=[ \t　]|$))", re.MULTILINE
 )
+_JAPANESE = r"ぁ-ゖァ-ヺー一-鿿々〆"
+_LAYOUT_GAP = re.compile(rf"(?<=[{_JAPANESE}])(?: |\r\n|\n|\r)(?=[{_JAPANESE}])")
+PDF_LAYOUT_POLICY = "japanese_pdf_layout_v1"
 
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def pdf_layout_quote(text, requested, occurrence):
+    """Recover one original substring after omission of Japanese inter-character layout gaps."""
+    if occurrence != 0 or not requested or requested in text:
+        return None
+    needle = _LAYOUT_GAP.sub("", requested)
+    compact = _LAYOUT_GAP.sub("", text)
+    start = compact.find(needle)
+    if start == -1 or compact.find(needle, start + 1) != -1:
+        return None
+    end = start + len(needle)
+    raw_start, raw_end, removed = start, end, 0
+    for gap in _LAYOUT_GAP.finditer(text):
+        position = gap.start() - removed
+        if position >= end:
+            break
+        width = len(gap[0])
+        if position <= start:
+            raw_start += width
+        raw_end += width
+        removed += width
+    original = text[raw_start:raw_end]
+    # Every supplied character must originate here, including any whitespace the
+    # model retained. Matching against two folded strings alone could add a space.
+    previous = consumed = 0
+    for gap in _LAYOUT_GAP.finditer(original):
+        segment = original[previous:gap.start()]
+        if not requested.startswith(segment, consumed):
+            return None
+        consumed += len(segment)
+        if requested.startswith(gap[0], consumed):
+            consumed += len(gap[0])
+        previous = gap.end()
+    return original if original[previous:] == requested[consumed:] else None
 
 
 @dataclass(frozen=True)
@@ -57,8 +95,11 @@ class Passage:
         prefix = reading[self.start:start]
         quote = reading[start:end]
         if self.json_string:
-            prefix = json.loads('"' + prefix + '"')
-            quote = json.loads('"' + quote + '"')
+            try:
+                prefix = json.loads('"' + prefix + '"')
+                quote = json.loads('"' + quote + '"')
+            except ValueError:
+                return None  # An arbitrary explicit overlay may select only part of an escape.
         return {"passage": self.id, **self.location, "exact": quote,
                 "start": len(prefix), "end": len(prefix) + len(quote)}
 

@@ -12,7 +12,7 @@ from pathlib import Path
 import sqlite3
 from unicodedata import unidata_version
 
-from .grounded_rules import PREDICATE as RULE_PREDICATE, inspect_rule
+from .grounded_rules import PREDICATE as RULE_PREDICATE
 from .knowledge import sha256
 from .ontology_context import MAX_RAW_BYTES
 from .ontology_vocabulary import inspect_vocabulary
@@ -680,10 +680,6 @@ def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocab
         semantics, _ = load(connection, snapshot)
         if kind == "claim":
             value = trace_semantic_claim(semantics.source.dataset, semantics.data, claim_id=id)
-            if value["author"].startswith("semantic-proposal/9 model:"):
-                rule = inspect_rule(value)
-                if rule is not None:
-                    value["grounded_rule"] = rule
             referenced = set()
             for expression in value["expressions"]:
                 if expression["predicate"] is not None:

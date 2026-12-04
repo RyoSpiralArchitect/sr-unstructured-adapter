@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from .relation_semantics import ClaimModality, ClaimStatus, Name, Term, Text, _Model
-from .rule_passages import passages
+from .rule_passages import passages, pdf_layout_quote
 
 
 RULE_VERSION = 9
@@ -95,33 +95,40 @@ def rule_context(context):
                                      "source_limitations") if k in context} | {"records": records}
 
 
-def _arguments(rule, record, table, by_id, source_id):
+def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout):
     refs = [("target", rule.target)]
     refs.extend(("subject", q) for q in rule.subjects)
     refs.extend(("detail", q) for q in rule.details)
     refs.extend((q.kind, q) for q in rule.qualifiers)
     seen = set()
     arguments = []
+    aligned = []
     for role, quote in refs:
         passage = by_id.get(quote.passage)
         if passage is None:
             raise ValueError(f"{role}: passage outside bound source unit")
         if record.get("source_kind") == "pdf" and passage.id != rule.target.passage:
             raise ValueError(f"{role}: quotation outside target PDF block")
-        key = (role, quote.passage, quote.exact, quote.occurrence)
-        if key in seen:
-            raise ValueError(f"{role}: duplicate quotation")
-        seen.add(key)
         reading = record["text" if table == "evidence" else "label"]
         try:
             selector = passage.select(reading, quote.exact, quote.occurrence)
         except ValueError as error:
-            raise ValueError(f"{role}: quotation or occurrence missing in nominated passage") from error
+            original = (pdf_layout_quote(passage.text, quote.exact, quote.occurrence)
+                        if allow_pdf_layout and record.get("source_kind") == "pdf" else None)
+            if original is None:
+                raise ValueError(f"{role}: quotation or occurrence missing in nominated passage") from error
+            selector = passage.select(reading, original, 0)
+            aligned.append({"position": len(arguments), "role": role, "passage": passage.id,
+                            "proposed_exact": quote.exact, "source_exact": original})
+        key = (role, selector["exact"], selector["occurrence"])
+        if key in seen:
+            raise ValueError(f"{role}: duplicate quotation")
+        seen.add(key)
         arguments.append({"role": NS + role, "value": {"kind": "source", "node_id": source_id, "selector": selector}})
-    return arguments
+    return arguments, aligned
 
 
-def compile_rules(proposal, context, bindings):
+def compile_rules(proposal, context, bindings, *, allow_pdf_layout):
     """Return an ordinary typed overlay proposal. Retain failed rule indices in review, never strip a guard."""
     units = [u.source_id for u in proposal.units]
     if len(set(units)) != len(units) or set(units) != set(context["coverage_units"]):
@@ -129,7 +136,7 @@ def compile_rules(proposal, context, bindings):
     if sum(len(u.rules) for u in proposal.units) > 1000:
         raise ValueError("A grounded proposal exceeds 1000 rules")
     packages = {row["source_id"]: row["package_id"] for row in context["records"]}
-    expressions, claims, coverage, findings = [], [], [], []
+    expressions, claims, coverage, findings, layout_matches = [], [], [], [], []
     for unit_index, unit in enumerate(proposal.units):
         alias = unit.source_id
         binding = bindings[alias]
@@ -138,12 +145,13 @@ def compile_rules(proposal, context, bindings):
         for i, rule in enumerate(unit.rules):
             key = f"{alias}-rule-{i + 1}"
             try:
-                args = _arguments(rule, binding["record"], binding["table"], by_id, alias)
+                args, aligned = _arguments(rule, binding["record"], binding["table"], by_id, alias, allow_pdf_layout)
             except ValueError as error:
                 findings.append({"source_id": alias, "rule_id": key, "pointer": f"/units/{unit_index}/rules/{i}",
                                  "reason": str(error)})
                 rejected += 1
                 continue
+            layout_matches.extend({"rule_id": key, "source_id": alias, **match} for match in aligned)
             expressions.append({"id": key, "package_id": packages[alias], "operator": "atom",
                                 "predicate": PREDICATE, "arguments": args})
             claims.append({"id": key, "package_id": packages[alias], "expression_id": key, "basis": "source_interpretation",
@@ -152,13 +160,16 @@ def compile_rules(proposal, context, bindings):
             claim_ids.append(key)
         note = unit.unresolved.strip()
         if rejected:
-            note = (note + f" Withheld {rejected} rule(s) with unresolved quotation or scope.").strip()
+            message = f"Withheld {rejected} rule(s) with unresolved quotation or scope."
+            combined = (note + " " + message).strip()
+            if len(combined) <= 65536:
+                note = combined  # The report also names each withheld rule.
         coverage.append({"source_id": alias, "disposition": "unresolved" if note else "represented" if claim_ids else "context_only",
                          "claim_ids": claim_ids, "axiom_ids": [], "note": note})
     overlay = {"description": "Source-local rules with quoted targets and qualifications.",
                "terms": [t.model_dump() for t in rule_terms()], "expressions": expressions, "claims": claims,
                "roles": [], "axioms": [], "paths": [], "claim_links": []} if claims else None
-    return {"overlay": overlay, "coverage": coverage, "notes": proposal.notes}, findings
+    return {"overlay": overlay, "coverage": coverage, "notes": proposal.notes}, findings, layout_matches
 
 
 def inspect_rule(value):
