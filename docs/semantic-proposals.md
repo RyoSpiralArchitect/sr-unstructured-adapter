@@ -97,8 +97,10 @@ archive replay tools work with this opt-in version.
 The prompt asks for explicit hop evidence. A saved step with empty evidence
 inherits the enclosing claim's original evidence, including for qualifiers.
 For a large model-facing claim inspection, a qualifier can point to its exact
-range in the returned source record without repeating the quotation. Local
-claim and path inspections render the quotation directly.
+range in the returned source record without repeating the quotation. If the
+interval pointers themselves exceed the budget, claim inspection keeps the path
+actions and the source records. Inspect a single path for its step pointers.
+Local claim and path inspections render the quotation directly.
 [Qualified step example](relation-semantics.md#conditions-exceptions-and-status-on-a-path-step-version-5)
 
 The runtime uses the local `proposal-registry/1` vocabulary policy. It runs after
