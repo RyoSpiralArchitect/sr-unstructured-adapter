@@ -1,9 +1,11 @@
 """Budgeted path navigation discloses pointers; inspecting the right claim discloses the quotation."""
+from copy import deepcopy
 import json
 
 from sr_adapter.local_ontology import inspect_ontology, inspect_ontology_path, search_ontology
 from sr_adapter.ontology_ingest import ingest_ontology_source
 from sr_adapter.ontology_tools import OntologyTools
+from sr_adapter.tables import canonical_json
 from test_path_proposals import MARKDOWN, path_payload
 from test_visual_relations import response
 
@@ -48,3 +50,43 @@ def test_qualified_hop_after_source_removal_and_active_entry_replacement(tmp_pat
     earlier, last = [inspect_ontology(db, **ref)["value"]["paths"][0]["qualified_steps"] for ref in result["references"]]
     assert earlier == []
     assert last == [{"expression_id": b["expression_id"], "position": 1, "qualifiers": [q]}]
+
+
+def test_claim_tool_can_use_verified_source_spans_when_qualifier_text_repeats(tmp_path):
+    doc, db = tmp_path / "route.md", tmp_path / "mem.sqlite"
+    line = "The second edge is proposed."
+    note = line + " " + "x" * 2048
+    doc.write_bytes(MARKDOWN.replace(line.encode(), note.encode()))
+
+    def propose(wire):
+        # The fixture locates the status alias using the original short label.
+        wire = deepcopy(wire)
+        content = wire["input"][1]["content"][0]
+        context = json.loads(content["text"])
+        row = next(r for r in context["records"] if r["record"].get("text") == note)
+        row["record"]["text"] = line
+        content["text"] = canonical_json(context).decode()
+        payload = path_payload(wire)
+        path, = payload["overlay"]["paths"]
+        a, b = path["steps"]
+        a["qualifiers"] = []
+        b["qualifiers"] = [{"kind": "status", "node_id": row["id"],
+                            "selector": {"kind": "text", "exact": note, "occurrence": 0}}]
+        payload["overlay"]["paths"] = [dict(path, id=f"route-{i}") for i in range(16)]
+        return response(payload)
+
+    run = ingest_ontology_source(doc, db, proposal_version=8, execute=True, complete=propose, adapter_id="test")
+    assert run["status"] == "complete", run
+    scope = {"collection": "default", "name": doc.name, "snapshot_id": run["snapshot_id"]}
+    path = inspect_ontology_path(db, **scope, path_id="route-0")
+    ref = path["references"][1]
+    full = OntologyTools(db, ("default",)).call("inspect_ontology", ref)
+    result = OntologyTools(db, ("default",), max_response_bytes=len(canonical_json(full)) - len(note)).call(
+        "inspect_ontology", ref)
+    assert result["status"] == "complete" and result["reference"] == ref
+    value = result["value"]
+    records = {r["node_id"]: r["record"] for r in value["source_records"]}
+    assert len(value["paths"]) == 16 and "path_qualifier_text" in value
+    for related in value["paths"]:
+        q, = related["qualified_steps"][0]["qualifiers"]
+        assert "exact" not in q and records[q["node_id"]][q["field"]][q["start"]:q["end"]] == note

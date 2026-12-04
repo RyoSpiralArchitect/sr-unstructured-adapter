@@ -94,6 +94,11 @@ source-supported condition, exception or status with the specific action it
 qualifies, including notes elsewhere in the source. Each entry selects an exact
 quote in a cited original record. The same receipt, SQLite readback and
 archive replay tools work with this opt-in version.
+The prompt asks for explicit hop evidence. A saved step with empty evidence
+inherits the enclosing claim's original evidence, including for qualifiers.
+For a large model-facing claim inspection, a qualifier can point to its exact
+range in the returned source record without repeating the quotation. Local
+claim and path inspections render the quotation directly.
 [Qualified step example](relation-semantics.md#conditions-exceptions-and-status-on-a-path-step-version-5)
 
 The runtime uses the local `proposal-registry/1` vocabulary policy. It runs after
