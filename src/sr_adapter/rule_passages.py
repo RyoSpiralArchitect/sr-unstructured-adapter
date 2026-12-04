@@ -35,16 +35,12 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def pdf_layout_quote(text, requested, occurrence, *, allow_line_space=False):
-    """Recover a unique original substring through supported Japanese layout gaps."""
-    if occurrence != 0 or not requested or requested in text:
-        return None
-    needle = _LAYOUT_GAP.sub("", requested)
-    compact = _LAYOUT_GAP.sub("", text)
-    start = compact.find(needle)
-    if start == -1 or compact.find(needle, start + 1) != -1:
-        return None
-    end = start + len(needle)
+def pdf_layout_fold(text):
+    return _LAYOUT_GAP.sub("", text)
+
+
+def pdf_layout_offsets(text, start, end):
+    """Map a half-open interval from the folded reading into the original."""
     raw_start, raw_end, removed = start, end, 0
     for gap in _LAYOUT_GAP.finditer(text):
         position = gap.start() - removed
@@ -55,6 +51,19 @@ def pdf_layout_quote(text, requested, occurrence, *, allow_line_space=False):
             raw_start += width
         raw_end += width
         removed += width
+    return raw_start, raw_end
+
+
+def pdf_layout_quote(text, requested, occurrence, *, allow_line_space=False):
+    """Recover a unique original substring through supported Japanese layout gaps."""
+    if occurrence != 0 or not requested or requested in text:
+        return None
+    needle = pdf_layout_fold(requested)
+    compact = pdf_layout_fold(text)
+    start = compact.find(needle)
+    if start == -1 or compact.find(needle, start + 1) != -1:
+        return None
+    raw_start, raw_end = pdf_layout_offsets(text, start, start + len(needle))
     original = text[raw_start:raw_end]
     # Folded matching alone could add a space or alter whitespace. Allow only
     # omissions and, with v2, a single space in place of an original line ending.
@@ -98,8 +107,11 @@ class Passage:
     def select(self, reading, exact, occurrence):
         selector = {"kind": "text", "exact": exact, "occurrence": occurrence}
         span = resolve_text_selector(self.text, selector)
-        start = self.start + len(self.encoded(self.text[:span["start"]]))
-        raw = self.encoded(exact)
+        return self.select_span(reading, span["start"], span["end"])
+
+    def select_span(self, reading, left, right):
+        start = self.start + len(self.encoded(self.text[:left]))
+        raw = self.encoded(self.text[left:right])
         if reading[start:start + len(raw)] != raw:
             raise ValueError("Passage differs from saved source reading")
         # Occurrences in a cell/block are local; the overlay selector is relative
@@ -179,32 +191,57 @@ def numbered_pdf(record, *, legacy=False):
     return kind == "pdf" or (not legacy and kind == "ocr_page" and record.get("grounding") == "source_text")
 
 
-def pdf_enumerations(blocks):
+def _lead_statements(block, marker):
+    if marker is None:
+        return []
+    # The lead can start after the written number on the same line.
+    start = marker.end()
+    return [(start + m.start("statement"), start + m.end("statement"))
+            for m in _LIST_LEAD.finditer(block.text[start:])]
+
+
+def pdf_enumerations(blocks, *, nested=False, unresolved_items=None):
     """Find explicit enumerations under concrete parent blocks in source order."""
     groups = {}
-    parent = lead = None
+    parent = section = None
+    leads = section_leads = []
+    nested_child = False
     for block in blocks:
         markers = block.location["markers"]
         if markers and _ITEM.fullmatch(markers[-1]):
-            if lead is not None and markers[:-1] == parent.location["markers"]:
-                groups.setdefault(parent.id, {"lead": lead, "items": []})["items"].append(block)
+            if (len(leads) == 1 or (nested and (leads or nested_child))) and markers[:-1] == parent.location["markers"]:
+                groups.setdefault(parent.id, {"leads": leads, "items": []})["items"].append(block)
             continue
-        parent = block
-        lead = None
         marker = _MARKER_V2.match(block.text) if markers else None
-        if marker is not None:
-            # The lead can start after the written number on the same line.
-            # Convert the match in the remaining text back to block offsets.
-            start = marker.end()
-            candidates = list(_LIST_LEAD.finditer(block.text[start:]))
-            if len(candidates) == 1:
-                left, right = candidates[0].span("statement")
-                lead = start + left, start + right
-    return {
-        parent_id: (group["lead"], [item.id for item in group["items"]])
-        for parent_id, group in groups.items()
-        if len({item.location["markers"][-1] for item in group["items"]}) == len(group["items"])
-    }
+        leads = _lead_statements(block, marker)
+        nested_child = False
+        if nested and marker is not None:
+            if marker.lastgroup == "section":
+                section, section_leads = block, leads
+            elif (marker.lastgroup == "paragraph" and section_leads
+                  and markers[:-1] == section.location["markers"]):
+                groups.setdefault(section.id, {"leads": section_leads, "items": []})["items"].append(block)
+                nested_child = True
+        parent = block
+    result = {}
+    unresolved = []
+    for parent_id, group in groups.items():
+        items = group["items"]
+        lead = group["leads"][0] if len(group["leads"]) == 1 else None
+        unique = len({item.location["markers"][-1] for item in items}) == len(items)
+        same_level = len({len(item.location["markers"]) for item in items}) == 1
+        if lead is not None and unique and (not nested or same_level):
+            result[parent_id] = (lead, [item.id for item in items])
+        elif nested:
+            result[parent_id] = (lead, [])
+            unresolved.extend(item.id for item in items)
+    if unresolved_items is not None:
+        while unresolved:
+            child = unresolved.pop()
+            if child not in unresolved_items:
+                unresolved_items.add(child)
+                unresolved.extend(item.id for item in groups.get(child, {}).get("items", []))
+    return result
 
 
 def passages(record, table, *, legacy=False):
