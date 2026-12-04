@@ -8,14 +8,15 @@ import re
 from .relation_semantics import resolve_text_selector
 
 
-_NUMBER = r"[0-9０-９一二三四五六七八九十百千万〇零]+"
+_NUMBER_CHARS = "0-9０-９一二三四五六七八九十百千万〇零"
+_NUMBER = rf"[{_NUMBER_CHARS}]+"
 # Match written line-leading markers. A printed line wrap alone is never a new provision.
 _MARKER = re.compile(
     rf"^[ \t　]*(?:(?P<section>第{_NUMBER}条(?:の{_NUMBER})?(?=[ \t　（(]|$)|[0-9０-９]+[)）])"
     rf"|(?P<paragraph>[（(]{_NUMBER}[)）])|(?P<item>[ア-ン])(?=[ \t　]|$))", re.MULTILINE
 )
 _MARKER_V2 = re.compile(
-    rf"^[ \t　]*(?:(?P<section>第{_NUMBER}条(?:の{_NUMBER})?(?![のにでをがはと])|[0-9０-９]+[)）]"
+    rf"^[ \t　]*(?:(?P<section>第{_NUMBER}条(?:の{_NUMBER})?(?![のにでをがはと{_NUMBER_CHARS}])|[0-9０-９]+[)）]"
     rf"|[0-9０-９]+[.．](?=[ \t　]|$))|(?P<paragraph>[（(]{_NUMBER}[)）])"
     rf"|(?P<item>[ア-ン])(?=[ \t　]|$))", re.MULTILINE
 )

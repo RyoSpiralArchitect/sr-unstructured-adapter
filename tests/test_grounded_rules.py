@@ -12,7 +12,7 @@ from reportlab.pdfgen.canvas import Canvas
 
 from sr_adapter.cli import main
 from sr_adapter.grounded_rules import RULE_VERSION
-from sr_adapter.local_ontology import inspect_ontology, search_ontology
+from sr_adapter.local_ontology import import_ontology, inspect_ontology, search_ontology
 from sr_adapter.ontology_answer import read_ontology_answer
 from sr_adapter.ontology_ingest import _source_bundle, ingest_ontology_source
 from sr_adapter.ontology_recovery import recover_ontology_ingestion
@@ -166,6 +166,9 @@ def test_japanese_markers_keep_section_and_do_not_split_unmarked_wraps():
         ["第十条の二"], ["第十条の二", "（１）"], ["第十条の二", "（１）", "イ"]]
     assert all(text[p.start:p.start + len(p.text)] == p.text for p in parts)
     assert "確\n認する。" in parts[2].text
+    text = "第1条の12の規定に従う。\n第2条の12保管"
+    parts = passages({"source_kind": "pdf", "text": text}, "evidence")
+    assert [p.location["markers"] for p in parts] == [[], ["第2条の12"]]
 
 
 @pytest.mark.parametrize("reading,quote_text,expected", [
@@ -189,6 +192,27 @@ def test_pdf_layout_resolution_keeps_the_occurrence_selected_after_folding():
     passage, = passages({"source_kind": "pdf", "text": reading}, "evidence")
     selector = passage.select(reading, exact, occurrence)
     assert selector == {"kind": "text", "exact": " 承 認 ", "occurrence": 1}
+
+
+def test_legacy_pdf_proposal_preserves_its_original_passage_in_sqlite(tmp_path):
+    buffer = BytesIO()
+    pdf = Canvas(buffer)
+    lines = pdf.beginText(40, 760)
+    lines.textLine("1. Release")
+    lines.textLine("2. Archive")
+    pdf.drawText(lines)
+    pdf.save()
+    inputs = _source_bundle(buffer.getvalue(), "policy.pdf", tmp_path)
+    wire = proposal_request(inputs, model="fixture", version=9, _legacy_rule_passages=True)
+    res = units(wire, lambda _: [rule(quote("b1", "2. Archive"))])
+    manifest, files = render_semantic_proposal(inputs, model="fixture", response=res, version=9, _legacy_rule_passages=True)
+    folder = tmp_path / "archive"
+    _save_snapshot(folder, files, manifest)
+    db = tmp_path / "db"
+    run = import_ontology(folder, db)
+    inspection, = lookup(db, run, "Archive")
+    target = inspection["value"]["grounded_rule"]["target"]
+    assert target["passage"] == "b1" and target["markers"] == [] and target["start"] == len("1. Release\n")
 
 
 def test_same_pdf_response_replays_under_its_recorded_matching_policy(tmp_path):

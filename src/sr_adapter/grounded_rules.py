@@ -10,6 +10,8 @@ from .rule_passages import numbered_pdf, passages, pdf_layout_quote
 
 
 RULE_VERSION = 9
+RULE_AUTHOR = "semantic-proposal/9.2 model:"
+LEGACY_RULE_AUTHOR = "semantic-proposal/9 model:"
 NS = "urn:sr:grounded-rule:"
 PREDICATE = NS + "statement"
 _ROLES = ("target", "subject", "detail", "condition", "exception", "status")
@@ -185,7 +187,7 @@ def inspect_rule(value):
     reading = record.get("text", record.get("label"))
     if reading is None:
         return None
-    addresses = passages(record, source["table"])
+    addresses = passages(record, source["table"], legacy=value["author"].startswith(LEGACY_RULE_AUTHOR))
     location = {k: record[k] for k in ("line_start", "line_end", "slide", "paragraph", "page_label")
                 if record.get(k) is not None}
     for entry in value["source_context"].get("locations", []):

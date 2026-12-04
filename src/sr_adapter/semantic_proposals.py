@@ -583,8 +583,10 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
         if vocabulary is not None:
             overlay["terms"] = terms
         overlay_version = {RULE_VERSION: 5, QUALIFIER_VERSION: 5, PATH_VERSION: 4, TYPED_VERSION: 3}.get(version, min(version, 2))
-        overlay.update(version=overlay_version, source_snapshot_id=dataset.snapshot_id,
-                       author=f"semantic-proposal/{version} model:" + response["model"])
+        author_prefix = f"semantic-proposal/{version} model:"
+        if version == RULE_VERSION and not _legacy_rule_passages:
+            author_prefix = grounded_rules.RULE_AUTHOR
+        overlay.update(version=overlay_version, source_snapshot_id=dataset.snapshot_id, author=author_prefix + response["model"])
         if version >= TYPED_VERSION:
             for axiom in overlay["axioms"]:
                 citations = axiom["evidence"]

@@ -64,17 +64,19 @@ def inspect_vocabulary(connection, semantics, snapshot_id, selected_iris, offset
         if policy not in (STRICT, REGISTRY):
             raise ValueError("Unknown ontology vocabulary policy")
         from .narrative import _json_response
+        from .grounded_rules import RULE_AUTHOR, RULE_VERSION, rule_terms
         from .semantic_proposals import ProposalConfig, _proposal_model
         config = ProposalConfig.model_validate(read_json("config.json", 65536))
         response = read_json("response.json", 8 * 1024 * 1024)
-        if (config.version != manifest["version"]
-                or semantics.model.author != f"semantic-proposal/{config.version} model:" + response["model"]):
+        prefix = f"semantic-proposal/{config.version} model:"
+        if config.version == RULE_VERSION and manifest.get("rule_passage_revision") == 2:
+            prefix = RULE_AUTHOR
+        if config.version != manifest["version"] or semantics.model.author != prefix + response["model"]:
             raise ValueError("Ontology declaration model provenance differs")
         original = _proposal_model(config.version).model_validate(_json_response(response))
         proposal = read_json("proposal.json", 8 * 1024 * 1024)
         if original.model_dump() != proposal:
             raise ValueError("Ontology declarations differ from the model response")
-        from .grounded_rules import RULE_VERSION, rule_terms
         if config.version == RULE_VERSION:
             fixed = sorted((term.model_dump() for term in rule_terms()), key=canonical_json)
             if fixed != expected_terms:

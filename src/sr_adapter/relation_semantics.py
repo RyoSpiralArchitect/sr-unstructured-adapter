@@ -815,11 +815,12 @@ def trace_semantic_claim(source, overlay, *, claim_id):
     if semantics.model.version >= 3:
         result.update(semantics.axiom_provenance(semantics.model.axioms))
         result["guidance"] += " Axiom citations document the basis for vocabulary declarations. Claim evidence belongs to each claim."
-    if semantics.model.version == 5 and semantics.model.author.startswith("semantic-proposal/9 model:"):
-        from .grounded_rules import inspect_rule
-        rule = inspect_rule(result)
-        if rule is not None:
-            result["grounded_rule"] = rule
+    if semantics.model.version == 5:
+        from .grounded_rules import LEGACY_RULE_AUTHOR, RULE_AUTHOR, inspect_rule
+        if semantics.model.author.startswith((RULE_AUTHOR, LEGACY_RULE_AUTHOR)):
+            rule = inspect_rule(result)
+            if rule is not None:
+                result["grounded_rule"] = rule
     _bounded(result, MAX_RESULT_BYTES)
     return result
 
