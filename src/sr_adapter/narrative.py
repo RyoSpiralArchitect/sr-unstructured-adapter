@@ -179,10 +179,12 @@ def validate_label_policy(value: str) -> str:
 def render_narrative(*, data: bytes, source_name: str, ontology: NarrativeOntology, model: str,
                      response: dict, transcription_response: dict | None = None,
                      instructions_version: int = EXTRACTION_INSTRUCTIONS_VERSION,
-                     label_policy: str = "literal", csv_encoding: str | None = None, csv_columns=None) -> tuple[dict, dict[str, bytes]]:
+                     label_policy: str = "literal", csv_encoding: str | None = None, csv_columns=None,
+                     _legacy_xlsx=False) -> tuple[dict, dict[str, bytes]]:
     validate_label_policy(label_policy)
     transcription = _json_response(transcription_response) if transcription_response is not None else None
-    source = read_source(data, source_name, transcription=transcription, csv_encoding=csv_encoding, csv_columns=csv_columns)
+    source = read_source(data, source_name, transcription=transcription, csv_encoding=csv_encoding, csv_columns=csv_columns,
+                         _legacy_xlsx=_legacy_xlsx)
     if source["needs_transcription"]:
         raise ValueError("Image requires a saved transcription response")
     if not source["media_type"].startswith("image/") and transcription is not None:
@@ -288,15 +290,23 @@ def verify_narrative_payloads(files: dict[str, bytes]) -> dict:
         if expected != {"sha256": sha256(data), "bytes": len(data)}:
             raise ValueError("Narrative file hash mismatch")
     config = json.loads(files["extraction.json"])
-    expected_manifest, expected_files = render_narrative(data=files["source.bin"], source_name=config["source_name"],
+    options = dict(data=files["source.bin"], source_name=config["source_name"],
         ontology=NarrativeOntology.model_validate_json(files["ontology.json"]), model=config["model_deployment"],
         response=json.loads(files["response.json"]),
         transcription_response=json.loads(files["transcription-response.json"]) if "transcription-response.json" in files else None,
         instructions_version=config.get("instructions_version", 1), label_policy=config.get("label_policy", "literal"),
         csv_encoding=config.get("csv_encoding"), csv_columns=config.get("csv_columns"))
-    if manifest != expected_manifest or files != expected_files:
-        raise ValueError("Narrative bundle does not reproduce from saved source and model responses")
-    return manifest
+    legacy_modes = (False, True) if config["source_name"].lower().endswith(".xlsx") else (False,)
+    for legacy in legacy_modes:
+        try:
+            expected = render_narrative(**options, _legacy_xlsx=legacy)
+        except ValueError:
+            if not legacy and len(legacy_modes) > 1:
+                continue
+            raise
+        if (manifest, files) == expected:
+            return manifest
+    raise ValueError("Narrative bundle does not reproduce from saved source and model responses")
 
 
 def verify_narrative(folder: str | Path) -> tuple[dict, dict[str, bytes]]:

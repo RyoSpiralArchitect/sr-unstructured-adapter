@@ -99,11 +99,15 @@ selection. An unselected column can still contain data.
 
 For XLSX, each populated worksheet row is a citable unit. Read the sheet
 and row from its locator and the A1 references from its ordered cells.
-Formula cells supply the authored formula text. Extracted dates/times from
+Cell strings decode SpreadsheetML escapes once. Formula cells supply the authored
+formula text. Multi-cell array and data-table formula ranges are rejected because
+their member cells can contain cached values. Extracted dates/times from
 numeric cells include their original serial and number format. Blank styled
 rows, chart contents, comments and drawings supply no row evidence. Headers
 and merged cell values are not propagated. The bounds of 500 source units and
 64 KiB of extracted UTF-8 text apply to worksheet data and delimited tables.
+The CSV parser's per-field limit applies to all original fields, including
+unselected columns (131,072 characters with Python's default setting).
 
 The [public-document evaluation](validation/public-ontology-2026-12-04.md)
 records actual workbook and PDF outcomes, plus source-only CSV checks.

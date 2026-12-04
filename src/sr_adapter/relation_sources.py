@@ -726,7 +726,7 @@ def _read_pdf(data: bytes, units: _Units) -> None:
 
 
 def read_source(data: bytes, source_name: str, *, transcription: dict | None = None,
-                csv_encoding: str | None = None, csv_columns=None) -> dict:
+                csv_encoding: str | None = None, csv_columns=None, _legacy_xlsx=False) -> dict:
     """Read supported source bytes, or raise ``ValueError`` without partial output.
 
     Images without a transcription return no units and ``needs_transcription=True``.
@@ -758,7 +758,7 @@ def read_source(data: bytes, source_name: str, *, transcription: dict | None = N
             selection = {"csv_columns": list(csv_columns), "source_column_count": width}
     elif extension == ".xlsx":
         from .xlsx_source import read_xlsx
-        read_xlsx(data, units)
+        read_xlsx(data, units, legacy=_legacy_xlsx)
     elif extension == ".docx":
         _read_docx(data, units)
     elif extension == ".pptx":
