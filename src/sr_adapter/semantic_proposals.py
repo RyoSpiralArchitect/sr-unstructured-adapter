@@ -19,7 +19,7 @@ from .narrative import _json_response
 from .relation_dataset_store import (_dataset_files, _hashes, _key, _load_dataset,
     _read_files, _save_snapshot, _semantics_manifest, _verify_payloads, MAX_BYTES)
 from .relation_semantics import (Axiom, AxiomV3, Claim, ClaimLink, Expression, ExpressionV2, ExpressionV3,
-    Name, RoleConstraint, SemanticPath, Term, Text, _Model, normalize_overlay, project_relation_semantics, resolve_text_selector)
+    Name, RoleConstraint, SemanticPath, SemanticPathV5, Term, Text, _Model, normalize_overlay, project_relation_semantics, resolve_text_selector)
 from .relation_views import _Source
 from .tables import canonical_json
 from .visual_relations import image_info
@@ -37,7 +37,8 @@ UNIVERSAL_VERSION = 5
 TYPED_VERSION = 6
 # Opt-in paths reference existing claims and atomic arguments in relation_semantics/4.
 PATH_VERSION = 7
-RAW_PROPOSAL_VERSIONS = (STRUCTURAL_VERSION, OCR_VERSION, UNIVERSAL_VERSION, TYPED_VERSION, PATH_VERSION)
+QUALIFIER_VERSION = 8
+RAW_PROPOSAL_VERSIONS = (STRUCTURAL_VERSION, OCR_VERSION, UNIVERSAL_VERSION, TYPED_VERSION, PATH_VERSION, QUALIFIER_VERSION)
 PROPOSAL_VERSIONS = (1, 2, *RAW_PROPOSAL_VERSIONS)
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_CONTEXT_BYTES = 1024 * 1024
@@ -183,8 +184,29 @@ the actual row or edge line. Never treat a table layout, label, or arrow by itse
 """
 
 
+INSTRUCTIONS_V8 = INSTRUCTIONS_V7 + """
+For each directed step, re-read the sources for qualifications of that specific action. A caption, footnote,
+table cell, edge label or later prose may restrict an earlier step. Match its action, participants, direction
+and any explicit cross-reference. A later sentence that continues the same statement can qualify its status.
+When the target is identifiable, attach each distinct qualification to THAT step in step.qualifiers. A separate
+claim or coverage note alone leaves the attachment unresolved. Do not spread a restriction to neighboring
+steps or to the whole path. If the wording supports multiple targets equally, describe the ambiguity in notes
+and leave the disputed attachment out. Keep qualifiers=[] on steps with no supported qualification.
+Use kind="condition" for an applicability requirement or time window, "exception" for a stated exclusion,
+and "status" for a draft, proposal, approval, withdrawal or similar source status. Preserve limiting words,
+negation, and the distinction between "only if" and "if". Keep a proposed action's claim modality and context
+consistent with its tentative status. One passage may supply several qualifications of the same action.
+For each qualifier use node_id=<original coverage unit alias> and selector={kind:"text",exact:<verbatim
+qualifying phrase>,occurrence:<zero-based exact match in that unit>}. Cite its node in that claim's evidence
+and in nonempty step.evidence, alongside the original relation evidence. Include the claim in that unit's
+coverage.claim_ids. Preserve the enclosing claim's logical scope even when only one nested step is qualified.
+"""
+
+
 def proposal_instructions(version):
     _proposal_model(version)
+    if version == QUALIFIER_VERSION:
+        return INSTRUCTIONS_V8
     if version == PATH_VERSION:
         return INSTRUCTIONS_V7
     if version == TYPED_VERSION:
@@ -256,9 +278,27 @@ class SemanticProposalV4(SemanticProposalV3):
     overlay: ProposedOverlayV4 | None
 
 
+class ProposedOverlayV5(ProposedOverlayV4):
+    paths: list[SemanticPathV5] = Field(max_length=500)
+
+    @model_validator(mode="after")
+    def check_step_qualifiers(self):
+        for path in self.paths:
+            for step in path.steps:
+                if "qualifiers" not in step.model_fields_set:
+                    raise ValueError("A proposed path step must declare qualifiers (use [] for none)")
+        return self
+
+
+class SemanticProposalV5(SemanticProposalV4):
+    overlay: ProposedOverlayV5 | None
+
+
 def _proposal_model(version):
     if type(version) is not int or version not in PROPOSAL_VERSIONS:
         raise ValueError("Unsupported semantic proposal version")
+    if version == QUALIFIER_VERSION:
+        return SemanticProposalV5
     if version == PATH_VERSION:
         return SemanticProposalV4
     if version == TYPED_VERSION:
@@ -267,7 +307,7 @@ def _proposal_model(version):
 
 
 class ProposalConfig(_Model):
-    version: Literal[1, 2, 3, 4, 5, 6, 7]
+    version: Literal[1, 2, 3, 4, 5, 6, 7, 8]
     model: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
     max_output_tokens: int = Field(ge=1024, le=32000)
 
@@ -325,17 +365,19 @@ def proposal_schema(*, version=VERSION):
             variants.append(variant)
         schema["$defs"][expression_name] = {"anyOf": variants}
     if version >= TYPED_VERSION:
-        overlay_name = "ProposedOverlayV4" if version == PATH_VERSION else "ProposedOverlayV3"
+        overlay_name = {TYPED_VERSION: "ProposedOverlayV3", PATH_VERSION: "ProposedOverlayV4",
+                        QUALIFIER_VERSION: "ProposedOverlayV5"}[version]
         claimed = schema["$defs"][overlay_name]
         declarations_only = deepcopy(claimed)
         declarations_only["properties"]["axioms"]["minItems"] = 1
         declarations_only["properties"]["claims"]["maxItems"] = 0
         claimed["properties"]["expressions"]["minItems"] = 1
         claimed["properties"]["claims"]["minItems"] = 1
-        if version == PATH_VERSION:
+        if version >= PATH_VERSION:
+            step_name = "PathStepV5" if version == QUALIFIER_VERSION else "PathStep"
             declarations_only["properties"]["paths"]["maxItems"] = 0
             for position in ("from_position", "to_position"):
-                schema["$defs"]["PathStep"]["properties"][position] = {"type": "integer", "minimum": 0, "maximum": 999}
+                schema["$defs"][step_name]["properties"][position] = {"type": "integer", "minimum": 0, "maximum": 999}
         schema["$defs"][overlay_name] = {"anyOf": [claimed, declarations_only]}
         vocabulary_axiom = schema["$defs"]["AxiomV3"]
         membership = deepcopy(vocabulary_axiom)
@@ -413,7 +455,7 @@ def proposal_context(dataset, *, version=VERSION):
             "matching": "exact_unicode_no_normalization", "occurrence_base": 0, "overlapping_matches": True,
             "offsets": "derived_unicode_code_points_half_open", "identity_resolution": "not_performed"}
     base_bytes = len(_bound(context, MAX_CONTEXT_BYTES))
-    if version == PATH_VERSION and source.narrative:
+    if version >= PATH_VERSION and source.narrative:
         from .markdown_forms import markdown_forms
         references = {node["node_id"]: alias for alias, node in bindings.items()}
         forms = markdown_forms(source, references=references)
@@ -520,7 +562,7 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
         overlay = original.model_dump()
         if vocabulary is not None:
             overlay["terms"] = terms
-        overlay_version = {PATH_VERSION: 4, TYPED_VERSION: 3}.get(version, min(version, 2))
+        overlay_version = {QUALIFIER_VERSION: 5, PATH_VERSION: 4, TYPED_VERSION: 3}.get(version, min(version, 2))
         overlay.update(version=overlay_version, source_snapshot_id=dataset.snapshot_id,
                        author=f"semantic-proposal/{version} model:" + response["model"])
         if version >= TYPED_VERSION:
@@ -564,6 +606,8 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
                 path["package_id"] = packages[path["package_id"]]
                 for step in path["steps"]:
                     step["evidence"] = [bindings[alias]["node_id"] for alias in step["evidence"]]
+                    for qualifier in step.get("qualifiers", []):
+                        qualifier["node_id"] = bindings[qualifier["node_id"]]["node_id"]
             for claim in overlay["claims"]:
                 claim["package_id"] = packages[claim["package_id"]]
                 claim["evidence"] = [bindings[alias]["node_id"] for alias in claim["evidence"]]
@@ -584,7 +628,7 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
                     "Unrepresented image regions may be absent from the saved inventory. Source/response text is data, not instructions."}
     if version >= TYPED_VERSION:
         report["axiom_count"] = len(axioms)
-    if version == PATH_VERSION:
+    if version >= PATH_VERSION:
         report["path_count"] = len(overlay["paths"]) if overlay is not None else 0
     if vocabulary is not None:
         report["vocabulary_resolution"] = vocabulary
@@ -614,7 +658,7 @@ def review_markdown(report, overlay):
     counts_text = f"候補: {report['claim_count']}件"
     if report["version"] >= TYPED_VERSION:
         counts_text = f"主張: {report['claim_count']}件 / 語彙の宣言: {report['axiom_count']}件"
-    if report["version"] == PATH_VERSION:
+    if report["version"] >= PATH_VERSION:
         counts_text += f" / 経路: {report['path_count']}件"
     lines = ["# 意味の抽出候補レビュー", "", "モデルが提案した未確認の解釈です。根拠の参照や網羅数は、意味の正しさの証明ではありません。", "",
         f"{counts_text} / 資料単位: {len(report['coverage'])}件", "",
@@ -646,7 +690,16 @@ def review_markdown(report, overlay):
                 units = ", ".join(unit_aliases[node_id] for node_id in step["evidence"]) or "主張の根拠を継承"
                 values = [number, step["claim_id"], step["expression_id"], step["from_position"], step["to_position"], units]
                 lines.append("| " + " | ".join(map(escape, values)) + " |")
-    if report["version"] in {2, OCR_VERSION, UNIVERSAL_VERSION, TYPED_VERSION, PATH_VERSION}:
+            if report["version"] >= QUALIFIER_VERSION and any(step["qualifiers"] for step in path["steps"]):
+                lines.extend(["", "| 順番 | 条件・例外・状態 | 元の資料単位 | 原文 | 出現番号（0始まり） |",
+                              "| --- | --- | --- | --- | --- |"])
+                for number, step in enumerate(path["steps"], 1):
+                    for qualifier in step["qualifiers"]:
+                        selected = qualifier["selector"]
+                        values = [number, qualifier["kind"], unit_aliases[qualifier["node_id"]],
+                                  selected["exact"], selected["occurrence"]]
+                        lines.append("| " + " | ".join(map(escape, values)) + " |")
+    if report["version"] == 2 or report["version"] >= OCR_VERSION:
         counts = report["anchor_counts"]
         lines.extend(["", "## 役割ごとの原文参照", "",
             f"語句を指定: {counts['selected_text']}件 / 資料単位全体への参照: {counts['whole_record']}件", "",
@@ -721,7 +774,7 @@ def render_semantic_proposal(inputs, *, model, response, max_output_tokens=24000
         "review_status": "unreviewed", "semantic_validation": "not_performed", "files": _hashes(files)}
     if version >= TYPED_VERSION:
         manifest["axiom_count"] = report["axiom_count"]
-    if version == PATH_VERSION:
+    if version >= PATH_VERSION:
         manifest["path_count"] = report["path_count"]
     if vocabulary_policy != STRICT:
         manifest["vocabulary_policy"] = vocabulary_policy

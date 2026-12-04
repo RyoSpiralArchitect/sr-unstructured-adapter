@@ -375,6 +375,10 @@ def _search_rows(semantics, *, claims=True, terms=True, max_text_chars=None):
         for path in semantics.paths.values():
             for claim_id in {step.claim_id for step in path.steps}:
                 path_text.setdefault(claim_id, []).extend((path.id, path.description))
+            if semantics.model.version >= 5:
+                for step in path.steps:
+                    for qualifier in step.qualifiers:
+                        path_text[step.claim_id].extend((qualifier.kind, qualifier.selector.exact))
         for key in sorted(semantics.claims):
             claim = semantics.claims[key]
             parts, predicates = _claim_search_parts(semantics, claim)
@@ -639,7 +643,12 @@ def inspect_ontology_path(database, *, collection, name, snapshot_id, path_id,
             for declaration, row in zip(path.steps, semantics.path_steps[path.id]):
                 # Pointers let the model find each selected unit after a budgeted
                 # claim inspection. Whole-claim citations already live on the claim.
-                steps.append({**row, "evidence_node_ids": list(declaration.evidence)} if declaration.evidence else row)
+                navigation = dict(row)
+                if declaration.evidence:
+                    navigation["evidence_node_ids"] = list(declaration.evidence)
+                if semantics.model.version >= 5:
+                    navigation["qualifiers"] = semantics.step_qualifiers(path.id, row["position"], include_text=False)
+                steps.append(navigation)
             value = {**semantics.common(path.package_id), "profile": semantics.profile, "path_id": path.id,
                      "description": path.description, "steps": steps,
                      "scope_included": False, "evidence_included": False}
@@ -701,8 +710,15 @@ def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocab
                 else:
                     matches = any(id in (step["from_iri"], step["to_iri"]) for step in steps)
                 if matches:
-                    related.append({"path_id": path.id, "description": path.description, "hop_count": len(steps),
-                                    "inspect": {"name": "inspect_ontology_path", "arguments": {**scope, "path_id": path.id}}})
+                    summary = {"path_id": path.id, "description": path.description, "hop_count": len(steps),
+                               "inspect": {"name": "inspect_ontology_path", "arguments": {**scope, "path_id": path.id}}}
+                    if kind == "claim" and semantics.model.version >= 5:
+                        summary["qualified_steps"] = [
+                            {"position": step["position"], "expression_id": step["expression_id"],
+                             "qualifiers": semantics.step_qualifiers(path.id, step["position"])}
+                            for step in steps if step["claim_id"] == id and path.steps[step["position"]].qualifiers
+                        ]
+                    related.append(summary)
             value["paths"] = related
             _attach_representations(semantics, value, value.get("source_records", []) + value.get("axiom_source_records", []))
         review = inspect_vocabulary(connection, semantics, snapshot, referenced, vocabulary_offset)

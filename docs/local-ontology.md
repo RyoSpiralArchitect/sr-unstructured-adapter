@@ -202,6 +202,15 @@ when they are outside the cited evidence. A question agent
 can follow the same `inspect_ontology_path` tool and inspect each returned claim
 reference to obtain its citation handle. All reads work from the SQLite file alone.
 
+Use `--proposal-version 8` to attach quoted conditions, exceptions or draft
+status to specific steps. On the same `inspect-path` command, read
+`value.steps[i].qualifiers` for the exact wording, original node ID and offsets.
+The search index includes the qualifier's kind and exact words on the claim
+that owns the step. Open the path to confirm which step carries the qualifier.
+The model's path navigation tool returns pointers; inspecting that claim makes
+the quoted text available under `value.paths[].qualified_steps`.
+[Qualified step example](relation-semantics.md#conditions-exceptions-and-status-on-a-path-step-version-5)
+
 ### Read several search hits together
 
 When a search finds a policy and an exception in another document, copy the
@@ -489,7 +498,7 @@ Existing completed bundles can also be imported without a model call:
 sr-adapt knowledge ontology import <semantic-or-proposal-bundle> --database ontology.sqlite
 ```
 
-Semantic profiles `relation_semantics/1` through `/4` are supported. Handwritten semantic bundles and completed
+Semantic profiles `relation_semantics/1` through `/5` are supported. Handwritten semantic bundles and completed
 model proposals preserve their own provenance. This layer generalizes local
 storage and reuse; it does not certify extraction accuracy or collapse a tentative
 reading into an operational fact.
