@@ -23,14 +23,20 @@ _MARKER_V2 = re.compile(
 _JAPANESE = r"ぁ-ゖァ-ヺー一-鿿々〆"
 _LAYOUT_GAP = re.compile(rf"(?<=[{_JAPANESE}])(?: |\r\n|\n|\r)(?=[{_JAPANESE}])")
 PDF_LAYOUT_POLICY = "japanese_pdf_layout_v1"
+PDF_LINE_SPACE_POLICY = "japanese_pdf_layout_v2"
+_ITEM = re.compile(r"[ア-ン]")
+_LIST_LEAD = re.compile(
+    r"(?:^|(?<=[。\n]))[ \t　]*(?P<statement>(?:以下の|次の|下記の|次に掲げる)"
+    r"[^。\n、]{1,80}(?:については|に関しては|は)[、，][^。]{1,300}。)"
+)
 
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def pdf_layout_quote(text, requested, occurrence):
-    """Recover one original substring after omission of Japanese inter-character layout gaps."""
+def pdf_layout_quote(text, requested, occurrence, *, allow_line_space=False):
+    """Recover a unique original substring through supported Japanese layout gaps."""
     if occurrence != 0 or not requested or requested in text:
         return None
     needle = _LAYOUT_GAP.sub("", requested)
@@ -50,8 +56,8 @@ def pdf_layout_quote(text, requested, occurrence):
         raw_end += width
         removed += width
     original = text[raw_start:raw_end]
-    # Every supplied character must originate here, including any whitespace the
-    # model retained. Matching against two folded strings alone could add a space.
+    # Folded matching alone could add a space or alter whitespace. Allow only
+    # omissions and, with v2, a single space in place of an original line ending.
     previous = consumed = 0
     for gap in _LAYOUT_GAP.finditer(original):
         segment = original[previous:gap.start()]
@@ -60,6 +66,8 @@ def pdf_layout_quote(text, requested, occurrence):
         consumed += len(segment)
         if requested.startswith(gap[0], consumed):
             consumed += len(gap[0])
+        elif allow_line_space and gap[0] != " " and requested.startswith(" ", consumed):
+            consumed += 1
         previous = gap.end()
     if original[previous:] != requested[consumed:]:
         return None
@@ -169,6 +177,34 @@ def _cells(text, kind):
 def numbered_pdf(record, *, legacy=False):
     kind = record.get("source_kind")
     return kind == "pdf" or (not legacy and kind == "ocr_page" and record.get("grounding") == "source_text")
+
+
+def pdf_enumerations(blocks):
+    """Find explicit enumerations under concrete parent blocks in source order."""
+    groups = {}
+    parent = lead = None
+    for block in blocks:
+        markers = block.location["markers"]
+        if markers and _ITEM.fullmatch(markers[-1]):
+            if lead is not None and markers[:-1] == parent.location["markers"]:
+                groups.setdefault(parent.id, {"lead": lead, "items": []})["items"].append(block)
+            continue
+        parent = block
+        lead = None
+        marker = _MARKER_V2.match(block.text) if markers else None
+        if marker is not None:
+            # The lead can start after the written number on the same line.
+            # Convert the match in the remaining text back to block offsets.
+            start = marker.end()
+            candidates = list(_LIST_LEAD.finditer(block.text[start:]))
+            if len(candidates) == 1:
+                left, right = candidates[0].span("statement")
+                lead = start + left, start + right
+    return {
+        parent_id: (group["lead"], [item.id for item in group["items"]])
+        for parent_id, group in groups.items()
+        if len({item.location["markers"][-1] for item in group["items"]}) == len(group["items"])
+    }
 
 
 def passages(record, table, *, legacy=False):
