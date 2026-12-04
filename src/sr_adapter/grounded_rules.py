@@ -5,13 +5,17 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
-from .relation_semantics import ClaimModality, ClaimStatus, Name, Term, Text, _Model
-from .rule_passages import numbered_pdf, passages, pdf_layout_quote
+from .relation_semantics import ClaimModality, ClaimStatus, Name, Term, Text, _Model, resolve_text_selector
+from .rule_passages import numbered_pdf, passages, pdf_enumerations, pdf_layout_quote
 
 
 RULE_VERSION = 9
+ENUMERATION_VERSION = 10
+RULE_VERSIONS = (RULE_VERSION, ENUMERATION_VERSION)
 RULE_AUTHOR = "semantic-proposal/9.2 model:"
 LEGACY_RULE_AUTHOR = "semantic-proposal/9 model:"
+ENUMERATION_AUTHOR = "semantic-proposal/10 model:"
+RULE_AUTHORS = (LEGACY_RULE_AUTHOR, RULE_AUTHOR, ENUMERATION_AUTHOR)
 NS = "urn:sr:grounded-rule:"
 PREDICATE = NS + "statement"
 _ROLES = ("target", "subject", "detail", "condition", "exception", "status")
@@ -42,6 +46,20 @@ compound conditions in the summary; splitting them into quoted phrases does not 
 Where a cross-reference, missing reading or unclear target would require guessing, describe it in the unit's
 unresolved field. Use rules=[] for context without a supported rule, unresolved="" when there is no such issue.
 Do not create vocabulary identifiers, whole-document claims or paths. Results are unreviewed interpretations."""
+
+ENUMERATION_INSTRUCTIONS = INSTRUCTIONS.replace(
+    "All quotations of a single\nPDF rule must come from the same marked block;",
+    "Keep quotations of a PDF rule in the same marked block unless the explicit list mapping below applies;",
+) + """
+
+When a PDF record provides enumerations, each entry identifies one parent passage, the span of its introducing
+statement as lead text, and its direct item passage IDs. Extract one rule per supported item. Quote the
+operative action from the parent's lead, and put a quotation naming the applicable item in subjects
+from that item's passage. Put item-specific restrictions in qualifiers from that same item. The item wording
+defines the scope of the parent action for this rule. You may quote introductory qualifications from the lead.
+Every rule using the lead as its target must name one listed item in subjects. Keep other parent provisions
+as separate rules. Do not transfer conditions between items or use passages from adjacent provisions.
+"""
 
 
 class RuleQuote(_Model):
@@ -81,7 +99,7 @@ def rule_terms():
             *(Term(iri=NS + role, kind="role", label=role) for role in _ROLES)]
 
 
-def rule_context(context, *, legacy):
+def rule_context(context, *, legacy, enumerate_pdf=False):
     units = set(context["coverage_units"])
     records = []
     for row in context["records"]:
@@ -91,13 +109,23 @@ def rule_context(context, *, legacy):
         # Original row/page locators remain in the archive. Tabular values are presented once per cell.
         locations = {k: v for k, v in row.get("locations", {}).items() if not k.startswith("/cells/")}
         metadata = {k: v for k, v in record.items() if k not in ("text", "label")}
-        records.append({"source_id": row["id"], "package_id": row["package_id"], "record": metadata,
-                        "locations": locations, "passages": [p.wire() for p in passages(record, row["table"], legacy=legacy)]})
+        blocks = passages(record, row["table"], legacy=legacy)
+        entry = {"source_id": row["id"], "package_id": row["package_id"], "record": metadata,
+                 "locations": locations, "passages": [p.wire() for p in blocks]}
+        if enumerate_pdf and numbered_pdf(record) and blocks:
+            by_id = {p.id: p for p in blocks}
+            links = pdf_enumerations(blocks)
+            if links:
+                entry["enumerations"] = [
+                    {"parent": parent, "lead": by_id[parent].text[start:end], "items": items}
+                    for parent, ((start, end), items) in links.items()
+                ]
+        records.append(entry)
     return {k: context[k] for k in ("packages", "coverage_units", "source_profile", "source_snapshot_id",
                                      "source_limitations") if k in context} | {"records": records}
 
 
-def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout, legacy):
+def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout, legacy, enumerations, allow_line_space):
     refs = [("target", rule.target)]
     refs.extend(("subject", q) for q in rule.subjects)
     refs.extend(("detail", q) for q in rule.details)
@@ -105,24 +133,41 @@ def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout, legacy):
     seen = set()
     arguments = []
     aligned = []
+    parent_id = rule.target.passage
+    enumeration = (enumerations or {}).get(parent_id)
+    on_pdf = numbered_pdf(record, legacy=legacy)
+    off_parent = {q.passage for _, q in refs if q.passage != parent_id}
+    if enumerations is not None and on_pdf and off_parent and (
+        enumeration is None or len(off_parent) != 1 or not off_parent.issubset(enumeration[1])
+        or not any(q.passage in off_parent for q in rule.subjects)
+    ):
+        raise ValueError("Quotation outside target PDF block or single enumerated item")
+    reading = record["text" if table == "evidence" else "label"]
     for role, quote in refs:
         passage = by_id.get(quote.passage)
         if passage is None:
             raise ValueError(f"{role}: passage outside bound source unit")
-        if numbered_pdf(record, legacy=legacy) and passage.id != rule.target.passage:
+        if enumerations is None and on_pdf and passage.id != parent_id:
             raise ValueError(f"{role}: quotation outside target PDF block")
-        reading = record["text" if table == "evidence" else "label"]
         try:
             selector = passage.select(reading, quote.exact, quote.occurrence)
         except ValueError as error:
-            match = (pdf_layout_quote(passage.text, quote.exact, quote.occurrence)
-                     if allow_pdf_layout and numbered_pdf(record, legacy=legacy) else None)
+            match = (pdf_layout_quote(passage.text, quote.exact, quote.occurrence, allow_line_space=allow_line_space)
+                     if allow_pdf_layout and on_pdf else None)
             if match is None:
                 raise ValueError(f"{role}: quotation or occurrence missing in nominated passage") from error
             original, occurrence = match
             selector = passage.select(reading, original, 0 if legacy else occurrence)
             aligned.append({"position": len(arguments), "role": role, "passage": passage.id,
                             "proposed_exact": quote.exact, "source_exact": original})
+        if enumeration is not None and passage.id == parent_id:
+            start, end = enumeration[0]
+            span = resolve_text_selector(reading, selector)
+            lead_start, lead_end = passage.start + start, passage.start + end
+            in_lead = lead_start <= span["start"] < span["end"] <= lead_end
+            overlaps_lead = span["start"] < lead_end and lead_start < span["end"]
+            if (off_parent and not in_lead) or (role == "target" and overlaps_lead and not off_parent):
+                raise ValueError("Enumerated rule requires its lead statement and one item")
         key = (role, selector["exact"], selector["occurrence"])
         if key in seen:
             raise ValueError(f"{role}: duplicate quotation")
@@ -131,7 +176,7 @@ def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout, legacy):
     return arguments, aligned
 
 
-def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy):
+def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enumerate_pdf=False, allow_line_space=False):
     """Return an ordinary typed overlay proposal. Retain failed rule indices in review, never strip a guard."""
     units = [u.source_id for u in proposal.units]
     if len(set(units)) != len(units) or set(units) != set(context["coverage_units"]):
@@ -143,12 +188,16 @@ def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy):
     for unit_index, unit in enumerate(proposal.units):
         alias = unit.source_id
         binding = bindings[alias]
-        by_id = {p.id: p for p in passages(binding["record"], binding["table"], legacy=legacy)}
+        record, table = binding["record"], binding["table"]
+        blocks = passages(record, table, legacy=legacy)
+        by_id = {p.id: p for p in blocks}
+        enumerations = pdf_enumerations(blocks) if enumerate_pdf and numbered_pdf(record) else None
         claim_ids, rejected = [], 0
         for i, rule in enumerate(unit.rules):
             key = f"{alias}-rule-{i + 1}"
             try:
-                args, aligned = _arguments(rule, binding["record"], binding["table"], by_id, alias, allow_pdf_layout, legacy)
+                args, aligned = _arguments(rule, record, table, by_id, alias, allow_pdf_layout, legacy, enumerations,
+                                           allow_line_space)
             except ValueError as error:
                 findings.append({"source_id": alias, "rule_id": key, "pointer": f"/units/{unit_index}/rules/{i}",
                                  "reason": str(error)})
@@ -214,4 +263,11 @@ def inspect_rule(value):
                 elif role in ("condition", "exception", "status"):
                     result["qualifiers"].append({"kind": role, **quote})
                 break
-    return result if "target" in result else None
+    if "target" not in result:
+        return None
+    if value["author"].startswith(ENUMERATION_AUTHOR):
+        parent = result["target"]["passage"]
+        item = next((q for q in result["subjects"] if q["passage"] != parent), None)
+        if item is not None and numbered_pdf(record):
+            result["enumeration"] = {"parent_passage": parent, "item_passage": item["passage"]}
+    return result

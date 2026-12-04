@@ -816,8 +816,8 @@ def trace_semantic_claim(source, overlay, *, claim_id):
         result.update(semantics.axiom_provenance(semantics.model.axioms))
         result["guidance"] += " Axiom citations document the basis for vocabulary declarations. Claim evidence belongs to each claim."
     if semantics.model.version == 5:
-        from .grounded_rules import LEGACY_RULE_AUTHOR, RULE_AUTHOR, inspect_rule
-        if semantics.model.author.startswith((RULE_AUTHOR, LEGACY_RULE_AUTHOR)):
+        from .grounded_rules import RULE_AUTHORS, inspect_rule
+        if semantics.model.author.startswith(RULE_AUTHORS):
             rule = inspect_rule(result)
             if rule is not None:
                 result["grounded_rule"] = rule

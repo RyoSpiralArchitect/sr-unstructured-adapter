@@ -281,6 +281,12 @@ same evidence in the original saved record. Both use half-open Unicode code-poin
 condition and a holiday exception in the same cell can have separate spans and the same rule target.
 The original document bytes remain exportable. See the [public document comparison](validation/public-grounded-rules-2026-12-04.md).
 
+For an explicit list in a numbered Japanese PDF provision, use `--proposal-version 10`.
+Inspect each matching claim for `grounded_rule.enumeration.parent_passage` and `item_passage`.
+The target's `source_span` points into the introducing statement, and the item's
+subject and conditions have their own `source_span` values in that same record.
+[PDF list evaluation](validation/public-pdf-enumerations-2026-12-04.md)
+
 ### Read several search hits together
 
 When a search finds a policy and an exception in another document, copy the
