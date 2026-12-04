@@ -152,6 +152,8 @@ def read_ontology_answer(run, *, citation=None, database=None, source_out=None):
             value = inspections[canonical_json(ref)]["value"]
             records = _bound_records(ref, value)
             entry["passages"] = _passages(_passage_records(records, value), value.get("source_context", {}))
+            if ref["kind"] == "claim" and "grounded_rule" in value:
+                entry["grounded_rule"] = value["grounded_rule"]
     result = {**receipt, "run": str(root), "citations": entries}
     if source_out is not None:
         ref = entries[0]["reference"]

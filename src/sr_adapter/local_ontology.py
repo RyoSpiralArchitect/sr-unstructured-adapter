@@ -12,6 +12,7 @@ from pathlib import Path
 import sqlite3
 from unicodedata import unidata_version
 
+from .grounded_rules import PREDICATE as RULE_PREDICATE, inspect_rule
 from .knowledge import sha256
 from .ontology_context import MAX_RAW_BYTES
 from .ontology_vocabulary import inspect_vocabulary
@@ -299,6 +300,13 @@ def _claim_search_parts(semantics, claim):
                 selected = getattr(value, "selector", None)
                 record = semantics.node(value.node_id)[1]
                 parts.append(selected.exact if selected is not None else record.get("text", record.get("label", "")))
+                if (selected is not None and expr.predicate == RULE_PREDICATE and record.get("source_kind") in ("xlsx", "csv")
+                        and semantics.model.author.startswith("semantic-proposal/9 model:") and "\\" in selected.exact):
+                    # In row JSON, a quoted or multiline cell is stored with JSON string escapes.
+                    try:
+                        parts.append(json.loads('"' + selected.exact + '"'))
+                    except ValueError:
+                        pass  # Explicit overlays may select JSON syntax outside a cell value.
             elif value.kind == "term":
                 term = semantics.terms[value.iri]
                 parts.extend([term.iri, term.label])
@@ -672,6 +680,10 @@ def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocab
         semantics, _ = load(connection, snapshot)
         if kind == "claim":
             value = trace_semantic_claim(semantics.source.dataset, semantics.data, claim_id=id)
+            if value["author"].startswith("semantic-proposal/9 model:"):
+                rule = inspect_rule(value)
+                if rule is not None:
+                    value["grounded_rule"] = rule
             referenced = set()
             for expression in value["expressions"]:
                 if expression["predicate"] is not None:

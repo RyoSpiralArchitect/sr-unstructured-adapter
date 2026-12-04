@@ -72,7 +72,17 @@ def inspect_vocabulary(connection, semantics, snapshot_id, selected_iris, offset
             raise ValueError("Ontology declaration model provenance differs")
         original = _proposal_model(config.version).model_validate(_json_response(response))
         proposal = read_json("proposal.json", 8 * 1024 * 1024)
-        if original.model_dump() != proposal or original.overlay is None:
+        if original.model_dump() != proposal:
+            raise ValueError("Ontology declarations differ from the model response")
+        from .grounded_rules import RULE_VERSION, rule_terms
+        if config.version == RULE_VERSION:
+            fixed = sorted((term.model_dump() for term in rule_terms()), key=canonical_json)
+            if fixed != expected_terms:
+                raise ValueError("Grounded rule vocabulary differs from its protocol")
+            archives.append({"archive_id": archive_id, "policy": policy, "response_model": response["model"],
+                             "declaration_origin": "adapter_fixed_rule_vocabulary", "declarations_recorded": False, "terms": []})
+            continue
+        if original.overlay is None:
             raise ValueError("Ontology declarations differ from the model response")
         terms = original.overlay.terms
         compiled, report = compile_vocabulary(terms)

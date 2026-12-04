@@ -228,12 +228,16 @@ def resolve_text_selector(text, selector):
             "start": start, "end": start + len(selector.exact)}
 
 
+ClaimStatus = Literal["asserted", "denied", "unknown", "ambiguous"]
+ClaimModality = Literal["descriptive", "required", "permitted", "prohibited", "possible", "hypothetical"]
+
+
 class Claim(_Model):
     id: Name
     package_id: Name
     expression_id: Name
-    status: Literal["asserted", "denied", "unknown", "ambiguous"]
-    modality: Literal["descriptive", "required", "permitted", "prohibited", "possible", "hypothetical"]
+    status: ClaimStatus
+    modality: ClaimModality
     basis: Literal["source_interpretation", "hypothesis"]
     attributed_to: Name
     context: Text = ""
