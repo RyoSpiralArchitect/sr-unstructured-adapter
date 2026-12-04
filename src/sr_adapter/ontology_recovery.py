@@ -78,6 +78,8 @@ def recover_ontology_ingestion(database, run_id, *, expected_snapshot=None):
     csv_columns = parent.get("csv_columns")
     if "csv_columns" in parent and (not isinstance(csv_columns, list) or reading != "local_embedded_text"):
         raise ValueError("Unsupported recorded CSV column selection or source-reading protocol")
+    if name.lower().endswith(".xlsx") and (csv_encoding is not None or csv_columns is not None):
+        raise ValueError("CSV options are incompatible with a recorded XLSX reading")
     version = parent.get("proposal_version", OCR_VERSION if reading == "local_ocr" else STRUCTURAL_VERSION)
     if (type(version) is not int or version not in RAW_PROPOSAL_VERSIONS
             or reading == "local_ocr" and version < OCR_VERSION):
@@ -106,7 +108,17 @@ def recover_ontology_ingestion(database, run_id, *, expected_snapshot=None):
                 raise ValueError("Original visual request cannot be reproduced")
             inputs = _source_bundle(data, name, root, visual_response=json.loads(visual_response), model=model)
         elif reading == "local_embedded_text":
-            inputs = _source_bundle(data, name, root, csv_encoding=csv_encoding, csv_columns=csv_columns)
+            if name.lower().endswith(".xlsx"):
+                # Only a request matching the receipt can select the old XLSX reading.
+                try:
+                    inputs = _source_bundle(data, name, root / "current")
+                    current = canonical_json(proposal_request(inputs, model=model, version=version))
+                except ValueError:
+                    current = None
+                if current != wire:
+                    inputs = _source_bundle(data, name, root / "legacy", _legacy_xlsx=True)
+            else:
+                inputs = _source_bundle(data, name, root, csv_encoding=csv_encoding, csv_columns=csv_columns)
             if csv_columns is not None:
                 source_width = json.loads((root / "source" / "extraction.json").read_bytes())["source_column_count"]
                 if type(parent.get("source_column_count")) is not int or source_width != parent["source_column_count"]:

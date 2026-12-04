@@ -96,6 +96,53 @@ def test_noncanonical_package_paths_shared_rich_text_and_cached_formula():
     assert json.loads(units[3]["text"])["cells"][3] == {"ref":"F4","type":"formula","value":"=1+1"}
 
 
+def test_spreadsheet_string_escapes_are_decoded_once_and_old_bundles_replay(tmp_path):
+    from sr_adapter.ontology_ingest import _source_bundle
+
+    book = Workbook()
+    book.active.append(["x", "x", "x"])
+    parts = parts_of(workbook_bytes(book))
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    rel = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+    links = ET.fromstring(parts["xl/_rels/workbook.xml.rels"])
+    ET.SubElement(links, rel + "Relationship", Id="rShared", Target="sharedStrings.xml",
+                  Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings")
+    parts["xl/_rels/workbook.xml.rels"] = ET.tostring(links)
+    parts["xl/sharedStrings.xml"] = (
+        f'<sst xmlns="{ns[1:-1]}"><si><r><t>before_x000D_after</t></r>'
+        '<r><t>_x005F_x0001_</t></r></si></sst>'
+    ).encode()
+    sheet = ET.fromstring(parts["xl/worksheets/sheet1.xml"])
+    a, b, c = sheet.findall(f".//{ns}c")
+    a.set("t", "s")
+    a.remove(a.find(ns + "is"))
+    ET.SubElement(a, ns + "v").text = "0"
+    b.find(f"{ns}is/{ns}t").text = "before_x000D_after"
+    c.find(f"{ns}is/{ns}t").text = "_xD83D__xDE00_"
+    parts["xl/worksheets/sheet1.xml"] = ET.tostring(sheet)
+    raw = zip_parts(parts)
+    cells = json.loads(read_source(raw, "escaped.xlsx")["units"][0]["text"])["cells"]
+    assert [cell["value"] for cell in cells] == ["before\rafter_x0001_", "before\rafter", "😀"]
+    inputs = _source_bundle(raw, "escaped.xlsx", tmp_path, _legacy_xlsx=True)
+    source = next(v for k, v in inputs.items() if k.endswith("/source.json"))
+    assert "_x005F_x0001_" in json.loads(source)["units"][0]["text"]
+
+
+def test_array_result_range_cannot_masquerade_as_authored_numeric_cells():
+    book = Workbook()
+    book.active.append(["=ROW(A1:A2)"])
+    book.active.append([0, 0])
+    parts = parts_of(workbook_bytes(book))
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    sheet = ET.fromstring(parts["xl/worksheets/sheet1.xml"])
+    formula = sheet.find(f".//{ns}f")
+    formula.set("t", "array")
+    formula.set("ref", "A1:A2")
+    parts["xl/worksheets/sheet1.xml"] = ET.tostring(sheet)
+    with pytest.raises(ValueError, match="multi-cell formula result ranges"):
+        read_source(zip_parts(parts), "array.xlsx")
+
+
 @pytest.mark.parametrize(("kind","error"), [("coordinates","coordinate"), ("string-index","index"), ("quantity","64 KiB"),
                                           ("formula-follower","authored formula")])
 def test_invalid_or_unsupported_row_has_no_partial_read(kind, error):

@@ -229,6 +229,20 @@ class OntologyTools(RelationEvidenceTools):
                 )
             result.update(tool=name, tool_contract_version=1, guidance=GUIDANCE)
             size = len(canonical_json(result))
+            if size > self.max_response_bytes and name == "inspect_ontology" and arguments["kind"] == "claim":
+                # Each qualifier is an exact span in a source record already
+                # returned by this claim. Keep all scopes and references.
+                compacted = False
+                for path in result["value"].get("paths", []):
+                    for step in path.get("qualified_steps", []):
+                        for qualifier in step["qualifiers"]:
+                            compacted |= qualifier.pop("exact", None) is not None
+                if compacted:
+                    result["value"]["path_qualifier_text"] = (
+                        "In source_records, select the record with each qualifier's node_id, then slice its field "
+                        "from start to end (half-open Unicode code-point offsets)."
+                    )
+                    size = len(canonical_json(result))
             if size > self.max_response_bytes:
                 return _failure(
                     "response_too_large",

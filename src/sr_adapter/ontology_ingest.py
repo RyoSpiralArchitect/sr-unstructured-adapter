@@ -148,7 +148,8 @@ def ontology_ingestion_status(database, run_id):
     return receipt
 
 
-def _source_bundle(data, source_name, root, *, visual_response=None, model=None, csv_encoding=None, csv_columns=None):
+def _source_bundle(data, source_name, root, *, visual_response=None, model=None, csv_encoding=None, csv_columns=None,
+                   _legacy_xlsx=False):
     """Source text parsing is local; no invented preliminary relation assertions."""
     if visual_response is None:
         vocabulary = NarrativeOntology.model_validate({"namespace": "urn:sr:source-reader:", "classes": {"Source": "Source"},
@@ -157,7 +158,8 @@ def _source_bundle(data, source_name, root, *, visual_response=None, model=None,
         empty = {"status": "completed", "model": "local-source-reader", "output": [{"type": "message", "role": "assistant",
             "content": [{"type": "output_text", "text": '{"assertions":[]}'}]}]}
         manifest, files = render_narrative(data=data, source_name=source_name, ontology=vocabulary,
-            model="local-source-reader", response=empty, csv_encoding=csv_encoding, csv_columns=csv_columns)
+            model="local-source-reader", response=empty, csv_encoding=csv_encoding, csv_columns=csv_columns,
+            _legacy_xlsx=_legacy_xlsx)
         save_narrative(root / "source", manifest, files)
         profile = "narrative"
     else:

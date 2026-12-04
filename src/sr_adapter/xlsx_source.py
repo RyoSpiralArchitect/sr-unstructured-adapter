@@ -19,6 +19,7 @@ _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _STRICT_S = "{http://purl.oclc.org/ooxml/spreadsheetml/main}"
 _WORKBOOK_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
 _COORDINATE = re.compile(r"([A-Z]{1,3})([1-9][0-9]{0,6})")
+_STRING_ESCAPE = re.compile(r"_x([0-9A-Fa-f]{4})_")
 _FORMAT_LITERALS = re.compile(r'"[^"]*"|\\.')
 _TIME_FIELDS = re.compile(r"am/pm|a/p|\[(?:hh?|mm?|ss?)\]|y+|m+|d+|h+|s+|\.0+")
 _CLOCK = r"(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\.[0-9]+)?)?"
@@ -44,14 +45,24 @@ def _index(raw, limit):
     return int(raw)
 
 
-def _rich_text(node):
+def _cell_text(text, legacy):
+    if legacy or "_x" not in text:
+        return text
+    # One pass preserves a literal token: _x005F_x000D_ becomes _x000D_.
+    decoded = _STRING_ESCAPE.sub(lambda m: chr(int(m[1], 16)), text)
+    if any("\ud800" <= char <= "\udfff" for char in decoded):
+        decoded = decoded.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le")
+    return decoded
+
+
+def _rich_text(node, legacy):
     # Retain text run order. Phonetic guides are annotations, not cell values.
     pieces = []
     for child in node:
         if child.tag == _S + "t":
-            pieces.append(child.text or "")
+            pieces.append(_cell_text(child.text or "", legacy))
         elif child.tag == _S + "r":
-            pieces.extend(t.text or "" for t in child.findall(_S + "t"))
+            pieces.extend(_cell_text(t.text or "", legacy) for t in child.findall(_S + "t"))
     return "".join(pieces)
 
 
@@ -145,16 +156,20 @@ def _number(value, fmt, epoch):
         raise ValueError("Invalid numeric or calendar value in XLSX cell") from exc
 
 
-def _value(cell, strings, styles, epoch):
+def _value(cell, strings, styles, epoch, legacy):
     formula = cell.find(_S + "f")
     if formula is not None:
+        if not legacy and formula.get("t") in ("array", "dataTable"):
+            ref = formula.get("ref", "")
+            if not ref or ref not in (cell.get("r"), f"{cell.get('r')}:{cell.get('r')}"):
+                raise ValueError("XLSX multi-cell formula result ranges are unsupported")
         if not formula.text:
             raise ValueError("XLSX formula cell has no authored formula text (shared followers and data tables are unsupported)")
         return {"type": "formula", "value": "=" + formula.text}
     kind = cell.get("t", "n")
     if kind == "inlineStr":
         inline = cell.find(_S + "is")
-        value = _rich_text(inline) if inline is not None else ""
+        value = _rich_text(inline, legacy) if inline is not None else ""
         return {"type": "string", "value": value} if value else None
     raw = cell.findtext(_S + "v")
     if raw is None or raw == "":
@@ -169,11 +184,11 @@ def _value(cell, strings, styles, epoch):
     if kind == "d":
         return _iso_cell(raw)
     if kind in ("e", "str"):
-        return {"type": "error" if kind == "e" else "string", "value": raw}
+        return {"type": "error" if kind == "e" else "string", "value": _cell_text(raw, legacy) if kind == "str" else raw}
     raise ValueError("Unsupported XLSX cell value type")
 
 
-def _worksheet(root, location, strings, styles, epoch, units):
+def _worksheet(root, location, strings, styles, epoch, units, legacy):
     sheet_data = root.find(_S + "sheetData")
     if sheet_data is None:
         raise ValueError("XLSX worksheet has no sheetData")
@@ -201,7 +216,7 @@ def _worksheet(root, location, strings, styles, epoch, units):
                 if not column < next_column <= 16384:
                     raise ValueError("XLSX cells must have unique increasing coordinates within columns A..XFD")
                 column = next_column
-            value = _value(cell, strings, styles, epoch)
+            value = _value(cell, strings, styles, epoch, legacy)
             if value is None:
                 continue
             # Shared strings and formats can be reused thousands of times in one row.
@@ -215,7 +230,7 @@ def _worksheet(root, location, strings, styles, epoch, units):
                       {**location, "row": number})
 
 
-def _read_workbook(data, units):
+def _read_workbook(data, units, legacy):
     parts = _zip_parts(data)
     links = _relationships(parts, allow_external_hyperlinks=True)
     names = [target for kind, target in links.get("", {}).values() if _is_relationship(kind, "officeDocument")]
@@ -238,7 +253,7 @@ def _read_workbook(data, units):
             if role == "styles":
                 styles = _styles(_part(parts[matches[0]], "styleSheet"))
             else:
-                strings = [_rich_text(si) for si in _part(parts[matches[0]], "sst").findall(_S + "si")]
+                strings = [_rich_text(si, legacy) for si in _part(parts[matches[0]], "sst").findall(_S + "si")]
     properties = workbook.find(_S + "workbookPr")
     epoch = MAC_EPOCH if properties is not None and properties.get("date1904") in ("1", "true") else WINDOWS_EPOCH
     sheet_list = workbook.findall(f"{_S}sheets/{_S}sheet")
@@ -262,14 +277,14 @@ def _read_workbook(data, units):
             raise ValueError("Unsupported XLSX sheet relationship")
         _worksheet(_part(parts[linked[1]], "worksheet"), {
             "kind": "xlsx", "sheet": index, "sheet_name": title, "sheet_state": state,
-        }, strings, styles, epoch, units)
+        }, strings, styles, epoch, units, legacy)
     units.warn("XLSX units are physical rows. Headers and merged values are not inferred. Formula text is not evaluated. "
                "Charts, drawings, comments, and print headers or footers are not extracted.")
 
 
-def read_xlsx(data, units):
+def read_xlsx(data, units, *, legacy=False):
     try:
-        _read_workbook(data, units)
+        _read_workbook(data, units, legacy)
     except ValueError as exc:
         if "PPTX" in str(exc):
             raise ValueError(str(exc).replace("PPTX", "XLSX")) from exc
