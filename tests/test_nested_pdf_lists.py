@@ -16,8 +16,17 @@ from sr_adapter.rule_passages import passages, pdf_enumerations
 from test_grounded_rules import lookup, quote, rule, units
 
 
-@pytest.mark.parametrize("draft_quote", ["", "このアの運用は現時点では案である。", "このアの運用は現時点では案で\nある。"])
-def test_nested_list_keeps_the_parent_and_intermediate_scopes_in_sqlite(tmp_path, draft_quote):
+@pytest.mark.parametrize("draft_quote, proposed_modality, repeated_draft", [
+    ("", "permitted", False),
+    ("このアの運用は現時点では案である。", "permitted", False),
+    ("このアの運用は現時点では案で\nある。", "permitted", False),
+    ("", "permitted", True),
+    ("", "required", True),
+    ("", "prohibited", True),
+])
+def test_nested_list_keeps_the_parent_and_intermediate_scopes_in_sqlite(
+    tmp_path, draft_quote, proposed_modality, repeated_draft,
+):
     pdf_path, db = tmp_path / "nested.pdf", tmp_path / "db"
     canvas = Canvas(str(pdf_path))
     pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3"))
@@ -28,7 +37,8 @@ def test_nested_list_keeps_the_parent_and_intermediate_scopes_in_sqlite(tmp_path
         "台帳を保管する。",
         "（１）以下の資料については、平日に限る。",
         "ア 青の資料。このアの運用は現時点では案で",
-        "ある。このイの運用は現在は案である。",
+        "ある。このイの運用は現在は案である。"
+        + ("このアの運用は現在は未承認である。" if repeated_draft else ""),
         "イ 白の資料。「このイの運用は現時点では案である」と誤記されている。",
         "（２）以下の資料については、休日に限る。",
         "ア 赤の資料",
@@ -52,7 +62,7 @@ def test_nested_list_keeps_the_parent_and_intermediate_scopes_in_sqlite(tmp_path
         return [
             # Inherited scope survives even when unquoted by the model. An item
             # explicitly stated to be a draft is outside the permission filter.
-            rule(action, *supplied, subjects=[a]),
+            rule(action, *supplied, subjects=[a]) | {"modality": proposed_modality},
             rule(action, subjects=[b]),
             rule(independent),
             rule(action, wrong_day, subjects=[a]),  # Sibling branch.
@@ -90,6 +100,7 @@ def test_nested_list_keeps_the_parent_and_intermediate_scopes_in_sqlite(tmp_path
     permitted = search_ontology(db, **scope, query="閲覧を許可する", modality="permitted")["hits"]
     hypothetical, = search_ontology(db, **scope, query="閲覧を許可する", modality="hypothetical")["hits"]
     assert {h["id"] for h in permitted} == {"s2-rule-2", "s2-rule-14"} and hypothetical["id"] == "s2-rule-1"
+    assert not search_ontology(db, **scope, query="閲覧を許可する", modality="prohibited")["hits"]
     drafted, = lookup(db, run, "青の資料")
     q, = drafted["value"]["grounded_rule"]["qualifiers"]
     assert q["kind"] == "status" and q["exact"] == "このアの運用は現時点では案で\nある。"
@@ -101,7 +112,7 @@ def test_nested_list_keeps_the_parent_and_intermediate_scopes_in_sqlite(tmp_path
     assert [x["reason"] for x in review["withheld_rules"][-2:]] == [
         "Draft statement explicitly names a different item", "Draft quotation is outside an asserted item sentence"]
     draft, = review["draft_scope_matches"]
-    assert draft["rule_id"] == hypothetical["id"] and draft["proposed_modality"] == "permitted"
+    assert draft["rule_id"] == hypothetical["id"] and draft["proposed_modality"] == proposed_modality
 
 
 def test_nested_group_uses_block_identity_and_keeps_ambiguous_branch_unresolved():
@@ -114,6 +125,58 @@ def test_nested_group_uses_block_identity_and_keeps_ambiguous_branch_unresolved(
     assert {parent: items for parent, (_, items) in groups.items()} == {
         "b1": ["b2"], "b2": [], "b5": ["b6"], "b6": ["b7"],
     }
+
+
+def test_missing_members_leave_their_introducing_statements_unresolved(tmp_path):
+    pdf_path, db = tmp_path / "missing-members.pdf", tmp_path / "db"
+    canvas = Canvas(str(pdf_path))
+    pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3"))
+    text = canvas.beginText(40, 760)
+    text.setFont("HeiseiMin-W3", 12)
+    for line in (
+        "第１条 以下の資料については、閲覧を許可する。",
+        "台帳を保管する。",
+        "（１）以下の資料については、平日に限る。",
+        "（２）以下の資料については、休日に限る。",
+        "ア 赤の資料",
+        "第２条 以下の資料については、館外搬出を許可する。",
+        "第３条 以下の資料については、複製を許可する。",
+        "次の資料については、廃棄を許可する。",
+        "申請書を保管する。",
+        "ア 青の資料",
+    ):
+        text.textLine(line)
+    canvas.drawText(text)
+    canvas.save()
+
+    def propose(record):
+        assert [(item["parent"], item["items"]) for item in record["enumerations"]] == [
+            ("b1", ["b2", "b3"]), ("b2", []), ("b3", ["b4"]), ("b5", []), ("b6", []),
+        ]
+        action = quote("b1", "閲覧を許可する")
+        return [
+            rule(action, subjects=[quote("b2", "以下の資料")]),
+            rule(quote("b2", "平日に限る")),
+            rule(quote("b5", "館外搬出を許可する")),
+            rule(action, subjects=[quote("b4", "赤の資料")]),
+            rule(action, subjects=[quote("b4", "ア")]),
+            rule(quote("b1", "台帳を保管する")),
+            rule(quote("b6", "複製を許可する")),
+            rule(quote("b6", "申請書を保管する")),
+            rule(quote("b6", "申請書を保管する"), {"kind": "condition", **quote("b6", "次の資料については")}),
+        ]
+
+    run = ingest_ontology_source(pdf_path, db, proposal_version=NESTED_ENUMERATION_VERSION,
+                                 execute=True, adapter_id="fixture", complete=lambda wire: units(wire, propose))
+    assert (run["status"], run["claim_count"], run["withheld_rule_count"]) == ("complete", 3, 6)
+    surviving, = lookup(db, run, "赤の資料")
+    assert surviving["value"]["grounded_rule"]["enumeration"]["path"] == ["b1", "b3", "b4"]
+    independent, = lookup(db, run, "台帳を保管する")
+    assert "scope" not in independent["value"]["grounded_rule"]
+    other_independent, = lookup(db, run, "申請書を保管する")
+    assert "scope" not in other_independent["value"]["grounded_rule"]
+    assert not lookup(db, run, "館外搬出を許可する")
+    assert not lookup(db, run, "複製を許可する")
 
 
 def test_ambiguous_child_hierarchies_keep_their_physical_members_for_validation():

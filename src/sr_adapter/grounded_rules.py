@@ -8,7 +8,10 @@ from pydantic import Field
 
 from .condition_logic import GuardProposal, LOGIC_VERSION, compile_logic, inspect_logic, logic_terms
 from .relation_semantics import ClaimModality, ClaimStatus, Name, Term, Text, _Model, resolve_text_selector
-from .rule_passages import numbered_pdf, passages, pdf_enumerations, pdf_layout_fold, pdf_layout_offsets, pdf_layout_quote
+from .rule_passages import (
+    numbered_pdf, passages, pdf_enumeration_candidates, pdf_enumerations, pdf_item_has_content,
+    pdf_layout_fold, pdf_layout_offsets, pdf_layout_quote,
+)
 
 
 RULE_VERSION = 9
@@ -188,12 +191,14 @@ def rule_context(context, *, legacy, enumerate_pdf=False, nested=False):
 
 def _list_paths(enumerations, parent):
     """Yield terminal paths in written order, skipping branches with unresolved children."""
-    if parent not in enumerations:
+    candidate = enumerations.get(parent)
+    if candidate is None:
         yield (parent,)
         return
-    for item in enumerations[parent][1]:
-        for following in _list_paths(enumerations, item):
-            yield (parent, *following)
+    if candidate.resolved:
+        for item in candidate.items:
+            for following in _list_paths(enumerations, item):
+                yield (parent, *following)
 
 
 def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout, legacy, enumerations, allow_line_space,
@@ -209,18 +214,12 @@ def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout, legacy, 
     enumeration = (enumerations or {}).get(parent_id)
     on_pdf = numbered_pdf(record, legacy=legacy)
     off_parent = {q.passage for _, q in refs if q.passage != parent_id}
-    chain = None
-    is_child = nested and any(parent_id in items for _, items in (enumerations or {}).values())
-    if not nested and enumerations is not None and on_pdf and off_parent and (
-        enumeration is None or len(off_parent) != 1 or not off_parent.issubset(enumeration[1])
-        or not any(q.passage in off_parent for q in rule.subjects)
-    ):
-        raise ValueError("Quotation outside target PDF block or single enumerated item")
-    if nested and on_pdf:
-        if (parent_id in unresolved_items or not off_parent.isdisjoint(unresolved_items)
-                or (enumeration is not None and enumeration[0] is None)):
+    chain = item_id = None
+    if enumerations is not None and nested:
+        if parent_id in unresolved_items or not off_parent.isdisjoint(unresolved_items):
             raise ValueError("PDF enumeration has unresolved scope")
-        if is_child and enumeration is None:
+        is_child = any(parent_id in candidate.items for candidate in enumerations.values())
+        if is_child and (enumeration is None or not enumeration.leads):
             raise ValueError("An enumerated item requires the outer introducing action")
         if off_parent:
             subjects = {q.passage for q in rule.subjects}
@@ -229,6 +228,13 @@ def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout, legacy, 
             if is_child or len(paths) != 1:
                 raise ValueError("Quotes must follow one full PDF enumeration path")
             chain, = paths
+            item_id = chain[-1]
+    elif enumerations is not None and off_parent:
+        if (enumeration is None or not enumeration.resolved or len(off_parent) != 1
+                or not off_parent.issubset(enumeration.items)):
+            raise ValueError("Quotation outside target PDF block or single enumerated item")
+        item_id, = off_parent
+    has_item_subject = False
     reading = record["text" if table == "evidence" else "label"]
     for role, quote in refs:
         passage = by_id.get(quote.passage)
@@ -249,22 +255,29 @@ def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout, legacy, 
                             "proposed_exact": quote.exact, "source_exact": original})
         scope = (enumerations or {}).get(passage.id) if nested else (enumeration if passage.id == parent_id else None)
         if scope is not None:
-            start, end = scope[0]
             span = resolve_text_selector(reading, selector)
-            lead_start, lead_end = passage.start + start, passage.start + end
-            in_lead = lead_start <= span["start"] < span["end"] <= lead_end
-            overlaps_lead = span["start"] < lead_end and lead_start < span["end"]
-            if (off_parent and not in_lead) or ((role == "target" or nested) and overlaps_lead and not off_parent):
+            start, end = span["start"] - passage.start, span["end"] - passage.start
+            if item_id is not None:
+                lead_start, lead_end = scope.leads[0]
+                compatible = lead_start <= start < end <= lead_end
+            else:
+                compatible = not any(start < lead_end and lead_start < end for lead_start, lead_end in scope.leads)
+            if not compatible:
                 raise ValueError("Enumerated rule requires its lead statement and one item")
+        elif role == "subject" and passage.id == item_id:
+            span = resolve_text_selector(reading, selector)
+            has_item_subject |= pdf_item_has_content(passage, span["start"], span["end"])
         key = (role, selector["exact"], selector["occurrence"])
         if key in seen:
             raise ValueError(f"{role}: duplicate quotation")
         seen.add(key)
         arguments.append({"role": NS + role, "value": {"kind": "source", "node_id": source_id, "selector": selector}})
+    if item_id is not None and not has_item_subject:
+        raise ValueError("Enumerated rule requires a quotation of the item's subject text")
     if chain is not None:
         for passage_id in chain[:-1]:
             passage = by_id[passage_id]
-            start, end = enumerations[passage_id][0]
+            start, end = enumerations[passage_id].leads[0]
             selector = passage.select_span(reading, start, end)
             arguments.append({"role": NS + "scope", "value": {"kind": "source", "node_id": source_id, "selector": selector}})
     return arguments, aligned, chain
@@ -312,13 +325,13 @@ def _item_modality(rule, item, reading, source_id, arguments):
                 raise ValueError("Draft statement explicitly names a different item")
             draft = selector["exact"]
     if draft is None:
-        own = [(start, end) for name, start, end in spans if marker == name]
-        if len(own) == 1:
-            start, end = own[0]
+        own = next(((start, end) for name, start, end in spans if marker == name), None)
+        if own is not None:
+            start, end = own
             draft = item.text[start:end]
             added = {"role": NS + "status", "value": {"kind": "source", "node_id": source_id,
                                                      "selector": item.select_span(reading, start, end)}}
-    if draft is not None and rule.modality in ("permitted", "required"):
+    if draft is not None and rule.modality in ("permitted", "required", "prohibited"):
         return "hypothetical", draft, added
     return rule.modality, None, added
 
@@ -341,7 +354,7 @@ def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enum
         blocks = passages(record, table, legacy=legacy)
         by_id = {p.id: p for p in blocks}
         unresolved_items = set()
-        enumerations = (pdf_enumerations(blocks, nested=nested, unresolved_items=unresolved_items)
+        enumerations = (pdf_enumeration_candidates(blocks, nested=nested, unresolved_items=unresolved_items if nested else None)
                         if enumerate_pdf and numbered_pdf(record) else None)
         claim_ids, rejected = [], 0
         for i, rule in enumerate(unit.rules):
