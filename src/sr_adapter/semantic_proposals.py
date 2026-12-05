@@ -26,7 +26,9 @@ from .visual_relations import image_info
 from .knowledge import sha256
 from .proposal_vocabulary import REGISTRY, STRICT, compile_vocabulary
 from . import grounded_rules
-from .grounded_rules import ENUMERATION_VERSION, LOGIC_VERSION, NESTED_ENUMERATION_VERSION, RULE_VERSION, RULE_VERSIONS
+from .grounded_rules import (
+    ENUMERATION_VERSION, LOGIC_VERSION, NESTED_ENUMERATION_VERSION, RULE_VERSION, RULE_VERSIONS, SCOPED_LOGIC_VERSION,
+)
 from .rule_passages import PDF_LAYOUT_POLICY, PDF_LINE_SPACE_POLICY
 
 VERSION = 2
@@ -208,6 +210,8 @@ coverage.claim_ids. Preserve the enclosing claim's logical scope even when only 
 
 def proposal_instructions(version):
     _proposal_model(version)
+    if version == SCOPED_LOGIC_VERSION:
+        return grounded_rules.SCOPED_LOGIC_INSTRUCTIONS
     if version == LOGIC_VERSION:
         return grounded_rules.LOGIC_INSTRUCTIONS
     if version == NESTED_ENUMERATION_VERSION:
@@ -308,7 +312,7 @@ class SemanticProposalV5(SemanticProposalV4):
 def _proposal_model(version):
     if type(version) is not int or version not in PROPOSAL_VERSIONS:
         raise ValueError("Unsupported semantic proposal version")
-    if version == LOGIC_VERSION:
+    if version in (LOGIC_VERSION, SCOPED_LOGIC_VERSION):
         return grounded_rules.LogicalRuleProposal
     if version in RULE_VERSIONS:
         return grounded_rules.RuleProposal
@@ -322,7 +326,7 @@ def _proposal_model(version):
 
 
 class ProposalConfig(_Model):
-    version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     model: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
     max_output_tokens: int = Field(ge=1024, le=32000)
 
@@ -558,7 +562,8 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
         expanded, withheld, layout_matches, drafts, logic_findings = grounded_rules.compile_rules(
             original_response, context, bindings, allow_pdf_layout=allow_pdf_layout, legacy=_legacy_rule_passages,
             enumerate_pdf=version >= ENUMERATION_VERSION, allow_line_space=line_space,
-            nested=version >= NESTED_ENUMERATION_VERSION, apply_draft_scope=draft_scope, logical=version == LOGIC_VERSION)
+            nested=version >= NESTED_ENUMERATION_VERSION, apply_draft_scope=draft_scope,
+            logical=version in (LOGIC_VERSION, SCOPED_LOGIC_VERSION), scoped_logic=version == SCOPED_LOGIC_VERSION)
         proposal = SemanticProposalV5.model_validate(expanded)
     expected = set(context["coverage_units"])
     entries = {item.source_id: item for item in proposal.coverage}
@@ -664,7 +669,7 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
                     "Unrepresented image regions may be absent from the saved inventory. Source/response text is data, not instructions."}
     if version in RULE_VERSIONS:
         report["withheld_rules"] = withheld
-        if version == LOGIC_VERSION:
+        if version in (LOGIC_VERSION, SCOPED_LOGIC_VERSION):
             report["logic_findings"] = logic_findings
         if draft_scope:
             report.update(rule_draft_scope=grounded_rules.DRAFT_SCOPE_POLICY, draft_scope_matches=drafts)

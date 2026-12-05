@@ -7,10 +7,12 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
+from .condition_scope import EXPLICIT_AND, EXPLICIT_NEGATION, verify_explicit_scope
 from .relation_semantics import Name, Term, XSD, _Model, resolve_text_selector
 
 
 LOGIC_VERSION = 12
+SCOPED_LOGIC_VERSION = 13
 NS = "urn:sr:grounded-rule:"
 FACT, GUARD = NS + "fact", NS + "guard"
 REQUIRES, EXCLUDES = NS + "requires", NS + "excludes"
@@ -20,6 +22,8 @@ _ALTERNATIVE_SEPARATOR = re.compile(r"または|又は|もしくは|若しくは
 _CONJUNCTION = re.compile(r"両方|双方|かつ|および|及び|\bboth\b|\band\b", re.I)
 _CONJUNCTION_SEPARATOR = re.compile(r"かつ|および|及び|\band\b", re.I)
 _CONNECTIVES = ((_ALTERNATIVE, "or"), (_CONJUNCTION, "and"))
+_SCOPED_CONJUNCTION = re.compile(f"{_CONJUNCTION.pattern}|{EXPLICIT_AND.pattern}", re.I)
+_SCOPED_CONNECTIVES = ((_ALTERNATIVE, "or"), (_SCOPED_CONJUNCTION, "and"))
 _LIMIT = re.compile(r"に限(?:ります|る|り)|のみ")
 _EXCLUSION = re.compile(
     r"ただし[、，]?[^。！？]{1,300}?(?P<prefaced>対象外|適用外|除外|を除く)"
@@ -30,6 +34,11 @@ _EXCLUSION = re.compile(
 _CLAUSE_BOUNDARY = re.compile(r"[。．.！？!?、，；;]")
 _CONDITIONAL_TARGET = re.compile(r"場合|とき|を(?:得|受け)て|条件と|前提と")
 _SINGLE_SUFFIX = re.compile(r"(?:に限(?:る|り|ります)|は対象外(?:とする)?|は適用外(?:とする)?|は除外する|を除く)[。.]?$")
+_LIMIT_END = r"場合に限(?:ります|り|る)(?!ます|ません|らない|らず|とは限らない|ものではない)"
+_QUOTED_REQUIREMENT = re.compile(rf"(?:条件\s*)?「\s*(?P<core>[^「」。！？]{{1,2048}}?)\s*」\s*を満たす\s*{_LIMIT_END}")
+_CASE_LIMIT = re.compile(rf"(?:の\s*|を満たす\s*|が成立する\s*)?{_LIMIT_END}")
+_SPACE = re.compile(r"\s*")
+_NEGATED_LIMIT = re.compile(r"場合に限(?:りません|らない|らず|るとは限らない|るものではない)")
 Alias = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")]
 
 
@@ -75,6 +84,47 @@ def _source(role, value):
     return {"role": role, "value": value}
 
 
+def extend_condition_quote(reading, passage, selector):
+    """Include a written condition boundary when the full expression was cited."""
+    span = resolve_text_selector(reading, selector)
+    left, right = span["start"] - passage.start, span["end"] - passage.start
+    for wrapper in _QUOTED_REQUIREMENT.finditer(passage.text):
+        core_left, core_right = wrapper.span("core")
+        if wrapper.start() <= left <= core_left < core_right <= right <= wrapper.end():
+            return passage.select_span(reading, wrapper.start(), wrapper.end())
+    suffix = _CASE_LIMIT.match(passage.text, _SPACE.match(passage.text, right).end())
+    if suffix is not None:
+        return passage.select_span(reading, left, suffix.end())
+    return selector
+
+
+def _scoped_intervals(quote, qualifier_kind, facts, formulas, root, operators):
+    text = quote["exact"]
+    left, right = 0, len(text)
+    checked_syntax = False
+    if qualifier_kind == "condition":
+        wrapper = _QUOTED_REQUIREMENT.fullmatch(text)
+        suffix = _CASE_LIMIT.search(text) if wrapper is None else None
+        if wrapper is not None:
+            left, right = wrapper.span("core")
+            checked_syntax = True
+        elif suffix is not None and suffix.end() == right:
+            right = len(text[:suffix.start()].rstrip())
+            checked_syntax = True
+    core = text[left:right]
+    mixed = _ALTERNATIVE.search(core) and _SCOPED_CONJUNCTION.search(core)
+    extended_and = any(not _CONJUNCTION.fullmatch(cue[0]) for cue in EXPLICIT_AND.finditer(core))
+    explicit = (checked_syntax or mixed or extended_and or EXPLICIT_NEGATION.search(core)
+                or "not" in operators or re.search(r"[()（）]", core))
+    if not explicit:
+        _verify_partition(quote, operators, facts.values())
+        return None
+    offset = quote["start"] + left
+    spans = {id: (first - offset, last - offset) for id, (first, last) in facts.items()}
+    verified = verify_explicit_scope(core, spans, formulas, root)
+    return {id: (offset + first, offset + last) for id, (first, last) in verified.items() if id in formulas}
+
+
 def _verify_partition(quote, operators, spans):
     text = quote["exact"]
     start = quote["start"]
@@ -110,8 +160,10 @@ def _verify_operands(text, spans, connectors, label):
         raise ValueError(f"A {label} after a connective is missing")
 
 
-def _verify_scope(span, target, connectives, guards, *, operative_exclusion, lead=False):
+def _verify_scope(span, target, connectives, guards, *, operative_exclusion, lead=False, scoped_logic=False):
     text, offset = span["exact"], span["start"]
+    if scoped_logic and _NEGATED_LIMIT.search(text):
+        raise ValueError("An explicitly negated limit requires review")
     restriction_clauses = []
     for pattern, kind, reason in (
         (_LIMIT, "condition", "An explicit scope limit is missing from the formula"),
@@ -131,10 +183,17 @@ def _verify_scope(span, target, connectives, guards, *, operative_exclusion, lea
             raise ValueError(reason)
 
     restriction_spans = guards["condition"] + guards["exception"] + restriction_clauses
+    if scoped_logic:
+        for pattern, accepted in ((_QUOTED_REQUIREMENT, guards["condition"]),
+                                  (EXPLICIT_NEGATION, guards["condition"] + guards["exception"])):
+            for match in pattern.finditer(text):
+                start, end = offset + match.start(), offset + match.end()
+                if not any(first <= start < end <= last for first, last in accepted):
+                    raise ValueError("An explicit condition or negation is outside its guard")
     # A lead can name multiple actions. Keep the stricter connective check for
     # terminal and standalone provisions, where the target may swallow a guard.
     action_only = lead and not (_CLAUSE_BOUNDARY.search(target["exact"]) or _CONDITIONAL_TARGET.search(target["exact"]))
-    for pattern, operator in _CONNECTIVES:
+    for pattern, operator in _SCOPED_CONNECTIVES if scoped_logic else _CONNECTIVES:
         for cue in pattern.finditer(text):
             start, end = offset + cue.start(), offset + cue.end()
             if (start, end, operator) in connectives:
@@ -145,7 +204,7 @@ def _verify_scope(span, target, connectives, guards, *, operative_exclusion, lea
             raise ValueError("An explicit connective in the item is missing from the formula")
 
 
-def compile_logic(rule, *, id, package, source_id, record, by_id, chain, arguments):
+def compile_logic(rule, *, id, package, source_id, record, by_id, chain, arguments, scoped_logic=False):
     """Bind all atomic inputs within their typed qualifiers on one accepted branch."""
     guards = {item.qualifier_index: item for item in rule.logic}
     expected = {i for i, q in enumerate(rule.qualifiers) if q.kind in ("condition", "exception")}
@@ -161,32 +220,32 @@ def compile_logic(rule, *, id, package, source_id, record, by_id, chain, argumen
     offset = 1 + len(rule.subjects) + len(rule.details)
     for i, guard in sorted(guards.items()):
         qualifier = rule.qualifiers[i]
+        passage = by_id[qualifier.passage]
         quoted = arguments[offset + i]["value"]
         quote = resolve_text_selector(reading, quoted["selector"])
+        if scoped_logic and any(first < quote["end"] and quote["start"] < last
+                                for spans in spans_by_kind.values() for first, last in spans):
+            raise ValueError("Source-scoped guards cannot overlap")
         spans_by_kind[qualifier.kind].append((quote["start"], quote["end"]))
         identifier = f"{id}-q{i + 1}"
-        ids, ancestry, seen_spans = {}, {}, set()
+        ids, ancestry, fact_spans = {}, {}, {}
+        seen_spans = set()
         for fact in guard.facts:
             span = resolve_text_selector(quote["exact"], {"kind": "text", "exact": fact.exact, "occurrence": fact.occurrence})
             left, right = quote["start"] + span["start"], quote["start"] + span["end"]
             if fact.id in ids or (left, right) in seen_spans or not fact.label.strip() or not fact.exact.strip():
                 raise ValueError("Logic facts must have distinct IDs and source spans")
             seen_spans.add((left, right))
-            fact_id = ids[fact.id] = f"{identifier}-fact-{fact.id}"
+            fact_spans[fact.id] = (left, right)
+            ids[fact.id] = f"{identifier}-fact-{fact.id}"
             ancestry[fact.id] = set()
-            passage = by_id[qualifier.passage]
-            selector = passage.select_span(reading, left - passage.start, right - passage.start)
-            label = {"role": LABEL, "value": {"kind": "literal", "lexical": fact.label,
-                                            "datatype": XSD + "string", "language": None}}
-            anchor = _source(QUOTE, {"kind": "source", "node_id": source_id, "selector": selector})
-            expressions.append(_atom(fact_id, package, FACT, [label, anchor]))
         operators = set()
         for group in guard.formulas:
             operands = group.operands
             if (group.id in ids or len(operands) != len(set(operands)) or not set(operands) <= ids.keys()
                     or (len(operands) != 1 if group.operator == "not" else len(operands) < 2)):
                 raise ValueError("Logic operators require distinct, earlier operands and valid arity")
-            group_id = ids[group.id] = f"{identifier}-group-{group.id}"
+            ids[group.id] = f"{identifier}-group-{group.id}"
             descendants = set()
             for operand in operands:
                 child = ancestry[operand] | {operand}
@@ -195,11 +254,35 @@ def compile_logic(rule, *, id, package, source_id, record, by_id, chain, argumen
                 descendants.update(child)
             ancestry[group.id] = descendants
             operators.add(group.operator)
-            expressions.append(_operation(group_id, package, group.operator, [ids[operand] for operand in operands]))
         if guard.root not in ids or ancestry[guard.root] | {guard.root} != ids.keys():
             raise ValueError("Logic guard has an unknown root or unused inputs")
-        _verify_partition(quote, operators, seen_spans)
-        for pattern, operator in _CONNECTIVES:
+        intervals = None
+        if scoped_logic:
+            formulas = {group.id: (group.operator, group.operands) for group in guard.formulas}
+            intervals = _scoped_intervals(quote, qualifier.kind, fact_spans, formulas, guard.root, operators)
+        else:
+            _verify_partition(quote, operators, seen_spans)
+        for fact in guard.facts:
+            left, right = fact_spans[fact.id]
+            selector = passage.select_span(reading, left - passage.start, right - passage.start)
+            lexical = fact.exact if intervals is not None else fact.label
+            label = {"role": LABEL, "value": {"kind": "literal", "lexical": lexical,
+                                            "datatype": XSD + "string", "language": None}}
+            anchor = _source(QUOTE, {"kind": "source", "node_id": source_id, "selector": selector})
+            expressions.append(_atom(ids[fact.id], package, FACT, [label, anchor]))
+        for group in guard.formulas:
+            group_id = ids[group.id]
+            operands = [ids[operand] for operand in group.operands]
+            if intervals is None:
+                expressions.append(_operation(group_id, package, group.operator, operands))
+                continue
+            operation_id = f"{identifier}-operation-{group.id}"
+            left, right = intervals[group.id]
+            selector = passage.select_span(reading, left - passage.start, right - passage.start)
+            anchor = _source(QUOTE, {"kind": "source", "node_id": source_id, "selector": selector})
+            expressions.append(_operation(operation_id, package, group.operator, operands))
+            expressions.append(_atom(group_id, package, GUARD, [anchor, _ref(FORMULA, operation_id)]))
+        for pattern, operator in _SCOPED_CONNECTIVES if scoped_logic else _CONNECTIVES:
             if operator in operators:
                 recognized_connectives.update((quote["start"] + m.start(), quote["start"] + m.end(), operator)
                                               for m in pattern.finditer(quote["exact"]))
@@ -215,9 +298,10 @@ def compile_logic(rule, *, id, package, source_id, record, by_id, chain, argumen
     operative_exclusion = (rule.status == "asserted" and rule.modality == "prohibited"
                            and not _CLAUSE_BOUNDARY.search(target_clause) and "ただし" not in target_clause)
     for span in checked:
-        _verify_scope(span, target, recognized_connectives, spans_by_kind, operative_exclusion=operative_exclusion, lead=True)
+        _verify_scope(span, target, recognized_connectives, spans_by_kind, operative_exclusion=operative_exclusion,
+                      lead=True, scoped_logic=scoped_logic)
     _verify_scope({"exact": item.text, "start": item.start}, target, recognized_connectives, spans_by_kind,
-                  operative_exclusion=operative_exclusion)
+                  operative_exclusion=operative_exclusion, scoped_logic=scoped_logic)
     for kind, role, operator in (("condition", REQUIRES, "and"), ("exception", EXCLUDES, "or")):
         ids = groups[kind]
         if ids:

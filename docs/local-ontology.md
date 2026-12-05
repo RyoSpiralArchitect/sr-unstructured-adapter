@@ -294,8 +294,10 @@ statements at each level. Search can find the claim by its inherited limit
 or its leaf-specific exception. [Nested-list comparison](validation/nested-pdf-lists-2026-12-04.md)
 
 With `--proposal-version 12`, numbered PDF claims can carry an evaluable
-formula under `grounded_rule.condition_logic`. Inspect the claim for each fact's
-ID, label and original quote. Submit a JSON object from those IDs to `true`,
+formula under `grounded_rule.condition_logic`. Opt in to `--proposal-version 13`
+for source-verified parentheses and negation. A condition with ambiguous scope
+returns `unavailable`. Inspect the claim for each fact's ID, label and original
+quote. Submit a JSON object from those IDs to `true`,
 `false` or `null`. An omitted ID is unknown. Use the same pinned claim and
 snapshot that supplied the IDs.
 

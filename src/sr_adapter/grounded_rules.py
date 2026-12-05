@@ -6,7 +6,9 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
-from .condition_logic import GuardProposal, LOGIC_VERSION, compile_logic, inspect_logic, logic_terms
+from .condition_logic import (
+    LOGIC_VERSION, SCOPED_LOGIC_VERSION, GuardProposal, compile_logic, extend_condition_quote, inspect_logic, logic_terms,
+)
 from .relation_semantics import ClaimModality, ClaimStatus, Name, Term, Text, _Model, resolve_text_selector
 from .rule_passages import (
     numbered_pdf, passages, pdf_enumeration_candidates, pdf_enumerations, pdf_item_has_content,
@@ -17,13 +19,14 @@ from .rule_passages import (
 RULE_VERSION = 9
 ENUMERATION_VERSION = 10
 NESTED_ENUMERATION_VERSION = 11
-RULE_VERSIONS = (RULE_VERSION, ENUMERATION_VERSION, NESTED_ENUMERATION_VERSION, LOGIC_VERSION)
+RULE_VERSIONS = (RULE_VERSION, ENUMERATION_VERSION, NESTED_ENUMERATION_VERSION, LOGIC_VERSION, SCOPED_LOGIC_VERSION)
 RULE_AUTHOR = "semantic-proposal/9.2 model:"
 LEGACY_RULE_AUTHOR = "semantic-proposal/9 model:"
 ENUMERATION_AUTHOR = "semantic-proposal/10 model:"
 NESTED_ENUMERATION_AUTHOR = "semantic-proposal/11 model:"
 LOGIC_AUTHOR = "semantic-proposal/12 model:"
-RULE_AUTHORS = (LEGACY_RULE_AUTHOR, RULE_AUTHOR, ENUMERATION_AUTHOR, NESTED_ENUMERATION_AUTHOR, LOGIC_AUTHOR)
+SCOPED_LOGIC_AUTHOR = "semantic-proposal/13 model:"
+RULE_AUTHORS = (LEGACY_RULE_AUTHOR, RULE_AUTHOR, ENUMERATION_AUTHOR, NESTED_ENUMERATION_AUTHOR, LOGIC_AUTHOR, SCOPED_LOGIC_AUTHOR)
 DRAFT_SCOPE_POLICY = "explicit_item_draft_v1"
 _DRAFT_TEXT = r"この(?P<item>[ア-ン])の運用は(?:現時点では|現在は)?(?:案|草案|未承認)(?:である|です)"
 _ITEM_DRAFT = re.compile(rf"(?:ただし、)?{_DRAFT_TEXT}[.。]?")
@@ -109,6 +112,14 @@ the positive case that triggers exclusion. The adapter requires all condition gu
 when any exception guard is true. Do not treat an exception as a prohibition. Do not generalize from this
 rule into other listed items. Use logic=null when the wording is ambiguous or there is no guard to evaluate.
 For other source formats use logic=null.
+"""
+
+SCOPED_LOGIC_INSTRUCTIONS = LOGIC_INSTRUCTIONS + """
+For explicitly scoped conditions, preserve each parenthesized group as written and keep operand order.
+Express a negated group or operand using a separate NOT node over the positive wording. Quote complete positive
+operands, without parentheses, connectives, or negation cues. For a clause of the form 条件「…」を満たす場合に限り,
+quote the entire condition including that wrapper. Keep the operative action outside the condition quote.
+When AND and OR are mixed at the same written level, or negation scope is unclear, give logic=null.
 """
 
 
@@ -202,7 +213,7 @@ def _list_paths(enumerations, parent):
 
 
 def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout, legacy, enumerations, allow_line_space,
-               nested=False, unresolved_items=()):
+               nested=False, unresolved_items=(), scoped_logic=False):
     refs = [("target", rule.target)]
     refs.extend(("subject", q) for q in rule.subjects)
     refs.extend(("detail", q) for q in rule.details)
@@ -253,6 +264,8 @@ def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout, legacy, 
             selector = passage.select(reading, original, 0 if legacy else occurrence)
             aligned.append({"position": len(arguments), "role": role, "passage": passage.id,
                             "proposed_exact": quote.exact, "source_exact": original})
+        if scoped_logic and on_pdf and role == "condition":
+            selector = extend_condition_quote(reading, passage, selector)
         scope = (enumerations or {}).get(passage.id) if nested else (enumeration if passage.id == parent_id else None)
         if scope is not None:
             span = resolve_text_selector(reading, selector)
@@ -337,7 +350,7 @@ def _item_modality(rule, item, reading, source_id, arguments):
 
 
 def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enumerate_pdf=False, allow_line_space=False,
-                  nested=False, apply_draft_scope=False, logical=False):
+                  nested=False, apply_draft_scope=False, logical=False, scoped_logic=False):
     """Return an ordinary typed overlay proposal. Retain failed rule indices in review, never strip a guard."""
     units = [u.source_id for u in proposal.units]
     if len(set(units)) != len(units) or set(units) != set(context["coverage_units"]):
@@ -361,7 +374,7 @@ def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enum
             key = f"{alias}-rule-{i + 1}"
             try:
                 args, aligned, chain = _arguments(rule, record, table, by_id, alias, allow_pdf_layout, legacy, enumerations,
-                                                  allow_line_space, nested, unresolved_items)
+                                                  allow_line_space, nested, unresolved_items, scoped_logic)
                 modality, draft, extra_status = (
                     _item_modality(rule, by_id[chain[-1]], record["text"], alias, args) if apply_draft_scope and chain
                     else (rule.modality, None, None)
@@ -382,7 +395,8 @@ def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enum
                     if not numbered_pdf(record):
                         raise ValueError("Logic requires an original numbered PDF reading")
                     children, linked = compile_logic(rule, id=key, package=packages[alias], source_id=alias,
-                                                     record=record, by_id=by_id, chain=chain, arguments=args)
+                                                     record=record, by_id=by_id, chain=chain, arguments=args,
+                                                     scoped_logic=scoped_logic)
                     if len(expressions) - len(claims) + len(children) > 5000 - rule_count:
                         raise ValueError("Logic exceeds the expression limit")
                     expressions.extend(children)
@@ -457,14 +471,14 @@ def inspect_rule(value):
         item = next((q for q in result["subjects"] if q["passage"] != parent), None)
         if item is not None and numbered_pdf(record):
             result["enumeration"] = {"parent_passage": parent, "item_passage": item["passage"]}
-    if result.get("scope") and value["author"].startswith((NESTED_ENUMERATION_AUTHOR, LOGIC_AUTHOR)):
+    if result.get("scope") and value["author"].startswith((NESTED_ENUMERATION_AUTHOR, LOGIC_AUTHOR, SCOPED_LOGIC_AUTHOR)):
         leads = sorted(result["scope"], key=lambda q: q["source_span"]["start"])
         lead_ids = [q["passage"] for q in leads]
         item_ids = {q["passage"] for q in result["subjects"] if q["passage"] not in lead_ids}
         if lead_ids[0] == result["target"]["passage"] and len(item_ids) == 1:
             item, = item_ids
             result["enumeration"] = {"parent_passage": lead_ids[0], "item_passage": item, "path": [*lead_ids, item]}
-    if value["author"].startswith(LOGIC_AUTHOR):
+    if value["author"].startswith((LOGIC_AUTHOR, SCOPED_LOGIC_AUTHOR)):
         logic = inspect_logic(expr, value, {node})
         if logic is not None:
             result["condition_logic"] = logic
