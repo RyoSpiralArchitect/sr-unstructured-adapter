@@ -161,15 +161,19 @@ page. The model selects one terminal item and the root action. The compiler
 verifies each intervening link from written block order and adds the complete
 introducing statements as source-valued scope arguments. A separate action
 outside the introducing sentence can still form its own claim. Number
-labels repeated under different ancestors remain distinct.
+labels repeated under different ancestors remain distinct. An introducing
+statement with no detected children has unresolved scope.
 
 When a complete source sentence names its own terminal item as a draft or
-unapproved, v11 keeps that source span and stores a proposed permission or
-requirement as hypothetical. The review preserves the model's original modality
-and its supporting quote. Layout-only gaps can be folded while identifying the
-sentence, and the citation keeps the original text. Quoted or parenthetical
-mentions do not trigger this rule. The stored conditions and exact wording retain conjunctions and alternatives
-for reading. They remain text-backed arguments of a single atomic expression.
+unapproved, v11 keeps that source span and stores a proposed permission,
+requirement or prohibition as hypothetical. If the item repeats that status
+and the model omits the quote, the compiler cites the first supporting sentence.
+The review preserves the model's original modality and its supporting quote.
+Layout-only gaps can be folded while identifying the sentence, and the citation
+keeps the original text. Quoted or parenthetical mentions do not trigger this
+rule. The stored conditions and exact wording retain conjunctions and
+alternatives for reading. They remain text-backed arguments of a single atomic
+expression.
 [Nested-list experiment](validation/nested-pdf-lists-2026-12-04.md)
 
 Inspect `request.json` and the archived input. To execute, use a **new** directory

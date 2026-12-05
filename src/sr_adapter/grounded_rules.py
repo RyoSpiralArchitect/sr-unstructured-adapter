@@ -276,13 +276,13 @@ def _item_modality(rule, item, reading, source_id, arguments):
                 raise ValueError("Draft statement explicitly names a different item")
             draft = selector["exact"]
     if draft is None:
-        own = [(start, end) for name, start, end in spans if marker == name]
-        if len(own) == 1:
-            start, end = own[0]
+        own = next(((start, end) for name, start, end in spans if marker == name), None)
+        if own is not None:
+            start, end = own
             draft = item.text[start:end]
             added = {"role": NS + "status", "value": {"kind": "source", "node_id": source_id,
                                                      "selector": item.select_span(reading, start, end)}}
-    if draft is not None and rule.modality in ("permitted", "required"):
+    if draft is not None and rule.modality in ("permitted", "required", "prohibited"):
         return "hypothetical", draft, added
     return rule.modality, None, added
 

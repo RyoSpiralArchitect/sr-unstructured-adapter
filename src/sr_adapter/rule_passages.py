@@ -214,6 +214,8 @@ def pdf_enumerations(blocks, *, nested=False, unresolved_items=None):
             continue
         marker = _MARKER_V2.match(block.text) if markers else None
         leads = _lead_statements(block, marker)
+        if nested and leads:
+            groups[block.id] = {"leads": leads, "items": []}
         nested_child = False
         if nested and marker is not None:
             if marker.lastgroup == "section":
