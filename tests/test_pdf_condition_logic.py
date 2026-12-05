@@ -159,3 +159,84 @@ def test_pdf_logic_requires_every_conjunct_and_exclusion_in_a_standalone_provisi
     assert [f["reason"] for f in review["logic_findings"]] == [
         "A conjunct after a connective is missing", "An explicit item or provision exclusion is missing from the formula",
     ]
+
+
+def test_pdf_logic_checks_cues_on_the_selected_path_and_in_standalone_rules(tmp_path):
+    path, db = tmp_path / "policy.pdf", tmp_path / "policy.sqlite"
+    pdf = Canvas(str(path))
+    pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3"))
+    lines = pdf.beginText(40, 760)
+    lines.setFont("HeiseiMin-W3", 12)
+    for line in (
+        "第１条 以下の記録については、甲または乙の確認を得て監査期間に限り閲覧および複写を許可する。",
+        "別の記録は週末のみ保存する。",
+        "（１）以下の記録については、平日かつ開館中に限るが、返却待ちは対象外。",
+        "ア 承認済みの記録。利用は予約済みに限る。凍結中は対象外。",
+        "イ 研究中または展示中の記録。",
+        "第２条 監査期間に限り閲覧を許可する。凍結中は適用外。",
+        "第３条 平日に限り申請書は公開の対象外です。",
+        "第４条 平日に限り申請書は公開の対象外です。凍結中は適用外。",
+    ):
+        lines.textLine(line)
+    pdf.drawText(lines)
+    pdf.save()
+
+    def propose(_):
+        requirements = [
+            (stated("condition", "b1", "甲または乙の確認"), ("甲", "乙"), "or"),
+            (stated("condition", "b1", "監査期間に限り"), ("監査期間",), None),
+            (stated("condition", "b2", "平日かつ開館中に限る"), ("平日", "開館中"), "and"),
+            (stated("exception", "b2", "返却待ちは対象外"), ("返却待ち",), None),
+            (stated("condition", "b3", "予約済みに限る"), ("予約済み",), None),
+            (stated("exception", "b3", "凍結中は対象外"), ("凍結中",), None),
+        ]
+
+        def proposal(target, qualifiers, subjects=()):
+            return dict(rule(target, *(q for q, _, _ in qualifiers), subjects=subjects),
+                        logic=[guard(i, *facts, operator=operator) for i, (_, facts, operator) in enumerate(qualifiers)])
+
+        target = quote("b1", "閲覧および複写を許可する")
+        subject = [quote("b3", "承認済みの記録")]
+        standalone = [(stated("condition", "b5", "監査期間に限り"), ("監査期間",), None)]
+        complete = proposal(target, requirements, subject)
+        omissions = [proposal(target, requirements[:i] + requirements[i + 1:], subject) for i in (0, 1, 3, 4, 5)]
+        broad = quote("b1", "甲または乙の確認を得て監査期間に限り閲覧および複写を許可する")
+        prohibition = [
+            dict(proposal(quote(block, action), [(stated("condition", block, "平日に限り"), ("平日",), None)]),
+                 modality="prohibited")
+            for block, action in (("b6", "公開の対象外です"), ("b7", "公開の対象外です。凍結中は適用外"))
+        ]
+        return [complete, *omissions, proposal(broad, requirements[1:], subject),
+                proposal(quote("b5", "閲覧を許可する"), standalone), *prohibition]
+
+    run = ingest_ontology_source(path, db, proposal_version=LOGIC_VERSION,
+                                 execute=True, complete=lambda wire: units(wire, propose), adapter_id="fixture")
+    hits = lookup(db, run, "")
+    assert len(hits) == 10
+    for hit in hits:
+        ref = hit["reference"].copy()
+        del ref["kind"]
+        logic = hit["value"]["grounded_rule"].get("condition_logic")
+        expected_facts = {"s2-rule-1": 8, "s2-rule-9": 1}.get(ref["id"])
+        if expected_facts is None:
+            assert logic is None
+            assert evaluate_ontology_claim(db, **ref, facts={})["applicability"] == "unavailable"
+            continue
+        facts = {node["id"]: node["label"] not in ("返却待ち", "凍結中") for node in logic["nodes"]
+                 if node["operator"] == "fact"}
+        assert len(facts) == expected_facts
+        assert evaluate_ontology_claim(db, **ref, facts=facts)["applicability"] == "applies"
+    with closing(sqlite3.connect(db)) as connection:
+        review = json.loads(connection.execute(
+            "SELECT data FROM sro_files WHERE archive_id=? AND path='review.json'", (run["archive_id"],)
+        ).fetchone()[0])
+    assert [f["reason"] for f in review["logic_findings"]] == [
+        "An explicit connective in the item is missing from the formula",
+        "An explicit scope limit is missing from the formula",
+        "An explicit item or provision exclusion is missing from the formula",
+        "An explicit scope limit is missing from the formula",
+        "An explicit item or provision exclusion is missing from the formula",
+        "An explicit connective in the item is missing from the formula",
+        "An explicit item or provision exclusion is missing from the formula",
+        "An explicit item or provision exclusion is missing from the formula",
+    ]

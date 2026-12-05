@@ -19,9 +19,16 @@ _ALTERNATIVE = re.compile(r"または|又は|もしくは|若しくは|あるい
 _ALTERNATIVE_SEPARATOR = re.compile(r"または|又は|もしくは|若しくは|あるいは|\bor\b", re.I)
 _CONJUNCTION = re.compile(r"両方|双方|かつ|および|及び|\bboth\b|\band\b", re.I)
 _CONJUNCTION_SEPARATOR = re.compile(r"かつ|および|及び|\band\b", re.I)
-_LIMIT = re.compile(r"に限(?:る|り|ります)|のみ")
-_EXCLUSION = re.compile(r"ただし、?[^。]{1,300}?(?P<cue>対象外|適用外|除外|を除く)")
-_SINGLE_SUFFIX = re.compile(r"(?:に限る|に限ります|は対象外(?:とする)?|は適用外(?:とする)?|は除外する|を除く)[。.]?$")
+_CONNECTIVES = ((_ALTERNATIVE, "or"), (_CONJUNCTION, "and"))
+_LIMIT = re.compile(r"に限(?:ります|る|り)|のみ")
+_EXCLUSION = re.compile(
+    r"ただし[、，]?[^。！？]{1,300}?(?P<prefaced>(?:対象外|適用外|除外)(?!の)|を除く)"
+    r"|(?P<bare>(?:対象外|適用外)(?=(?:とする|とします|とし|となる|になる|である|です|だ)?\s*(?:[。．.！？!?、，]|$))"
+    r"|除外(?=(?:する|します|される|されます)\s*(?:[。．.！？!?、，]|$))"
+    r"|を除く(?=(?:ものとする)?\s*(?:[。．.！？!?、，]|$)))"
+)
+_CLAUSE_BOUNDARY = re.compile(r"[。．.！？!?、，；;]")
+_SINGLE_SUFFIX = re.compile(r"(?:に限(?:る|り|ります)|は対象外(?:とする)?|は適用外(?:とする)?|は除外する|を除く)[。.]?$")
 Alias = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")]
 
 
@@ -102,6 +109,38 @@ def _verify_operands(text, spans, connectors, label):
         raise ValueError(f"A {label} after a connective is missing")
 
 
+def _verify_scope(span, target, connectives, guards, *, operative_exclusion):
+    text, offset = span["exact"], span["start"]
+    restriction_clauses = []
+    for pattern, kind, reason in (
+        (_LIMIT, "condition", "An explicit scope limit is missing from the formula"),
+        (_EXCLUSION, "exception", "An explicit item or provision exclusion is missing from the formula"),
+    ):
+        for cue in pattern.finditer(text):
+            left, right = cue.span(cue.lastgroup or 0)
+            start, end = offset + left, offset + right
+            if any(first <= start < end <= last for first, last in guards[kind]):
+                clause = max((m.end() for m in _CLAUSE_BOUNDARY.finditer(text, 0, left)), default=0)
+                restriction_clauses.append((offset + clause, end))
+                continue
+            # An exclusion predicate can be the operative prohibition itself.
+            # Do not waive separately introduced or concatenated exceptions.
+            if operative_exclusion and cue.lastgroup == "bare" and target["start"] <= start < end <= target["end"]:
+                continue
+            raise ValueError(reason)
+
+    restriction_spans = guards["condition"] + guards["exception"] + restriction_clauses
+    for pattern, operator in _CONNECTIVES:
+        for cue in pattern.finditer(text):
+            start, end = offset + cue.start(), offset + cue.end()
+            if (start, end, operator) in connectives:
+                continue
+            if (target["start"] <= start < end <= target["end"]
+                    and not any(left < end and start < right for left, right in restriction_spans)):
+                continue
+            raise ValueError("An explicit connective in the item is missing from the formula")
+
+
 def compile_logic(rule, *, id, package, source_id, record, by_id, chain, arguments):
     """Bind all atomic inputs within their typed qualifiers on one accepted branch."""
     guards = {item.qualifier_index: item for item in rule.logic}
@@ -113,7 +152,7 @@ def compile_logic(rule, *, id, package, source_id, record, by_id, chain, argumen
     expressions, references = [], []
     groups = {"condition": [], "exception": []}
     spans_by_kind = {"condition": [], "exception": []}
-    recognized_connectives = []
+    recognized_connectives = set()
     reading = record["text"]
     offset = 1 + len(rule.subjects) + len(rule.details)
     for i, guard in sorted(guards.items()):
@@ -156,33 +195,24 @@ def compile_logic(rule, *, id, package, source_id, record, by_id, chain, argumen
         if guard.root not in ids or ancestry[guard.root] | {guard.root} != ids.keys():
             raise ValueError("Logic guard has an unknown root or unused inputs")
         _verify_partition(quote, operators, seen_spans)
-        for pattern, operator in ((_ALTERNATIVE, "or"), (_CONJUNCTION, "and")):
+        for pattern, operator in _CONNECTIVES:
             if operator in operators:
-                recognized_connectives.extend((quote["start"] + m.start(), operator) for m in pattern.finditer(quote["exact"]))
+                recognized_connectives.update((quote["start"] + m.start(), quote["start"] + m.end(), operator)
+                                              for m in pattern.finditer(quote["exact"]))
         expressions.append(_atom(identifier, package, GUARD, [_source(QUOTE, quoted), _ref(FORMULA, ids[guard.root])]))
         groups[qualifier.kind].append(identifier)
-    # A model may split explicit alternatives or omit an exception. Use the
-    # entire selected item when one is known, in addition to the subject spans.
-    checked = [resolve_text_selector(reading, arg["value"]["selector"]) for arg in arguments[1:1 + len(rule.subjects)]]
+    # Check the accepted introducing statements and selected item. Text before
+    # or after an introducing statement can describe an independent rule.
+    checked = [resolve_text_selector(reading, arg["value"]["selector"])
+               for arg in arguments if arg["role"] == NS + "scope"]
     item = by_id[chain[-1] if chain else rule.target.passage]
     checked.append({"exact": item.text, "start": item.start})
+    target = resolve_text_selector(reading, arguments[0]["value"]["selector"])
+    target_clause = target["exact"].rstrip("。．.！？!? \t\n")
+    operative_exclusion = (rule.status == "asserted" and rule.modality == "prohibited"
+                           and not _CLAUSE_BOUNDARY.search(target_clause) and "ただし" not in target_clause)
     for span in checked:
-        for pattern, operator in ((_ALTERNATIVE, "or"), (_CONJUNCTION, "and")):
-            for match in pattern.finditer(span["exact"]):
-                if (span["start"] + match.start(), operator) not in recognized_connectives:
-                    raise ValueError("An explicit connective in the item is missing from the formula")
-    for match in _EXCLUSION.finditer(item.text):
-        start, end = match.span("cue")
-        if not any(left <= item.start + start < item.start + end <= right
-                   for left, right in spans_by_kind["exception"]):
-            raise ValueError("An explicit item or provision exclusion is missing from the formula")
-    scopes = [resolve_text_selector(reading, arg["value"]["selector"]) for arg in arguments
-              if arg["role"] == NS + "scope"]
-    for scope in scopes[1:] if chain else [{"exact": item.text, "start": item.start}]:
-        for match in _LIMIT.finditer(scope["exact"]):
-            if not any(left <= scope["start"] + match.start() < scope["start"] + match.end() <= right
-                       for left, right in spans_by_kind["condition"]):
-                raise ValueError("An explicit scope limit is missing from the formula")
+        _verify_scope(span, target, recognized_connectives, spans_by_kind, operative_exclusion=operative_exclusion)
     for kind, role, operator in (("condition", REQUIRES, "and"), ("exception", EXCLUDES, "or")):
         ids = groups[kind]
         if ids:

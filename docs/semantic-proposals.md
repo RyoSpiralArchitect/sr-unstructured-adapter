@@ -180,9 +180,9 @@ references to their operands. Every condition guard is required, and any true
 exception excludes application of the claim. Explicit negation or ambiguous
 mixing of connectives inside one guard requires review.
 
-The compiler accepts a formula when every proposed condition and exception
-has a guard, every recognized intermediate limit has a source-backed input,
-and the original item supplies the cited connectives. A malformed or
+The compiler requires one guard for every proposed condition and exception.
+It checks recognized limits, exclusions and connectives in the selected
+introducing statements and item, or in the standalone provision. A malformed or
 incomplete formula leaves the text-backed claim available for inspection and
 records its issue in `review.json`. The assessment uses the stored formula
 and only the supplied facts. [Evaluate a pinned claim](local-ontology.md#find-the-exception-attached-to-a-provision-or-table-row)
