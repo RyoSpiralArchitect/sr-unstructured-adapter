@@ -121,27 +121,57 @@ def test_repeated_item_labels_and_ambiguous_intro_do_not_define_an_enumeration()
     assert pdf_enumerations(passages({"source_kind": "pdf", "text": text}, "evidence")) == {}
 
 
+def compile_pdf_rules(text, rules, *, nested=False):
+    proposal = RuleProposal.model_validate({"units": [{"source_id": "s1", "rules": rules, "unresolved": ""}], "notes": []})
+    result, withheld, _, _ = compile_rules(
+        proposal, {"coverage_units": ["s1"], "records": [{"source_id": "s1", "package_id": "p1"}]},
+        {"s1": {"record": {"source_kind": "pdf", "text": text}, "table": "evidence"}},
+        allow_pdf_layout=True, legacy=False, enumerate_pdf=True, nested=nested,
+    )
+    return result["coverage"][0]["claim_ids"], [item["pointer"] for item in withheld]
+
+
 @pytest.mark.parametrize("tail", [
     "ア 一件目\nア 二件目\n",
     "次の資料については、再審査する。\nア 一件目\nイ 二件目\n",
+    "次の資料\n　については、再審査する。\nア 一件目\nイ 二件目\n",
     "",
 ])
 def test_unresolved_items_withhold_lead_and_preserve_independent_rule(tail):
     text = "４） 対象\n以下の資料については、公開の対象外です。\n問い合わせは窓口まで。\n" + tail
-    record = {"source_kind": "pdf", "text": text}
     candidates = [rule(quote("b1", "公開の対象外です")), rule(quote("b1", "問い合わせは窓口まで"))]
     if tail:
         candidates.append(rule(quote("b1", "公開の対象外です"), subjects=[quote("b2", "一件目")]))
     if "再審査" in tail:
         candidates.append(rule(quote("b1", "再審査する")))
-    result, withheld, _, _ = compile_rules(
-        RuleProposal.model_validate({"units": [{"source_id": "s1", "rules": candidates, "unresolved": ""}], "notes": []}),
-        {"coverage_units": ["s1"], "records": [{"source_id": "s1", "package_id": "p1"}]},
-        {"s1": {"record": record, "table": "evidence"}},
-        allow_pdf_layout=True, legacy=False, enumerate_pdf=True,
-    )
-    assert result["coverage"][0]["claim_ids"] == ["s1-rule-2"]
-    assert [item["pointer"] for item in withheld] == [f"/units/0/rules/{i}" for i in range(len(candidates)) if i != 1]
+    claim_ids, withheld = compile_pdf_rules(text, candidates)
+    assert claim_ids == ["s1-rule-2"]
+    assert withheld == [f"/units/0/rules/{i}" for i in range(len(candidates)) if i != 1]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_unmarked_items_require_an_explicit_list_cue(nested):
+    text = ("４） 定例会議\n次の定例会議については、開始時刻を前日までに通知する。\n"
+            "次の各資料については、公開の対象外です。\n")
+    claim_ids, withheld = compile_pdf_rules(text, [
+        rule(quote("b1", "開始時刻を前日までに通知する")),
+        rule(quote("b1", "公開の対象外です")),
+    ], nested=nested)
+    assert claim_ids == ["s1-rule-1"]
+    assert withheld == ["/units/0/rules/1"]
+
+
+@pytest.mark.parametrize("lead", [
+    "以下の\nISO資料については、対象外とする。",
+    "以下の資料  \r\n　については、対象外とする。",
+    "以\n　下の資料については\n\t、対象外とする。",
+])
+def test_wrapped_lead_keeps_its_original_interval(lead):
+    text = f"４） 対象\n{lead}\nア 一件目\nイ 二件目\n"
+    blocks = passages({"source_kind": "pdf", "text": text}, "evidence")
+    (start, end), items = pdf_enumerations(blocks)["b1"]
+    assert text[start:end] == lead
+    assert items == ["b2", "b3"]
 
 
 def test_inline_numbered_lead_keeps_its_original_character_start():

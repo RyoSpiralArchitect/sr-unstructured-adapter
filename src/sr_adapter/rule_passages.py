@@ -26,19 +26,22 @@ _LAYOUT_GAP = re.compile(rf"(?<=[{_JAPANESE}])(?: |\r\n|\n|\r)(?=[{_JAPANESE}])"
 PDF_LAYOUT_POLICY = "japanese_pdf_layout_v1"
 PDF_LINE_SPACE_POLICY = "japanese_pdf_layout_v2"
 _ITEM = re.compile(r"[ア-ン]")
-_LEAD_WRAP = rf"(?<=[{_JAPANESE}])(?:\r\n|\n|\r)(?=[{_JAPANESE}、，])"
+_HORIZONTAL = r"[ \t　]"
+_LEAD_WRAP = rf"(?:\r\n|[\r\n]){_HORIZONTAL}*(?=[^\W_]|[、，])"
+_OPTIONAL_LEAD_WRAP = rf"(?:{_HORIZONTAL}*{_LEAD_WRAP})?"
 
 
 def _list_phrases(*phrases):
-    separator = rf"(?:{_LEAD_WRAP})?"
-    return "(?:" + "|".join(separator.join(phrase) for phrase in phrases) + ")"
+    return "(?:" + "|".join(_OPTIONAL_LEAD_WRAP.join(phrase) for phrase in phrases) + ")"
 
 
-_LEAD_PREFIX = _list_phrases("以下の", "次の", "下記の", "次に掲げる")
+_EXPLICIT_LEAD_PREFIX = _list_phrases("以下の", "下記の", "次に掲げる", "次の各")
+_POSSIBLE_LEAD_PREFIX = _list_phrases("次の")
 _LEAD_SUFFIX = _list_phrases("については", "に関しては", "は")
 _LIST_LEAD = re.compile(
-    rf"(?:^|(?<=[。\n\r]))[ \t　]*(?P<statement>{_LEAD_PREFIX}"
-    rf"(?:[^。\n\r、，]|{_LEAD_WRAP}){{1,80}}{_LEAD_SUFFIX}(?:{_LEAD_WRAP})?[、，][^。]{{1,300}}。)"
+    rf"(?:^|(?<=[。\n\r])){_HORIZONTAL}*(?P<statement>"
+    rf"(?:(?P<explicit>{_EXPLICIT_LEAD_PREFIX})|{_POSSIBLE_LEAD_PREFIX})"
+    rf"(?:[^。\n\r、，]|{_LEAD_WRAP}){{1,80}}{_LEAD_SUFFIX}{_OPTIONAL_LEAD_WRAP}[、，][^。]{{1,300}}。)"
 )
 
 
@@ -209,37 +212,46 @@ class PdfEnumeration:
     resolved: bool
 
 
+def pdf_list_leads(block, marker, *, with_items):
+    """Find original lead intervals, requiring explicit wording when no items were read."""
+    if marker is None:
+        return ()
+    # A lead can begin on the same line as the marker.
+    start = marker.end()
+    return tuple((start + match.start("statement"), start + match.end("statement"))
+                 for match in _LIST_LEAD.finditer(block.text[start:])
+                 if with_items or match["explicit"] is not None)
+
+
 def pdf_enumeration_candidates(blocks, *, nested=False, unresolved_items=None):
     """Retain identified lead spans even when the item links are unresolved."""
     groups = {}
     parent = section = None
-    nested_child = False
     for block in blocks:
         markers = block.location["markers"]
         if markers and _ITEM.fullmatch(markers[-1]):
-            if (parent is not None and (parent.id in groups or nested_child)
-                    and markers[:-1] == parent.location["markers"]):
-                groups.setdefault(parent.id, ((), []))[1].append(block)
+            if parent is not None and parent.id in groups and markers[:-1] == parent.location["markers"]:
+                groups[parent.id][2].append(block)
             continue
         parent = block
-        nested_child = False
         marker = _MARKER_V2.match(block.text) if markers else None
         if marker is not None:
-            # The lead can start after the written number on the same line.
-            # Convert the match in the remaining text back to block offsets.
-            start = marker.end()
-            leads = tuple((start + match.start("statement"), start + match.end("statement"))
-                          for match in _LIST_LEAD.finditer(block.text[start:]))
-            if leads:
-                groups[parent.id] = (leads, [])
+            groups[parent.id] = (block, marker, [])
             if nested and marker.lastgroup == "section":
                 section = block
             elif (nested and marker.lastgroup == "paragraph" and section is not None
-                  and section.id in groups and markers[:-1] == section.location["markers"]):
-                groups[section.id][1].append(block)
-                nested_child = True
+                  and markers[:-1] == section.location["markers"]):
+                groups[section.id][2].append(block)
     candidates = {}
-    for parent_id, (leads, items) in groups.items():
+    nested_paragraphs = set()
+    for parent_id, (block, marker, items) in groups.items():
+        leads = pdf_list_leads(block, marker, with_items=bool(items))
+        # Physical children prevent a linked paragraph with an unreadable lead
+        # from being treated as a terminal item.
+        if not leads and (parent_id not in nested_paragraphs or not items):
+            continue
+        if nested and marker.lastgroup == "section":
+            nested_paragraphs.update(item.id for item in items if item.id in groups)
         labels = {item.location["markers"][-1] for item in items}
         same_level = len({len(item.location["markers"]) for item in items}) == 1
         resolved = len(leads) == 1 and bool(items) and len(labels) == len(items) and (not nested or same_level)
