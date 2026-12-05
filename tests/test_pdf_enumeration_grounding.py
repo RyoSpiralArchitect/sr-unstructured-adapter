@@ -121,12 +121,12 @@ def test_repeated_item_labels_and_ambiguous_intro_do_not_define_an_enumeration()
     assert pdf_enumerations(passages({"source_kind": "pdf", "text": text}, "evidence")) == {}
 
 
-def compile_pdf_rules(text, rules):
+def compile_pdf_rules(text, rules, *, nested=False):
     proposal = RuleProposal.model_validate({"units": [{"source_id": "s1", "rules": rules, "unresolved": ""}], "notes": []})
-    result, withheld, _ = compile_rules(
+    result, withheld, _, _ = compile_rules(
         proposal, {"coverage_units": ["s1"], "records": [{"source_id": "s1", "package_id": "p1"}]},
         {"s1": {"record": {"source_kind": "pdf", "text": text}, "table": "evidence"}},
-        allow_pdf_layout=True, legacy=False, enumerate_pdf=True,
+        allow_pdf_layout=True, legacy=False, enumerate_pdf=True, nested=nested,
     )
     return result["coverage"][0]["claim_ids"], [item["pointer"] for item in withheld]
 
@@ -149,13 +149,14 @@ def test_unresolved_items_withhold_lead_and_preserve_independent_rule(tail):
     assert withheld == [f"/units/0/rules/{i}" for i in range(len(candidates)) if i != 1]
 
 
-def test_unmarked_items_require_an_explicit_list_cue():
+@pytest.mark.parametrize("nested", [False, True])
+def test_unmarked_items_require_an_explicit_list_cue(nested):
     text = ("４） 定例会議\n次の定例会議については、開始時刻を前日までに通知する。\n"
             "次の各資料については、公開の対象外です。\n")
     claim_ids, withheld = compile_pdf_rules(text, [
         rule(quote("b1", "開始時刻を前日までに通知する")),
         rule(quote("b1", "公開の対象外です")),
-    ])
+    ], nested=nested)
     assert claim_ids == ["s1-rule-1"]
     assert withheld == ["/units/0/rules/1"]
 

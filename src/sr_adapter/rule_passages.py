@@ -49,16 +49,12 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def pdf_layout_quote(text, requested, occurrence, *, allow_line_space=False):
-    """Recover a unique original substring through supported Japanese layout gaps."""
-    if occurrence != 0 or not requested or requested in text:
-        return None
-    needle = _LAYOUT_GAP.sub("", requested)
-    compact = _LAYOUT_GAP.sub("", text)
-    start = compact.find(needle)
-    if start == -1 or compact.find(needle, start + 1) != -1:
-        return None
-    end = start + len(needle)
+def pdf_layout_fold(text):
+    return _LAYOUT_GAP.sub("", text)
+
+
+def pdf_layout_offsets(text, start, end):
+    """Map a half-open interval from the folded reading into the original."""
     raw_start, raw_end, removed = start, end, 0
     for gap in _LAYOUT_GAP.finditer(text):
         position = gap.start() - removed
@@ -69,6 +65,19 @@ def pdf_layout_quote(text, requested, occurrence, *, allow_line_space=False):
             raw_start += width
         raw_end += width
         removed += width
+    return raw_start, raw_end
+
+
+def pdf_layout_quote(text, requested, occurrence, *, allow_line_space=False):
+    """Recover a unique original substring through supported Japanese layout gaps."""
+    if occurrence != 0 or not requested or requested in text:
+        return None
+    needle = pdf_layout_fold(requested)
+    compact = pdf_layout_fold(text)
+    start = compact.find(needle)
+    if start == -1 or compact.find(needle, start + 1) != -1:
+        return None
+    raw_start, raw_end = pdf_layout_offsets(text, start, start + len(needle))
     original = text[raw_start:raw_end]
     # Folded matching alone could add a space or alter whitespace. Allow only
     # omissions and, with v2, a single space in place of an original line ending.
@@ -112,8 +121,11 @@ class Passage:
     def select(self, reading, exact, occurrence):
         selector = {"kind": "text", "exact": exact, "occurrence": occurrence}
         span = resolve_text_selector(self.text, selector)
-        start = self.start + len(self.encoded(self.text[:span["start"]]))
-        raw = self.encoded(exact)
+        return self.select_span(reading, span["start"], span["end"])
+
+    def select_span(self, reading, left, right):
+        start = self.start + len(self.encoded(self.text[:left]))
+        raw = self.encoded(self.text[left:right])
         if reading[start:start + len(raw)] != raw:
             raise ValueError("Passage differs from saved source reading")
         # Occurrences in a cell/block are local; the overlay selector is relative
@@ -211,10 +223,10 @@ def pdf_list_leads(block, marker, *, with_items):
                  if with_items or match["explicit"] is not None)
 
 
-def pdf_enumeration_candidates(blocks):
+def pdf_enumeration_candidates(blocks, *, nested=False, unresolved_items=None):
     """Retain identified lead spans even when the item links are unresolved."""
     groups = {}
-    parent = None
+    parent = section = None
     for block in blocks:
         markers = block.location["markers"]
         if markers and _ITEM.fullmatch(markers[-1]):
@@ -225,30 +237,52 @@ def pdf_enumeration_candidates(blocks):
         marker = _MARKER_V2.match(block.text) if markers else None
         if marker is not None:
             groups[parent.id] = (block, marker, [])
+            if nested and marker.lastgroup == "section":
+                section = block
+            elif (nested and marker.lastgroup == "paragraph" and section is not None
+                  and markers[:-1] == section.location["markers"]):
+                groups[section.id][2].append(block)
     candidates = {}
+    nested_paragraphs = set()
     for parent_id, (block, marker, items) in groups.items():
         leads = pdf_list_leads(block, marker, with_items=bool(items))
-        if not leads:
+        # Physical children prevent a linked paragraph with an unreadable lead
+        # from being treated as a terminal item.
+        if not leads and (parent_id not in nested_paragraphs or not items):
             continue
+        if nested and marker.lastgroup == "section":
+            nested_paragraphs.update(item.id for item in items if item.id in groups)
         labels = {item.location["markers"][-1] for item in items}
-        resolved = len(leads) == 1 and bool(items) and len(labels) == len(items)
+        same_level = len({len(item.location["markers"]) for item in items}) == 1
+        resolved = len(leads) == 1 and bool(items) and len(labels) == len(items) and (not nested or same_level)
         candidates[parent_id] = PdfEnumeration(leads, tuple(item.id for item in items), resolved)
+    if unresolved_items is not None:
+        unresolved = [item for candidate in candidates.values() if not candidate.resolved for item in candidate.items]
+        while unresolved:
+            child = unresolved.pop()
+            if child not in unresolved_items:
+                unresolved_items.add(child)
+                if child in candidates:
+                    unresolved.extend(candidates[child].items)
     return candidates
 
 
-def pdf_enumerations(blocks):
-    """Find explicit enumerations with an unambiguous lead and direct items."""
+def pdf_enumerations(blocks, *, nested=False, unresolved_items=None):
+    """Present direct list links, including unresolved branches in nested lists."""
     return {
-        parent_id: (candidate.leads[0], list(candidate.items))
-        for parent_id, candidate in pdf_enumeration_candidates(blocks).items()
-        if candidate.resolved
+        parent_id: (candidate.leads[0] if len(candidate.leads) == 1 else None,
+                    list(candidate.items) if candidate.resolved else [])
+        for parent_id, candidate in pdf_enumeration_candidates(
+            blocks, nested=nested, unresolved_items=unresolved_items,
+        ).items()
+        if nested or candidate.resolved
     }
 
 
 def pdf_item_has_content(passage, start, end):
     """Require item text or a meaningful symbol beyond its printed marker."""
     marker = _MARKER_V2.match(passage.text)
-    if marker is None or marker.lastgroup != "item":
+    if marker is None or marker.lastgroup not in ("item", "paragraph"):
         return False
     start = max(start - passage.start, marker.end())
     end -= passage.start

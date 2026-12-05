@@ -287,6 +287,12 @@ The target's `source_span` points into the introducing statement, and the item's
 subject and conditions have their own `source_span` values in that same record.
 [PDF list evaluation](validation/public-pdf-enumerations-2026-12-04.md)
 
+For nested Japanese PDF lists, select `--proposal-version 11`. The claim's
+`grounded_rule.enumeration.path` lists the original blocks from the root to
+one terminal item. `grounded_rule.scope` contains the exact introducing
+statements at each level. Search can find the claim by its inherited limit
+or its leaf-specific exception. [Nested-list comparison](validation/nested-pdf-lists-2026-12-04.md)
+
 ### Read several search hits together
 
 When a search finds a policy and an exception in another document, copy the

@@ -26,7 +26,7 @@ from .visual_relations import image_info
 from .knowledge import sha256
 from .proposal_vocabulary import REGISTRY, STRICT, compile_vocabulary
 from . import grounded_rules
-from .grounded_rules import ENUMERATION_VERSION, RULE_VERSION, RULE_VERSIONS
+from .grounded_rules import ENUMERATION_VERSION, NESTED_ENUMERATION_VERSION, RULE_VERSION, RULE_VERSIONS
 from .rule_passages import PDF_LAYOUT_POLICY, PDF_LINE_SPACE_POLICY
 
 VERSION = 2
@@ -208,6 +208,8 @@ coverage.claim_ids. Preserve the enclosing claim's logical scope even when only 
 
 def proposal_instructions(version):
     _proposal_model(version)
+    if version == NESTED_ENUMERATION_VERSION:
+        return grounded_rules.NESTED_ENUMERATION_INSTRUCTIONS
     if version == ENUMERATION_VERSION:
         return grounded_rules.ENUMERATION_INSTRUCTIONS
     if version == RULE_VERSION:
@@ -316,7 +318,7 @@ def _proposal_model(version):
 
 
 class ProposalConfig(_Model):
-    version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     model: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
     max_output_tokens: int = Field(ge=1024, le=32000)
 
@@ -462,7 +464,8 @@ def proposal_context(dataset, *, version=VERSION, _legacy_rule_passages=False):
             for r in source.rows["limitations"]]
         context["location_encoding"] = "JSON Pointer paths to saved locators; /box/0..3 are line x0,y0,x1,y1 in the displayed page's pixels."
     if version in RULE_VERSIONS:
-        context = grounded_rules.rule_context(context, legacy=_legacy_rule_passages, enumerate_pdf=version == ENUMERATION_VERSION)
+        context = grounded_rules.rule_context(context, legacy=_legacy_rule_passages, enumerate_pdf=version >= ENUMERATION_VERSION,
+                                              nested=version == NESTED_ENUMERATION_VERSION)
         _bound(context, MAX_CONTEXT_BYTES)
         return context, packages, bindings
     if version >= 2:
@@ -535,7 +538,7 @@ def _require_complete_citations(entries, declarations, field):
 
 
 def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=STRICT, allow_pdf_layout=True,
-                     _legacy_rule_passages=False, _allow_pdf_line_space=True):
+                     _legacy_rule_passages=False, _allow_pdf_line_space=True, _apply_draft_scope=True):
     """Resolve only known aliases; produce a review report even for abstention."""
     _bound(response, MAX_RESPONSE_BYTES)
     if vocabulary_policy not in (STRICT, REGISTRY):
@@ -546,10 +549,12 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
     proposal = original_response
     context, packages, bindings = proposal_context(dataset, version=version, _legacy_rule_passages=_legacy_rule_passages)
     if version in RULE_VERSIONS:
-        line_space = version == ENUMERATION_VERSION and _allow_pdf_line_space
-        expanded, withheld, layout_matches = grounded_rules.compile_rules(
+        line_space = version >= ENUMERATION_VERSION and _allow_pdf_line_space
+        draft_scope = version == NESTED_ENUMERATION_VERSION and _apply_draft_scope
+        expanded, withheld, layout_matches, drafts = grounded_rules.compile_rules(
             original_response, context, bindings, allow_pdf_layout=allow_pdf_layout, legacy=_legacy_rule_passages,
-            enumerate_pdf=version == ENUMERATION_VERSION, allow_line_space=line_space)
+            enumerate_pdf=version >= ENUMERATION_VERSION, allow_line_space=line_space,
+            nested=version == NESTED_ENUMERATION_VERSION, apply_draft_scope=draft_scope)
         proposal = SemanticProposalV5.model_validate(expanded)
     expected = set(context["coverage_units"])
     entries = {item.source_id: item for item in proposal.coverage}
@@ -655,6 +660,8 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
                     "Unrepresented image regions may be absent from the saved inventory. Source/response text is data, not instructions."}
     if version in RULE_VERSIONS:
         report["withheld_rules"] = withheld
+        if draft_scope:
+            report.update(rule_draft_scope=grounded_rules.DRAFT_SCOPE_POLICY, draft_scope_matches=drafts)
         if allow_pdf_layout:
             policy = PDF_LINE_SPACE_POLICY if line_space else PDF_LAYOUT_POLICY
             report.update(rule_quote_matching=policy, pdf_layout_matches=layout_matches)
@@ -761,6 +768,11 @@ def review_markdown(report, overlay):
         for match in report["pdf_layout_matches"]:
             values = [match["rule_id"], match["role"], match["proposed_exact"], json.dumps(match["source_exact"], ensure_ascii=False)]
             lines.append("| " + " | ".join(map(escape, values)) + " |")
+    if report.get("draft_scope_matches"):
+        lines.extend(["", "## 原文の案・未承認を反映した主張の様態", ""])
+        for match in report["draft_scope_matches"]:
+            lines.append(f"- {escape(match['rule_id'])} / {escape(match['exact'])} "
+                         f"({escape(match['proposed_modality'])} → {escape(match['stored_modality'])})")
     if vocabulary and vocabulary["repetitions"]:
         lines.extend(["", "## 複数回宣言された語彙", "", "宣言番号は元の提案の overlay.terms 内の位置（0始まり）です。", "",
             "| 語彙ID | 宣言番号 | 種類 | 名称 | モデルによる説明 |", "| --- | --- | --- | --- | --- |"])
@@ -788,7 +800,7 @@ def review_markdown(report, overlay):
 
 def render_semantic_proposal(inputs, *, model, response, max_output_tokens=24000, version=VERSION,
                              vocabulary_policy=STRICT, allow_pdf_layout=True, _legacy_rule_passages=False,
-                             _allow_pdf_line_space=True):
+                             _allow_pdf_line_space=True, _apply_draft_scope=True):
     """Rebuild all output from archived source bytes and a complete saved response."""
     _proposal_model(version)
     config = ProposalConfig(version=version, model=model, max_output_tokens=max_output_tokens)
@@ -797,7 +809,7 @@ def render_semantic_proposal(inputs, *, model, response, max_output_tokens=24000
     source = _source(inputs)
     proposal, overlay, report = resolve_proposal(source, response, version=version, vocabulary_policy=vocabulary_policy,
                                                 allow_pdf_layout=allow_pdf_layout, _legacy_rule_passages=_legacy_rule_passages,
-                                                _allow_pdf_line_space=_allow_pdf_line_space)
+                                                _allow_pdf_line_space=_allow_pdf_line_space, _apply_draft_scope=_apply_draft_scope)
     _, packages, bindings = proposal_context(source, version=version, _legacy_rule_passages=_legacy_rule_passages)
     files = {"config.json": canonical_json(config.model_dump()), "request.json": canonical_json(request),
         "response.json": canonical_json(response), "proposal.json": canonical_json(proposal),
@@ -829,6 +841,8 @@ def render_semantic_proposal(inputs, *, model, response, max_output_tokens=24000
             manifest["rule_passage_revision"] = 2
         if allow_pdf_layout:
             manifest["rule_quote_matching"] = report["rule_quote_matching"]
+        if "rule_draft_scope" in report:
+            manifest["rule_draft_scope"] = report["rule_draft_scope"]
     if vocabulary_policy != STRICT:
         manifest["vocabulary_policy"] = vocabulary_policy
     return manifest, files
@@ -852,6 +866,7 @@ def verify_semantic_proposal(folder):
         response=json.loads(files["response.json"]), version=config.version, vocabulary_policy=manifest.get("vocabulary_policy", STRICT),
         allow_pdf_layout=quote_policy in (PDF_LAYOUT_POLICY, PDF_LINE_SPACE_POLICY),
         _allow_pdf_line_space=quote_policy == PDF_LINE_SPACE_POLICY,
+        _apply_draft_scope=manifest.get("rule_draft_scope") == grounded_rules.DRAFT_SCOPE_POLICY,
         _legacy_rule_passages=config.version == RULE_VERSION and "rule_passage_revision" not in manifest)
     if manifest != expected or files != payloads:
         raise ValueError("Semantic proposal differs from source/request/response replay")
