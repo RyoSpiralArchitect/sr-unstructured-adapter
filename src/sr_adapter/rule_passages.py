@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import re
+from unicodedata import category
 
 from .relation_semantics import resolve_text_selector
 
@@ -23,14 +24,33 @@ _MARKER_V2 = re.compile(
 _JAPANESE = r"ぁ-ゖァ-ヺー一-鿿々〆"
 _LAYOUT_GAP = re.compile(rf"(?<=[{_JAPANESE}])(?: |\r\n|\n|\r)(?=[{_JAPANESE}])")
 PDF_LAYOUT_POLICY = "japanese_pdf_layout_v1"
+PDF_LINE_SPACE_POLICY = "japanese_pdf_layout_v2"
+_ITEM = re.compile(r"[ア-ン]")
+_HORIZONTAL = r"[ \t　]"
+_LEAD_WRAP = rf"(?:\r\n|[\r\n]){_HORIZONTAL}*(?=[^\W_]|[、，])"
+_OPTIONAL_LEAD_WRAP = rf"(?:{_HORIZONTAL}*{_LEAD_WRAP})?"
+
+
+def _list_phrases(*phrases):
+    return "(?:" + "|".join(_OPTIONAL_LEAD_WRAP.join(phrase) for phrase in phrases) + ")"
+
+
+_EXPLICIT_LEAD_PREFIX = _list_phrases("以下の", "下記の", "次に掲げる", "次の各")
+_POSSIBLE_LEAD_PREFIX = _list_phrases("次の")
+_LEAD_SUFFIX = _list_phrases("については", "に関しては", "は")
+_LIST_LEAD = re.compile(
+    rf"(?:^|(?<=[。\n\r])){_HORIZONTAL}*(?P<statement>"
+    rf"(?:(?P<explicit>{_EXPLICIT_LEAD_PREFIX})|{_POSSIBLE_LEAD_PREFIX})"
+    rf"(?:[^。\n\r、，]|{_LEAD_WRAP}){{1,80}}{_LEAD_SUFFIX}{_OPTIONAL_LEAD_WRAP}[、，][^。]{{1,300}}。)"
+)
 
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def pdf_layout_quote(text, requested, occurrence):
-    """Recover one original substring after omission of Japanese inter-character layout gaps."""
+def pdf_layout_quote(text, requested, occurrence, *, allow_line_space=False):
+    """Recover a unique original substring through supported Japanese layout gaps."""
     if occurrence != 0 or not requested or requested in text:
         return None
     needle = _LAYOUT_GAP.sub("", requested)
@@ -50,8 +70,8 @@ def pdf_layout_quote(text, requested, occurrence):
         raw_end += width
         removed += width
     original = text[raw_start:raw_end]
-    # Every supplied character must originate here, including any whitespace the
-    # model retained. Matching against two folded strings alone could add a space.
+    # Folded matching alone could add a space or alter whitespace. Allow only
+    # omissions and, with v2, a single space in place of an original line ending.
     previous = consumed = 0
     for gap in _LAYOUT_GAP.finditer(original):
         segment = original[previous:gap.start()]
@@ -60,6 +80,8 @@ def pdf_layout_quote(text, requested, occurrence):
         consumed += len(segment)
         if requested.startswith(gap[0], consumed):
             consumed += len(gap[0])
+        elif allow_line_space and gap[0] != " " and requested.startswith(" ", consumed):
+            consumed += 1
         previous = gap.end()
     if original[previous:] != requested[consumed:]:
         return None
@@ -169,6 +191,68 @@ def _cells(text, kind):
 def numbered_pdf(record, *, legacy=False):
     kind = record.get("source_kind")
     return kind == "pdf" or (not legacy and kind == "ocr_page" and record.get("grounding") == "source_text")
+
+
+@dataclass(frozen=True)
+class PdfEnumeration:
+    leads: tuple[tuple[int, int], ...]
+    items: tuple[str, ...]
+    resolved: bool
+
+
+def pdf_list_leads(block, marker, *, with_items):
+    """Find original lead intervals, requiring explicit wording when no items were read."""
+    if marker is None:
+        return ()
+    # A lead can begin on the same line as the marker.
+    start = marker.end()
+    return tuple((start + match.start("statement"), start + match.end("statement"))
+                 for match in _LIST_LEAD.finditer(block.text[start:])
+                 if with_items or match["explicit"] is not None)
+
+
+def pdf_enumeration_candidates(blocks):
+    """Retain identified lead spans even when the item links are unresolved."""
+    groups = {}
+    parent = None
+    for block in blocks:
+        markers = block.location["markers"]
+        if markers and _ITEM.fullmatch(markers[-1]):
+            if parent is not None and parent.id in groups and markers[:-1] == parent.location["markers"]:
+                groups[parent.id][2].append(block)
+            continue
+        parent = block
+        marker = _MARKER_V2.match(block.text) if markers else None
+        if marker is not None:
+            groups[parent.id] = (block, marker, [])
+    candidates = {}
+    for parent_id, (block, marker, items) in groups.items():
+        leads = pdf_list_leads(block, marker, with_items=bool(items))
+        if not leads:
+            continue
+        labels = {item.location["markers"][-1] for item in items}
+        resolved = len(leads) == 1 and bool(items) and len(labels) == len(items)
+        candidates[parent_id] = PdfEnumeration(leads, tuple(item.id for item in items), resolved)
+    return candidates
+
+
+def pdf_enumerations(blocks):
+    """Find explicit enumerations with an unambiguous lead and direct items."""
+    return {
+        parent_id: (candidate.leads[0], list(candidate.items))
+        for parent_id, candidate in pdf_enumeration_candidates(blocks).items()
+        if candidate.resolved
+    }
+
+
+def pdf_item_has_content(passage, start, end):
+    """Require item text or a meaningful symbol beyond its printed marker."""
+    marker = _MARKER_V2.match(passage.text)
+    if marker is None or marker.lastgroup != "item":
+        return False
+    start = max(start - passage.start, marker.end())
+    end -= passage.start
+    return any(category(character)[0] in "LNS" for character in passage.text[start:end])
 
 
 def passages(record, table, *, legacy=False):

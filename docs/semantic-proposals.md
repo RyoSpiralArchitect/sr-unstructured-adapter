@@ -139,6 +139,22 @@ default. The bundle verifier reads the saved policy, using strict replay for
 older manifests. [SQLite recovery](local-ontology.md#recover-a-rejected-vocabulary)
 also works with recorded responses from earlier runs.
 
+Proposal v10 adds explicit PDF enumerations to v9. On a native PDF reading or
+an embedded-text page selected with `--ocr auto`, a Japanese numbered
+provision can introduce a list with language such as 「以下の資料については」.
+Each rule can select the action from the introducing sentence and a subject
+from one direct kana-marked item on the same page. Item-specific conditions
+must come from that item. Separate list items produce separately searchable
+claims. The compiler uses original block positions, so repeated printed
+heading numbers under a new block do not share children. Ambiguous list
+introductions, repeated item markers, and references spanning multiple
+items leave the affected rule unregistered if its evidence requires those links.
+
+In v10, a uniquely located Japanese PDF quotation may also match a single
+ASCII space in place of a line break between Japanese characters. The
+original newline is retained in the cited span. The bundle records the
+matching policy for replay. [Public PDF comparison](validation/public-pdf-enumerations-2026-12-04.md)
+
 Inspect `request.json` and the archived input. To execute, use a **new** directory
 and the existing `OPENAI_API_KEY` environment variable:
 

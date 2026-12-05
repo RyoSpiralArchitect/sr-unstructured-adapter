@@ -12,7 +12,7 @@ from pathlib import Path
 import sqlite3
 from unicodedata import unidata_version
 
-from .grounded_rules import LEGACY_RULE_AUTHOR, RULE_AUTHOR, PREDICATE as RULE_PREDICATE
+from .grounded_rules import RULE_AUTHORS, PREDICATE as RULE_PREDICATE
 from .knowledge import sha256
 from .ontology_context import MAX_RAW_BYTES
 from .ontology_vocabulary import inspect_vocabulary
@@ -301,7 +301,7 @@ def _claim_search_parts(semantics, claim):
                 record = semantics.node(value.node_id)[1]
                 parts.append(selected.exact if selected is not None else record.get("text", record.get("label", "")))
                 if (selected is not None and expr.predicate == RULE_PREDICATE and record.get("source_kind") in ("xlsx", "csv")
-                        and semantics.model.author.startswith((RULE_AUTHOR, LEGACY_RULE_AUTHOR)) and "\\" in selected.exact):
+                        and semantics.model.author.startswith(RULE_AUTHORS) and "\\" in selected.exact):
                     # In row JSON, a quoted or multiline cell is stored with JSON string escapes.
                     try:
                         parts.append(json.loads('"' + selected.exact + '"'))
