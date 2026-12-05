@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
+from .condition_logic import GuardProposal, LOGIC_VERSION, compile_logic, inspect_logic, logic_terms
 from .relation_semantics import ClaimModality, ClaimStatus, Name, Term, Text, _Model, resolve_text_selector
 from .rule_passages import (
     numbered_pdf, passages, pdf_enumeration_candidates, pdf_enumerations, pdf_item_has_content,
@@ -16,12 +17,13 @@ from .rule_passages import (
 RULE_VERSION = 9
 ENUMERATION_VERSION = 10
 NESTED_ENUMERATION_VERSION = 11
-RULE_VERSIONS = (RULE_VERSION, ENUMERATION_VERSION, NESTED_ENUMERATION_VERSION)
+RULE_VERSIONS = (RULE_VERSION, ENUMERATION_VERSION, NESTED_ENUMERATION_VERSION, LOGIC_VERSION)
 RULE_AUTHOR = "semantic-proposal/9.2 model:"
 LEGACY_RULE_AUTHOR = "semantic-proposal/9 model:"
 ENUMERATION_AUTHOR = "semantic-proposal/10 model:"
 NESTED_ENUMERATION_AUTHOR = "semantic-proposal/11 model:"
-RULE_AUTHORS = (LEGACY_RULE_AUTHOR, RULE_AUTHOR, ENUMERATION_AUTHOR, NESTED_ENUMERATION_AUTHOR)
+LOGIC_AUTHOR = "semantic-proposal/12 model:"
+RULE_AUTHORS = (LEGACY_RULE_AUTHOR, RULE_AUTHOR, ENUMERATION_AUTHOR, NESTED_ENUMERATION_AUTHOR, LOGIC_AUTHOR)
 DRAFT_SCOPE_POLICY = "explicit_item_draft_v1"
 _DRAFT_TEXT = r"この(?P<item>[ア-ン])の運用は(?:現時点では|現在は)?(?:案|草案|未承認)(?:である|です)"
 _ITEM_DRAFT = re.compile(rf"(?:ただし、)?{_DRAFT_TEXT}[.。]?")
@@ -88,6 +90,27 @@ Do not attach a sibling's qualification, skip links, or treat a middle lead or a
 independent action. Use the original passage IDs and quote each applicable restriction faithfully.
 """
 
+LOGIC_INSTRUCTIONS = NESTED_ENUMERATION_INSTRUCTIONS + """
+
+For a numbered PDF, optionally provide logic on a rule when every condition and exception is explicit.
+Give one guard for every condition and exception in qualifiers, referring to its zero-based qualifier_index.
+Status and draft wording have no guard. For inherited limits, include a condition qualifier for each
+intermediate passage on the path. A guard's facts describe individual checkable requirements or exclusions.
+Give each a short ASCII id, a concise label in the document's language, and an exact nonempty substring of
+that qualifier with a zero-based occurrence within the qualifier. Keep shared words such as "written
+approval" in each relevant fact label. Split distinct factors such as two named approvers or two permitted
+purposes into separate facts. Quote each name or factor at its own position; labels describe the complete fact.
+Use AND for both or multiple cumulative factors, OR for a stated inclusive alternative, and NOT for a
+condition explicitly expressed as negation. Use lowercase "and", "or", "not" in formulas. Every formula
+references previously defined facts or formulas in that same guard, with two or more operands for and/or
+or one operand for not. The root names the complete guard; all defined nodes must be reachable from it.
+Keep a compound qualifier whole so its connective remains in the original quote. For an exception, express
+the positive case that triggers exclusion. The adapter requires all condition guards and rejects applicability
+when any exception guard is true. Do not treat an exception as a prohibition. Do not generalize from this
+rule into other listed items. Use logic=null when the wording is ambiguous or there is no guard to evaluate.
+For other source formats use logic=null.
+"""
+
 
 class RuleQuote(_Model):
     passage: Name
@@ -121,10 +144,23 @@ class RuleProposal(_Model):
     notes: list[Text] = Field(max_length=100)
 
 
-def rule_terms(*, nested=False):
+class LogicalRule(GroundedRule):
+    logic: Annotated[list[GuardProposal], Field(max_length=32)] | None
+
+
+class LogicalRuleUnit(RuleUnit):
+    rules: list[LogicalRule] = Field(max_length=1000)
+
+
+class LogicalRuleProposal(RuleProposal):
+    units: list[LogicalRuleUnit] = Field(max_length=10000)
+
+
+def rule_terms(*, nested=False, logical=False):
     roles = (*_ROLES, "scope") if nested else _ROLES
     return [Term(iri=PREDICATE, kind="relation", label="source-local rule"),
-            *(Term(iri=NS + role, kind="role", label=role) for role in roles)]
+            *(Term(iri=NS + role, kind="role", label=role) for role in roles),
+            *(logic_terms() if logical else ())]
 
 
 def rule_context(context, *, legacy, enumerate_pdf=False, nested=False):
@@ -301,15 +337,16 @@ def _item_modality(rule, item, reading, source_id, arguments):
 
 
 def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enumerate_pdf=False, allow_line_space=False,
-                  nested=False, apply_draft_scope=False):
+                  nested=False, apply_draft_scope=False, logical=False):
     """Return an ordinary typed overlay proposal. Retain failed rule indices in review, never strip a guard."""
     units = [u.source_id for u in proposal.units]
     if len(set(units)) != len(units) or set(units) != set(context["coverage_units"]):
         raise ValueError("Coverage must account for every source unit exactly once")
-    if sum(len(u.rules) for u in proposal.units) > 1000:
+    rule_count = sum(len(u.rules) for u in proposal.units)
+    if rule_count > 1000:
         raise ValueError("A grounded proposal exceeds 1000 rules")
     packages = {row["source_id"]: row["package_id"] for row in context["records"]}
-    expressions, claims, coverage, findings, layout_matches, drafts = [], [], [], [], [], []
+    expressions, claims, coverage, findings, layout_matches, drafts, logic_findings = [], [], [], [], [], [], []
     for unit_index, unit in enumerate(proposal.units):
         alias = unit.source_id
         binding = bindings[alias]
@@ -340,6 +377,18 @@ def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enum
                                "proposed_modality": rule.modality, "stored_modality": modality})
             if extra_status is not None:
                 args.append(extra_status)
+            if logical and rule.logic is not None:
+                try:
+                    if not numbered_pdf(record):
+                        raise ValueError("Logic requires an original numbered PDF reading")
+                    children, linked = compile_logic(rule, id=key, package=packages[alias], source_id=alias,
+                                                     record=record, by_id=by_id, chain=chain, arguments=args)
+                    if len(expressions) - len(claims) + len(children) > 5000 - rule_count:
+                        raise ValueError("Logic exceeds the expression limit")
+                    expressions.extend(children)
+                    args.extend(linked)
+                except ValueError as error:
+                    logic_findings.append({"rule_id": key, "source_id": alias, "reason": str(error)})
             expressions.append({"id": key, "package_id": packages[alias], "operator": "atom",
                                 "predicate": PREDICATE, "arguments": args})
             claims.append({"id": key, "package_id": packages[alias], "expression_id": key, "basis": "source_interpretation",
@@ -355,9 +404,9 @@ def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enum
         coverage.append({"source_id": alias, "disposition": "unresolved" if note else "represented" if claim_ids else "context_only",
                          "claim_ids": claim_ids, "axiom_ids": [], "note": note})
     overlay = {"description": "Source-local rules with quoted targets and qualifications.",
-               "terms": [t.model_dump() for t in rule_terms(nested=nested)], "expressions": expressions, "claims": claims,
+               "terms": [t.model_dump() for t in rule_terms(nested=nested, logical=logical)], "expressions": expressions, "claims": claims,
                "roles": [], "axioms": [], "paths": [], "claim_links": []} if claims else None
-    return {"overlay": overlay, "coverage": coverage, "notes": proposal.notes}, findings, layout_matches, drafts
+    return {"overlay": overlay, "coverage": coverage, "notes": proposal.notes}, findings, layout_matches, drafts, logic_findings
 
 
 def inspect_rule(value):
@@ -408,11 +457,15 @@ def inspect_rule(value):
         item = next((q for q in result["subjects"] if q["passage"] != parent), None)
         if item is not None and numbered_pdf(record):
             result["enumeration"] = {"parent_passage": parent, "item_passage": item["passage"]}
-    if result.get("scope") and value["author"].startswith(NESTED_ENUMERATION_AUTHOR):
+    if result.get("scope") and value["author"].startswith((NESTED_ENUMERATION_AUTHOR, LOGIC_AUTHOR)):
         leads = sorted(result["scope"], key=lambda q: q["source_span"]["start"])
         lead_ids = [q["passage"] for q in leads]
         item_ids = {q["passage"] for q in result["subjects"] if q["passage"] not in lead_ids}
         if lead_ids[0] == result["target"]["passage"] and len(item_ids) == 1:
             item, = item_ids
             result["enumeration"] = {"parent_passage": lead_ids[0], "item_passage": item, "path": [*lead_ids, item]}
+    if value["author"].startswith(LOGIC_AUTHOR):
+        logic = inspect_logic(expr, value, {node})
+        if logic is not None:
+            result["condition_logic"] = logic
     return result

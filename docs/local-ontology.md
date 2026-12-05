@@ -293,6 +293,24 @@ one terminal item. `grounded_rule.scope` contains the exact introducing
 statements at each level. Search can find the claim by its inherited limit
 or its leaf-specific exception. [Nested-list comparison](validation/nested-pdf-lists-2026-12-04.md)
 
+With `--proposal-version 12`, numbered PDF claims can carry an evaluable
+formula under `grounded_rule.condition_logic`. Inspect the claim for each fact's
+ID, label and original quote. Submit a JSON object from those IDs to `true`,
+`false` or `null`. An omitted ID is unknown. Use the same pinned claim and
+snapshot that supplied the IDs.
+
+```sh
+sr-adapt knowledge ontology evaluate --database rules.sqlite --name synthetic.pdf \
+  --snapshot-id '<snapshot from inspect>' --id '<claim from inspect>' --facts facts.json
+```
+
+`condition_result` gives the three-valued result of the requirements and
+exclusions. `applicability` carries the assessment of this source claim and
+preserves its standing. For example, a draft can have `condition_result: true`
+and `applicability: hypothetical`. An exclusion makes this rule inapplicable.
+The caller supplies the facts and interprets the assessment with the source.
+[Same-PDF truth-table evaluation](validation/pdf-boolean-conditions-2026-12-04.md)
+
 ### Read several search hits together
 
 When a search finds a policy and an exception in another document, copy the

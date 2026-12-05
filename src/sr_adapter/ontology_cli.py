@@ -12,7 +12,7 @@ def add_parser(commands):
 
     parser = commands.add_parser("ontology", help="Ingest raw sources into one reusable local SQLite ontology")
     sub = parser.add_subparsers(dest="ontology_command", required=True)
-    for name in ("ingest", "import", "recover", "list", "search", "inspect", "inspect-path", "status", "tools", "call"):
+    for name in ("ingest", "import", "recover", "list", "search", "inspect", "inspect-path", "evaluate", "status", "tools", "call"):
         command = sub.add_parser(name)
         command.add_argument("--database", required=True, type=Path)
         if name in {"ingest", "import"}:
@@ -29,7 +29,7 @@ def add_parser(commands):
             command.add_argument("--csv-columns", type=int, nargs="+", metavar="COLUMN",
                                  help="Select strictly increasing original one-based CSV or TSV column numbers")
             command.add_argument("--proposal-version", type=int, choices=RAW_PROPOSAL_VERSIONS, default=UNIVERSAL_VERSION,
-                                 help="Generation protocol (default v5, OCR requires v4+). V6 adds cited instance_of and binary xor/iff. V7 adds ordered evidence paths. V8 binds qualifications to path steps. V9 quotes rule targets and qualifications within a provision or row. V10 binds explicit PDF list items to their lead. V11 preserves scopes through nested lists.")
+                                 help="Generation protocol (default v5, OCR requires v4+). V6 adds cited instance_of and binary xor/iff. V7 adds ordered evidence paths. V8 binds qualifications to path steps. V9 quotes rule targets and qualifications within a provision or row. V10 binds explicit PDF list items to their lead. V11 preserves scopes through nested lists. V12 adds quoted Boolean conditions.")
             command.add_argument("--ocr", choices=("auto", "always"), help="Read PDF/image pages locally, retaining pixels for the model")
             command.add_argument("--ocr-engine", choices=("auto", "vision", "tesseract"), default="auto")
             command.add_argument("--ocr-languages", nargs="+", help="Engine-specific language identifiers")
@@ -50,7 +50,7 @@ def add_parser(commands):
         if name == "list":
             command.add_argument("--limit", type=int, default=DEFAULT_LIST_LIMIT)
             command.add_argument("--offset", type=int, default=0)
-        if name in {"inspect", "inspect-path"}:
+        if name in {"inspect", "inspect-path", "evaluate"}:
             command.add_argument("--name", required=True)
             command.add_argument("--snapshot-id", required=True)
         if name == "inspect-path":
@@ -59,6 +59,9 @@ def add_parser(commands):
             command.add_argument("--vocabulary-offset", type=int, default=0, help="Offset from vocabulary_review.next_inspect")
             command.add_argument("--kind", required=True, choices=("claim", "term"))
             command.add_argument("--id", required=True)
+        if name == "evaluate":
+            command.add_argument("--id", required=True)
+            command.add_argument("--facts", type=Path, required=True, help="JSON map from fact ID to true, false or null (use - for stdin)")
         if name in {"status", "recover"}:
             command.add_argument("run_id")
         if name in {"tools", "call"}:
@@ -159,6 +162,22 @@ def handle(args):
     if command == "inspect":
         return inspect_ontology(args.database, **{key: getattr(args, key) for key in
             ("collection", "name", "snapshot_id", "kind", "id", "vocabulary_offset")})
+    if command == "evaluate":
+        from .local_ontology import evaluate_ontology_claim
+
+        def unique_facts(pairs):
+            values = dict(pairs)
+            if len(values) != len(pairs):
+                raise ValueError("Fact IDs must occur once")
+            return values
+
+        source = nullcontext(sys.stdin.buffer) if args.facts == Path("-") else args.facts.open("rb")
+        with source as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("Fact input exceeds 64 KiB")
+        return evaluate_ontology_claim(args.database, collection=args.collection, name=args.name, snapshot_id=args.snapshot_id,
+                                       id=args.id, facts=json.loads(raw, object_pairs_hook=unique_facts))
     if command == "status":
         from .ontology_ingest import ontology_ingestion_status
         return ontology_ingestion_status(args.database, args.run_id)
