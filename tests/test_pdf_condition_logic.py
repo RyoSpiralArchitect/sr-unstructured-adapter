@@ -176,6 +176,10 @@ def test_pdf_logic_checks_cues_on_the_selected_path_and_in_standalone_rules(tmp_
         "第２条 監査期間に限り閲覧を許可する。凍結中は適用外。",
         "第３条 平日に限り申請書は公開の対象外です。",
         "第４条 平日に限り申請書は公開の対象外です。凍結中は適用外。",
+        "第５条 平日に限り、甲または乙が承認した場合に持出を許可する。",
+        "第６条 平日に限り持出を許可する。ただし、凍結中は対象外の扱いとする。",
+        "第７条 以下の記録については、監査期間に限り甲または乙が承認した場合に閲覧を許可する。",
+        "ア 電子記録。",
     ):
         lines.textLine(line)
     pdf.drawText(lines)
@@ -207,12 +211,19 @@ def test_pdf_logic_checks_cues_on_the_selected_path_and_in_standalone_rules(tmp_
             for block, action in (("b6", "公開の対象外です"), ("b7", "公開の対象外です。凍結中は適用外"))
         ]
         return [complete, *omissions, proposal(broad, requirements[1:], subject),
-                proposal(quote("b5", "閲覧を許可する"), standalone), *prohibition]
+                proposal(quote("b5", "閲覧を許可する"), standalone), *prohibition,
+                proposal(quote("b8", "甲または乙が承認した場合に持出を許可する"),
+                         [(stated("condition", "b8", "平日に限り"), ("平日",), None)]),
+                proposal(quote("b9", "持出を許可する"),
+                         [(stated("condition", "b9", "平日に限り"), ("平日",), None)]),
+                proposal(quote("b10", "甲または乙が承認した場合に閲覧を許可する"),
+                         [(stated("condition", "b10", "監査期間に限り"), ("監査期間",), None)],
+                         [quote("b11", "電子記録")])]
 
     run = ingest_ontology_source(path, db, proposal_version=LOGIC_VERSION,
                                  execute=True, complete=lambda wire: units(wire, propose), adapter_id="fixture")
     hits = lookup(db, run, "")
-    assert len(hits) == 10
+    assert len(hits) == 13
     for hit in hits:
         ref = hit["reference"].copy()
         del ref["kind"]
@@ -239,4 +250,7 @@ def test_pdf_logic_checks_cues_on_the_selected_path_and_in_standalone_rules(tmp_
         "An explicit connective in the item is missing from the formula",
         "An explicit item or provision exclusion is missing from the formula",
         "An explicit item or provision exclusion is missing from the formula",
+        "An explicit connective in the item is missing from the formula",
+        "An explicit item or provision exclusion is missing from the formula",
+        "An explicit connective in the item is missing from the formula",
     ]

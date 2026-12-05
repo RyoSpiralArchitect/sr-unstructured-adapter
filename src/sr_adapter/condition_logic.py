@@ -22,12 +22,13 @@ _CONJUNCTION_SEPARATOR = re.compile(r"かつ|および|及び|\band\b", re.I)
 _CONNECTIVES = ((_ALTERNATIVE, "or"), (_CONJUNCTION, "and"))
 _LIMIT = re.compile(r"に限(?:ります|る|り)|のみ")
 _EXCLUSION = re.compile(
-    r"ただし[、，]?[^。！？]{1,300}?(?P<prefaced>(?:対象外|適用外|除外)(?!の)|を除く)"
+    r"ただし[、，]?[^。！？]{1,300}?(?P<prefaced>対象外|適用外|除外|を除く)"
     r"|(?P<bare>(?:対象外|適用外)(?=(?:とする|とします|とし|となる|になる|である|です|だ)?\s*(?:[。．.！？!?、，]|$))"
     r"|除外(?=(?:する|します|される|されます)\s*(?:[。．.！？!?、，]|$))"
     r"|を除く(?=(?:ものとする)?\s*(?:[。．.！？!?、，]|$)))"
 )
 _CLAUSE_BOUNDARY = re.compile(r"[。．.！？!?、，；;]")
+_CONDITIONAL_TARGET = re.compile(r"場合|とき|を(?:得|受け)て|条件と|前提と")
 _SINGLE_SUFFIX = re.compile(r"(?:に限(?:る|り|ります)|は対象外(?:とする)?|は適用外(?:とする)?|は除外する|を除く)[。.]?$")
 Alias = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")]
 
@@ -109,7 +110,7 @@ def _verify_operands(text, spans, connectors, label):
         raise ValueError(f"A {label} after a connective is missing")
 
 
-def _verify_scope(span, target, connectives, guards, *, operative_exclusion):
+def _verify_scope(span, target, connectives, guards, *, operative_exclusion, lead=False):
     text, offset = span["exact"], span["start"]
     restriction_clauses = []
     for pattern, kind, reason in (
@@ -130,12 +131,15 @@ def _verify_scope(span, target, connectives, guards, *, operative_exclusion):
             raise ValueError(reason)
 
     restriction_spans = guards["condition"] + guards["exception"] + restriction_clauses
+    # A lead can name multiple actions. Keep the stricter connective check for
+    # terminal and standalone provisions, where the target may swallow a guard.
+    action_only = lead and not (_CLAUSE_BOUNDARY.search(target["exact"]) or _CONDITIONAL_TARGET.search(target["exact"]))
     for pattern, operator in _CONNECTIVES:
         for cue in pattern.finditer(text):
             start, end = offset + cue.start(), offset + cue.end()
             if (start, end, operator) in connectives:
                 continue
-            if (target["start"] <= start < end <= target["end"]
+            if (action_only and target["start"] <= start < end <= target["end"]
                     and not any(left < end and start < right for left, right in restriction_spans)):
                 continue
             raise ValueError("An explicit connective in the item is missing from the formula")
@@ -206,13 +210,14 @@ def compile_logic(rule, *, id, package, source_id, record, by_id, chain, argumen
     checked = [resolve_text_selector(reading, arg["value"]["selector"])
                for arg in arguments if arg["role"] == NS + "scope"]
     item = by_id[chain[-1] if chain else rule.target.passage]
-    checked.append({"exact": item.text, "start": item.start})
     target = resolve_text_selector(reading, arguments[0]["value"]["selector"])
     target_clause = target["exact"].rstrip("。．.！？!? \t\n")
     operative_exclusion = (rule.status == "asserted" and rule.modality == "prohibited"
                            and not _CLAUSE_BOUNDARY.search(target_clause) and "ただし" not in target_clause)
     for span in checked:
-        _verify_scope(span, target, recognized_connectives, spans_by_kind, operative_exclusion=operative_exclusion)
+        _verify_scope(span, target, recognized_connectives, spans_by_kind, operative_exclusion=operative_exclusion, lead=True)
+    _verify_scope({"exact": item.text, "start": item.start}, target, recognized_connectives, spans_by_kind,
+                  operative_exclusion=operative_exclusion)
     for kind, role, operator in (("condition", REQUIRES, "and"), ("exception", EXCLUDES, "or")):
         ids = groups[kind]
         if ids:
