@@ -26,19 +26,22 @@ _LAYOUT_GAP = re.compile(rf"(?<=[{_JAPANESE}])(?: |\r\n|\n|\r)(?=[{_JAPANESE}])"
 PDF_LAYOUT_POLICY = "japanese_pdf_layout_v1"
 PDF_LINE_SPACE_POLICY = "japanese_pdf_layout_v2"
 _ITEM = re.compile(r"[ア-ン]")
-_LEAD_WRAP = rf"(?<=[{_JAPANESE}])(?:\r\n|\n|\r)(?=[{_JAPANESE}、，])"
+_HORIZONTAL = r"[ \t　]"
+_LEAD_WRAP = rf"(?:\r\n|[\r\n]){_HORIZONTAL}*(?=[^\W_]|[、，])"
+_OPTIONAL_LEAD_WRAP = rf"(?:{_HORIZONTAL}*{_LEAD_WRAP})?"
 
 
 def _list_phrases(*phrases):
-    separator = rf"(?:{_LEAD_WRAP})?"
-    return "(?:" + "|".join(separator.join(phrase) for phrase in phrases) + ")"
+    return "(?:" + "|".join(_OPTIONAL_LEAD_WRAP.join(phrase) for phrase in phrases) + ")"
 
 
-_LEAD_PREFIX = _list_phrases("以下の", "次の", "下記の", "次に掲げる")
+_EXPLICIT_LEAD_PREFIX = _list_phrases("以下の", "下記の", "次に掲げる", "次の各")
+_POSSIBLE_LEAD_PREFIX = _list_phrases("次の")
 _LEAD_SUFFIX = _list_phrases("については", "に関しては", "は")
 _LIST_LEAD = re.compile(
-    rf"(?:^|(?<=[。\n\r]))[ \t　]*(?P<statement>{_LEAD_PREFIX}"
-    rf"(?:[^。\n\r、，]|{_LEAD_WRAP}){{1,80}}{_LEAD_SUFFIX}(?:{_LEAD_WRAP})?[、，][^。]{{1,300}}。)"
+    rf"(?:^|(?<=[。\n\r])){_HORIZONTAL}*(?P<statement>"
+    rf"(?:(?P<explicit>{_EXPLICIT_LEAD_PREFIX})|{_POSSIBLE_LEAD_PREFIX})"
+    rf"(?:[^。\n\r、，]|{_LEAD_WRAP}){{1,80}}{_LEAD_SUFFIX}{_OPTIONAL_LEAD_WRAP}[、，][^。]{{1,300}}。)"
 )
 
 
@@ -197,6 +200,17 @@ class PdfEnumeration:
     resolved: bool
 
 
+def pdf_list_leads(block, marker, *, with_items):
+    """Find original lead intervals, requiring explicit wording when no items were read."""
+    if marker is None:
+        return ()
+    # A lead can begin on the same line as the marker.
+    start = marker.end()
+    return tuple((start + match.start("statement"), start + match.end("statement"))
+                 for match in _LIST_LEAD.finditer(block.text[start:])
+                 if with_items or match["explicit"] is not None)
+
+
 def pdf_enumeration_candidates(blocks):
     """Retain identified lead spans even when the item links are unresolved."""
     groups = {}
@@ -205,20 +219,17 @@ def pdf_enumeration_candidates(blocks):
         markers = block.location["markers"]
         if markers and _ITEM.fullmatch(markers[-1]):
             if parent is not None and parent.id in groups and markers[:-1] == parent.location["markers"]:
-                groups[parent.id][1].append(block)
+                groups[parent.id][2].append(block)
             continue
         parent = block
         marker = _MARKER_V2.match(block.text) if markers else None
         if marker is not None:
-            # The lead can start after the written number on the same line.
-            # Convert the match in the remaining text back to block offsets.
-            start = marker.end()
-            leads = tuple((start + match.start("statement"), start + match.end("statement"))
-                          for match in _LIST_LEAD.finditer(block.text[start:]))
-            if leads:
-                groups[parent.id] = (leads, [])
+            groups[parent.id] = (block, marker, [])
     candidates = {}
-    for parent_id, (leads, items) in groups.items():
+    for parent_id, (block, marker, items) in groups.items():
+        leads = pdf_list_leads(block, marker, with_items=bool(items))
+        if not leads:
+            continue
         labels = {item.location["markers"][-1] for item in items}
         resolved = len(leads) == 1 and bool(items) and len(labels) == len(items)
         candidates[parent_id] = PdfEnumeration(leads, tuple(item.id for item in items), resolved)
