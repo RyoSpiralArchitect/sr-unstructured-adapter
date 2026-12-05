@@ -268,6 +268,9 @@ def test_scoped_logic_withholds_wrong_groups_split_conditions_and_negated_limits
         "第３条 条件「甲または乙」を満たす場合に限りません。撮影を許可する。",
         "第４条 甲または乙の場合に限り、撮影を許可する。",
         "第５条 甲かつ乙並びに丙で撮影を許可する。",
+        "第６条 条件「甲または乙」を満たす場合に限るものではありません。撮影を許可する。",
+        "第７条 甲∨乙∧丙に限り、撮影を許可する。",
+        "第８条 条件「（甲∨乙）∧丙」を満たす場合に限り、撮影を許可する。",
     ):
         lines.textLine(line)
     pdf.drawText(lines)
@@ -298,13 +301,17 @@ def test_scoped_logic_withholds_wrong_groups_split_conditions_and_negated_limits
             proposal("b3", "甲または乙", guard(0, "甲", "乙", operator="or")),
             proposal("b4", "甲または乙", guard(0, "甲", "乙", operator="or")),
             proposal("b5", "甲かつ乙並びに丙", guard(0, "甲", "乙", operator="and")),
+            proposal("b6", "甲または乙", guard(0, "甲", "乙", operator="or")),
+            proposal("b7", "甲∨乙∧丙に限り", guard(0, "甲∨乙∧丙")),
+            proposal("b8", "（甲∨乙）∧丙", grouped),
         ]
 
     receipt = ingest_ontology_source(source, db, proposal_version=SCOPED_LOGIC_VERSION,
                                      execute=True, complete=lambda wire: units(wire, propose), adapter_id="fixture")
-    assert receipt["status"] == "complete" and receipt["claim_count"] == 7
+    assert receipt["status"] == "complete" and receipt["claim_count"] == 10
     results = {hit["reference"]["id"]: hit for hit in lookup(db, receipt, "")}
-    eligible = {"s2-rule-1": "条件「（甲または乙）かつ丙」を満たす場合に限り", "s2-rule-6": "甲または乙の場合に限り"}
+    eligible = {"s2-rule-1": "条件「（甲または乙）かつ丙」を満たす場合に限り", "s2-rule-6": "甲または乙の場合に限り",
+                "s2-rule-10": "条件「（甲∨乙）∧丙」を満たす場合に限り"}
     for id, hit in results.items():
         rule_value = hit["value"]["grounded_rule"]
         ref = {key: value for key, value in hit["reference"].items() if key != "kind"}

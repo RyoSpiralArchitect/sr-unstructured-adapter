@@ -6,11 +6,12 @@ from dataclasses import dataclass, replace
 
 
 _OPEN = {"(": ")", "（": "）"}
-_AND = r"かつ|および|及び|並びに|ならびに|\band\b"
-_OR = r"または|又は|もしくは|若しくは|あるいは|\bor\b"
+_AND = r"かつ|および|及び|並びに|ならびに|\band\b|∧|&&"
+_OR = r"または|又は|もしくは|若しくは|あるいは|\bor\b|∨|\|\|"
 _PREFIX_NOT = r"\bnot\b|¬"
-_POSTFIX_NOT = r"が成立しない|が成立しません|を満たさない|を満たしません|ではない|でない"
+_POSTFIX_NOT = r"が成立しない|が成立しません|を満たさない|を満たしません|ではない|ではありません|でない"
 EXPLICIT_AND = re.compile(_AND, re.I)
+EXPLICIT_OR = re.compile(_OR, re.I)
 EXPLICIT_NEGATION = re.compile(rf"{_PREFIX_NOT}|{_POSTFIX_NOT}", re.I)
 _TOKEN = re.compile(
     rf"(?P<space>\s+)|(?P<open>[(（])|(?P<close>[)）])|(?P<and>{_AND})|(?P<or>{_OR})"

@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
-from .condition_scope import EXPLICIT_AND, EXPLICIT_NEGATION, verify_explicit_scope
+from .condition_scope import EXPLICIT_AND, EXPLICIT_NEGATION, EXPLICIT_OR, verify_explicit_scope
 from .relation_semantics import Name, Term, XSD, _Model, resolve_text_selector
 
 
@@ -22,8 +22,9 @@ _ALTERNATIVE_SEPARATOR = re.compile(r"または|又は|もしくは|若しくは
 _CONJUNCTION = re.compile(r"両方|双方|かつ|および|及び|\bboth\b|\band\b", re.I)
 _CONJUNCTION_SEPARATOR = re.compile(r"かつ|および|及び|\band\b", re.I)
 _CONNECTIVES = ((_ALTERNATIVE, "or"), (_CONJUNCTION, "and"))
+_SCOPED_ALTERNATIVE = re.compile(f"{_ALTERNATIVE.pattern}|{EXPLICIT_OR.pattern}", re.I)
 _SCOPED_CONJUNCTION = re.compile(f"{_CONJUNCTION.pattern}|{EXPLICIT_AND.pattern}", re.I)
-_SCOPED_CONNECTIVES = ((_ALTERNATIVE, "or"), (_SCOPED_CONJUNCTION, "and"))
+_SCOPED_CONNECTIVES = ((_SCOPED_ALTERNATIVE, "or"), (_SCOPED_CONJUNCTION, "and"))
 _LIMIT = re.compile(r"に限(?:ります|る|り)|のみ")
 _EXCLUSION = re.compile(
     r"ただし[、，]?[^。！？]{1,300}?(?P<prefaced>対象外|適用外|除外|を除く)"
@@ -34,11 +35,12 @@ _EXCLUSION = re.compile(
 _CLAUSE_BOUNDARY = re.compile(r"[。．.！？!?、，；;]")
 _CONDITIONAL_TARGET = re.compile(r"場合|とき|を(?:得|受け)て|条件と|前提と")
 _SINGLE_SUFFIX = re.compile(r"(?:に限(?:る|り|ります)|は対象外(?:とする)?|は適用外(?:とする)?|は除外する|を除く)[。.]?$")
-_LIMIT_END = r"場合に限(?:ります|り|る)(?!ます|ません|らない|らず|とは限らない|ものではない)"
+_NEGATED_LIMIT = re.compile(r"場合に限(?:りません|らない|らず|る(?:とは限(?:らない|りません)|ものでは(?:ない|ありません)))")
+_LIMIT_END = rf"(?!{_NEGATED_LIMIT.pattern})場合に限(?:ります|り|る)(?!ます|ません)"
 _QUOTED_REQUIREMENT = re.compile(rf"(?:条件\s*)?「\s*(?P<core>[^「」。！？]{{1,2048}}?)\s*」\s*を満たす\s*{_LIMIT_END}")
 _CASE_LIMIT = re.compile(rf"(?:の\s*|を満たす\s*|が成立する\s*)?{_LIMIT_END}")
 _SPACE = re.compile(r"\s*")
-_NEGATED_LIMIT = re.compile(r"場合に限(?:りません|らない|らず|るとは限らない|るものではない)")
+_UNSUPPORTED_OPERATOR = re.compile(r"[⊕⇒⇔]")
 Alias = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")]
 
 
@@ -112,9 +114,10 @@ def _scoped_intervals(quote, qualifier_kind, facts, formulas, root, operators):
             right = len(text[:suffix.start()].rstrip())
             checked_syntax = True
     core = text[left:right]
-    mixed = _ALTERNATIVE.search(core) and _SCOPED_CONJUNCTION.search(core)
-    extended_and = any(not _CONJUNCTION.fullmatch(cue[0]) for cue in EXPLICIT_AND.finditer(core))
-    explicit = (checked_syntax or mixed or extended_and or EXPLICIT_NEGATION.search(core)
+    mixed = _SCOPED_ALTERNATIVE.search(core) and _SCOPED_CONJUNCTION.search(core)
+    extended = any(not legacy.fullmatch(cue[0]) for pattern, legacy in ((EXPLICIT_AND, _CONJUNCTION), (EXPLICIT_OR, _ALTERNATIVE))
+                   for cue in pattern.finditer(core))
+    explicit = (checked_syntax or mixed or extended or EXPLICIT_NEGATION.search(core)
                 or "not" in operators or re.search(r"[()（）]", core))
     if not explicit:
         _verify_partition(quote, operators, facts.values())
@@ -164,6 +167,8 @@ def _verify_scope(span, target, connectives, guards, *, operative_exclusion, lea
     text, offset = span["exact"], span["start"]
     if scoped_logic and _NEGATED_LIMIT.search(text):
         raise ValueError("An explicitly negated limit requires review")
+    if scoped_logic and _UNSUPPORTED_OPERATOR.search(text):
+        raise ValueError("An unsupported source connective requires review")
     restriction_clauses = []
     for pattern, kind, reason in (
         (_LIMIT, "condition", "An explicit scope limit is missing from the formula"),
