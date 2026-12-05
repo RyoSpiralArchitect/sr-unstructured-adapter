@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import re
+from unicodedata import category
 
 from .relation_semantics import resolve_text_selector
 
@@ -25,9 +26,19 @@ _LAYOUT_GAP = re.compile(rf"(?<=[{_JAPANESE}])(?: |\r\n|\n|\r)(?=[{_JAPANESE}])"
 PDF_LAYOUT_POLICY = "japanese_pdf_layout_v1"
 PDF_LINE_SPACE_POLICY = "japanese_pdf_layout_v2"
 _ITEM = re.compile(r"[ア-ン]")
+_LEAD_WRAP = rf"(?<=[{_JAPANESE}])(?:\r\n|\n|\r)(?=[{_JAPANESE}、，])"
+
+
+def _list_phrases(*phrases):
+    separator = rf"(?:{_LEAD_WRAP})?"
+    return "(?:" + "|".join(separator.join(phrase) for phrase in phrases) + ")"
+
+
+_LEAD_PREFIX = _list_phrases("以下の", "次の", "下記の", "次に掲げる")
+_LEAD_SUFFIX = _list_phrases("については", "に関しては", "は")
 _LIST_LEAD = re.compile(
-    r"(?:^|(?<=[。\n]))[ \t　]*(?P<statement>(?:以下の|次の|下記の|次に掲げる)"
-    r"[^。\n、]{1,80}(?:については|に関しては|は)[、，][^。]{1,300}。)"
+    rf"(?:^|(?<=[。\n\r]))[ \t　]*(?P<statement>{_LEAD_PREFIX}"
+    rf"(?:[^。\n\r、，]|{_LEAD_WRAP}){{1,80}}{_LEAD_SUFFIX}(?:{_LEAD_WRAP})?[、，][^。]{{1,300}}。)"
 )
 
 
@@ -179,32 +190,58 @@ def numbered_pdf(record, *, legacy=False):
     return kind == "pdf" or (not legacy and kind == "ocr_page" and record.get("grounding") == "source_text")
 
 
-def pdf_enumerations(blocks):
-    """Find explicit enumerations under concrete parent blocks in source order."""
+@dataclass(frozen=True)
+class PdfEnumeration:
+    leads: tuple[tuple[int, int], ...]
+    items: tuple[str, ...]
+    resolved: bool
+
+
+def pdf_enumeration_candidates(blocks):
+    """Retain identified lead spans even when the item links are unresolved."""
     groups = {}
-    parent = lead = None
+    parent = None
     for block in blocks:
         markers = block.location["markers"]
         if markers and _ITEM.fullmatch(markers[-1]):
-            if lead is not None and markers[:-1] == parent.location["markers"]:
-                groups.setdefault(parent.id, {"lead": lead, "items": []})["items"].append(block)
+            if parent is not None and parent.id in groups and markers[:-1] == parent.location["markers"]:
+                groups[parent.id][1].append(block)
             continue
         parent = block
-        lead = None
         marker = _MARKER_V2.match(block.text) if markers else None
         if marker is not None:
             # The lead can start after the written number on the same line.
             # Convert the match in the remaining text back to block offsets.
             start = marker.end()
-            candidates = list(_LIST_LEAD.finditer(block.text[start:]))
-            if len(candidates) == 1:
-                left, right = candidates[0].span("statement")
-                lead = start + left, start + right
+            leads = tuple((start + match.start("statement"), start + match.end("statement"))
+                          for match in _LIST_LEAD.finditer(block.text[start:]))
+            if leads:
+                groups[parent.id] = (leads, [])
+    candidates = {}
+    for parent_id, (leads, items) in groups.items():
+        labels = {item.location["markers"][-1] for item in items}
+        resolved = len(leads) == 1 and bool(items) and len(labels) == len(items)
+        candidates[parent_id] = PdfEnumeration(leads, tuple(item.id for item in items), resolved)
+    return candidates
+
+
+def pdf_enumerations(blocks):
+    """Find explicit enumerations with an unambiguous lead and direct items."""
     return {
-        parent_id: (group["lead"], [item.id for item in group["items"]])
-        for parent_id, group in groups.items()
-        if len({item.location["markers"][-1] for item in group["items"]}) == len(group["items"])
+        parent_id: (candidate.leads[0], list(candidate.items))
+        for parent_id, candidate in pdf_enumeration_candidates(blocks).items()
+        if candidate.resolved
     }
+
+
+def pdf_item_has_content(passage, start, end):
+    """Require item text or a meaningful symbol beyond its printed marker."""
+    marker = _MARKER_V2.match(passage.text)
+    if marker is None or marker.lastgroup != "item":
+        return False
+    start = max(start - passage.start, marker.end())
+    end -= passage.start
+    return any(category(character)[0] in "LNS" for character in passage.text[start:end])
 
 
 def passages(record, table, *, legacy=False):

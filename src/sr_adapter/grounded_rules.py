@@ -6,7 +6,9 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from .relation_semantics import ClaimModality, ClaimStatus, Name, Term, Text, _Model, resolve_text_selector
-from .rule_passages import numbered_pdf, passages, pdf_enumerations, pdf_layout_quote
+from .rule_passages import (
+    numbered_pdf, passages, pdf_enumeration_candidates, pdf_enumerations, pdf_item_has_content, pdf_layout_quote,
+)
 
 
 RULE_VERSION = 9
@@ -137,11 +139,13 @@ def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout, legacy, 
     enumeration = (enumerations or {}).get(parent_id)
     on_pdf = numbered_pdf(record, legacy=legacy)
     off_parent = {q.passage for _, q in refs if q.passage != parent_id}
-    if enumerations is not None and on_pdf and off_parent and (
-        enumeration is None or len(off_parent) != 1 or not off_parent.issubset(enumeration[1])
-        or not any(q.passage in off_parent for q in rule.subjects)
+    item_required = enumerations is not None and on_pdf and bool(off_parent)
+    if item_required and (
+        enumeration is None or not enumeration.resolved or len(off_parent) != 1
+        or not off_parent.issubset(enumeration.items)
     ):
         raise ValueError("Quotation outside target PDF block or single enumerated item")
+    has_item_subject = False
     reading = record["text" if table == "evidence" else "label"]
     for role, quote in refs:
         passage = by_id.get(quote.passage)
@@ -161,18 +165,25 @@ def _arguments(rule, record, table, by_id, source_id, allow_pdf_layout, legacy, 
             aligned.append({"position": len(arguments), "role": role, "passage": passage.id,
                             "proposed_exact": quote.exact, "source_exact": original})
         if enumeration is not None and passage.id == parent_id:
-            start, end = enumeration[0]
             span = resolve_text_selector(reading, selector)
-            lead_start, lead_end = passage.start + start, passage.start + end
-            in_lead = lead_start <= span["start"] < span["end"] <= lead_end
-            overlaps_lead = span["start"] < lead_end and lead_start < span["end"]
-            if (off_parent and not in_lead) or (role == "target" and overlaps_lead and not off_parent):
+            start, end = span["start"] - passage.start, span["end"] - passage.start
+            if item_required:
+                lead_start, lead_end = enumeration.leads[0]
+                compatible = lead_start <= start < end <= lead_end
+            else:
+                compatible = not any(start < lead_end and lead_start < end for lead_start, lead_end in enumeration.leads)
+            if not compatible:
                 raise ValueError("Enumerated rule requires its lead statement and one item")
+        elif item_required and role == "subject" and passage.id in off_parent:
+            span = resolve_text_selector(reading, selector)
+            has_item_subject |= pdf_item_has_content(passage, span["start"], span["end"])
         key = (role, selector["exact"], selector["occurrence"])
         if key in seen:
             raise ValueError(f"{role}: duplicate quotation")
         seen.add(key)
         arguments.append({"role": NS + role, "value": {"kind": "source", "node_id": source_id, "selector": selector}})
+    if item_required and not has_item_subject:
+        raise ValueError("Enumerated rule requires a quotation of the item's subject text")
     return arguments, aligned
 
 
@@ -191,7 +202,7 @@ def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enum
         record, table = binding["record"], binding["table"]
         blocks = passages(record, table, legacy=legacy)
         by_id = {p.id: p for p in blocks}
-        enumerations = pdf_enumerations(blocks) if enumerate_pdf and numbered_pdf(record) else None
+        enumerations = pdf_enumeration_candidates(blocks) if enumerate_pdf and numbered_pdf(record) else None
         claim_ids, rejected = [], 0
         for i, rule in enumerate(unit.rules):
             key = f"{alias}-rule-{i + 1}"
