@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import re
+from unicodedata import category
 
 from .relation_semantics import resolve_text_selector
 
@@ -25,9 +26,19 @@ _LAYOUT_GAP = re.compile(rf"(?<=[{_JAPANESE}])(?: |\r\n|\n|\r)(?=[{_JAPANESE}])"
 PDF_LAYOUT_POLICY = "japanese_pdf_layout_v1"
 PDF_LINE_SPACE_POLICY = "japanese_pdf_layout_v2"
 _ITEM = re.compile(r"[ア-ン]")
+_LEAD_WRAP = rf"(?<=[{_JAPANESE}])(?:\r\n|\n|\r)(?=[{_JAPANESE}、，])"
+
+
+def _list_phrases(*phrases):
+    separator = rf"(?:{_LEAD_WRAP})?"
+    return "(?:" + "|".join(separator.join(phrase) for phrase in phrases) + ")"
+
+
+_LEAD_PREFIX = _list_phrases("以下の", "次の", "下記の", "次に掲げる")
+_LEAD_SUFFIX = _list_phrases("については", "に関しては", "は")
 _LIST_LEAD = re.compile(
-    r"(?:^|(?<=[。\n]))[ \t　]*(?P<statement>(?:以下の|次の|下記の|次に掲げる)"
-    r"[^。\n、]{1,80}(?:については|に関しては|は)[、，][^。]{1,300}。)"
+    rf"(?:^|(?<=[。\n\r]))[ \t　]*(?P<statement>{_LEAD_PREFIX}"
+    rf"(?:[^。\n\r、，]|{_LEAD_WRAP}){{1,80}}{_LEAD_SUFFIX}(?:{_LEAD_WRAP})?[、，][^。]{{1,300}}。)"
 )
 
 
@@ -191,59 +202,79 @@ def numbered_pdf(record, *, legacy=False):
     return kind == "pdf" or (not legacy and kind == "ocr_page" and record.get("grounding") == "source_text")
 
 
-def _lead_statements(block, marker):
-    if marker is None:
-        return []
-    # The lead can start after the written number on the same line.
-    start = marker.end()
-    return [(start + m.start("statement"), start + m.end("statement"))
-            for m in _LIST_LEAD.finditer(block.text[start:])]
+@dataclass(frozen=True)
+class PdfEnumeration:
+    leads: tuple[tuple[int, int], ...]
+    items: tuple[str, ...]
+    resolved: bool
 
 
-def pdf_enumerations(blocks, *, nested=False, unresolved_items=None):
-    """Find explicit enumerations under concrete parent blocks in source order."""
+def pdf_enumeration_candidates(blocks, *, nested=False, unresolved_items=None):
+    """Retain identified lead spans even when the item links are unresolved."""
     groups = {}
     parent = section = None
-    leads = section_leads = []
     nested_child = False
     for block in blocks:
         markers = block.location["markers"]
         if markers and _ITEM.fullmatch(markers[-1]):
-            if (len(leads) == 1 or (nested and (leads or nested_child))) and markers[:-1] == parent.location["markers"]:
-                groups.setdefault(parent.id, {"leads": leads, "items": []})["items"].append(block)
+            if (parent is not None and (parent.id in groups or nested_child)
+                    and markers[:-1] == parent.location["markers"]):
+                groups.setdefault(parent.id, ((), []))[1].append(block)
             continue
-        marker = _MARKER_V2.match(block.text) if markers else None
-        leads = _lead_statements(block, marker)
-        if nested and leads:
-            groups[block.id] = {"leads": leads, "items": []}
-        nested_child = False
-        if nested and marker is not None:
-            if marker.lastgroup == "section":
-                section, section_leads = block, leads
-            elif (marker.lastgroup == "paragraph" and section_leads
-                  and markers[:-1] == section.location["markers"]):
-                groups.setdefault(section.id, {"leads": section_leads, "items": []})["items"].append(block)
-                nested_child = True
         parent = block
-    result = {}
-    unresolved = []
-    for parent_id, group in groups.items():
-        items = group["items"]
-        lead = group["leads"][0] if len(group["leads"]) == 1 else None
-        unique = len({item.location["markers"][-1] for item in items}) == len(items)
+        nested_child = False
+        marker = _MARKER_V2.match(block.text) if markers else None
+        if marker is not None:
+            # The lead can start after the written number on the same line.
+            # Convert the match in the remaining text back to block offsets.
+            start = marker.end()
+            leads = tuple((start + match.start("statement"), start + match.end("statement"))
+                          for match in _LIST_LEAD.finditer(block.text[start:]))
+            if leads:
+                groups[parent.id] = (leads, [])
+            if nested and marker.lastgroup == "section":
+                section = block
+            elif (nested and marker.lastgroup == "paragraph" and section is not None
+                  and section.id in groups and markers[:-1] == section.location["markers"]):
+                groups[section.id][1].append(block)
+                nested_child = True
+    candidates = {}
+    for parent_id, (leads, items) in groups.items():
+        labels = {item.location["markers"][-1] for item in items}
         same_level = len({len(item.location["markers"]) for item in items}) == 1
-        if lead is not None and unique and (not nested or same_level):
-            result[parent_id] = (lead, [item.id for item in items])
-        elif nested:
-            result[parent_id] = (lead, [])
-            unresolved.extend(item.id for item in items)
+        resolved = len(leads) == 1 and bool(items) and len(labels) == len(items) and (not nested or same_level)
+        candidates[parent_id] = PdfEnumeration(leads, tuple(item.id for item in items), resolved)
     if unresolved_items is not None:
+        unresolved = [item for candidate in candidates.values() if not candidate.resolved for item in candidate.items]
         while unresolved:
             child = unresolved.pop()
             if child not in unresolved_items:
                 unresolved_items.add(child)
-                unresolved.extend(item.id for item in groups.get(child, {}).get("items", []))
-    return result
+                if child in candidates:
+                    unresolved.extend(candidates[child].items)
+    return candidates
+
+
+def pdf_enumerations(blocks, *, nested=False, unresolved_items=None):
+    """Present direct list links, including unresolved branches in nested lists."""
+    return {
+        parent_id: (candidate.leads[0] if len(candidate.leads) == 1 else None,
+                    list(candidate.items) if candidate.resolved else [])
+        for parent_id, candidate in pdf_enumeration_candidates(
+            blocks, nested=nested, unresolved_items=unresolved_items,
+        ).items()
+        if nested or candidate.resolved
+    }
+
+
+def pdf_item_has_content(passage, start, end):
+    """Require item text or a meaningful symbol beyond its printed marker."""
+    marker = _MARKER_V2.match(passage.text)
+    if marker is None or marker.lastgroup not in ("item", "paragraph"):
+        return False
+    start = max(start - passage.start, marker.end())
+    end -= passage.start
+    return any(category(character)[0] in "LNS" for character in passage.text[start:end])
 
 
 def passages(record, table, *, legacy=False):

@@ -4,11 +4,12 @@ import json
 import sqlite3
 from contextlib import closing
 
+import pytest
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen.canvas import Canvas
 
-from sr_adapter.grounded_rules import ENUMERATION_VERSION
+from sr_adapter.grounded_rules import ENUMERATION_VERSION, RuleProposal, compile_rules
 from sr_adapter.local_ontology import read_ontology_source, search_ontology
 from sr_adapter.ontology_ingest import ingest_ontology_source
 from sr_adapter.ontology_recovery import recover_ontology_ingestion
@@ -26,7 +27,8 @@ def test_one_enumerated_item_and_its_lead_survive_offline_recovery(tmp_path, mon
         "３） 期間",
         "期間は一年です。",
         "４） 対象",
-        "以下の資料については、公開の対象外です。",
+        "以下の資料",
+        "については、公開の対象外です。",
         "問い合わせは窓口まで。",
         "ア 紋章の資料",
         "イ 明示的に許諾された",
@@ -43,7 +45,7 @@ def test_one_enumerated_item_and_its_lead_survive_offline_recovery(tmp_path, mon
 
     def propose(record):
         assert record["enumerations"] == [{
-            "parent": "b2", "lead": "以下の資料については、公開の対象外です。",
+            "parent": "b2", "lead": "以下の資料\nについては、公開の対象外です。",
             "items": ["b3", "b4"],
         }]
         lead = quote("b2", "公開の対象外です")
@@ -64,6 +66,9 @@ def test_one_enumerated_item_and_its_lead_survive_offline_recovery(tmp_path, mon
             rule(quote("b3", "紋章の資料"), details=[lead]),  # Reverse borrowing.
             rule(quote("b1", "期間は一年です"), subjects=[first]),  # Previous section.
             rule(quote("b5", "別の定義"), subjects=[quote("b6", "追加資料")]),  # No announcing sentence.
+            rule(lead, subjects=[quote("b3", "ア")]),  # Marker alone does not name the subject.
+            rule(lead, subjects=[quote("b3", " ")]),  # An item-space quote carries no subject text.
+            rule(quote("b2", "問い合わせは窓口まで"), details=[lead]),  # Unbound detail from the lead.
         ]
 
     def interrupt(*args, **kwargs):
@@ -77,7 +82,7 @@ def test_one_enumerated_item_and_its_lead_survive_offline_recovery(tmp_path, mon
     document.unlink()
     run = recover_ontology_ingestion(db, failed["run_id"])
     assert (run["status"], run["submitted_requests"], run["claim_count"], run["withheld_rule_count"]) == (
-        "complete", 0, 2, 11,
+        "complete", 0, 2, 14,
     )
     first, = lookup(db, run, "紋章")
     second, = lookup(db, run, "許諾")
@@ -107,13 +112,36 @@ def test_one_enumerated_item_and_its_lead_survive_offline_recovery(tmp_path, mon
         review = json.loads(connection.execute(
             "SELECT data FROM sro_files WHERE archive_id=? AND path='review.json'", (run["archive_id"],)
         ).fetchone()[0])
-    assert [item["pointer"] for item in review["withheld_rules"]] == [f"/units/0/rules/{i}" for i in range(2, 13)]
+    assert [item["pointer"] for item in review["withheld_rules"]] == [f"/units/0/rules/{i}" for i in range(2, 16)]
 
 
 def test_repeated_item_labels_and_ambiguous_intro_do_not_define_an_enumeration():
     text = ("４） 対象\n以下の資料については、公開の対象外です。\nア 一件目\nア 二件目\n"
             "５） 別の対象\n次の資料については、保管する。\n以下の資料については、再審査する。\nア 一件目\n")
     assert pdf_enumerations(passages({"source_kind": "pdf", "text": text}, "evidence")) == {}
+
+
+@pytest.mark.parametrize("tail", [
+    "ア 一件目\nア 二件目\n",
+    "次の資料については、再審査する。\nア 一件目\nイ 二件目\n",
+    "",
+])
+def test_unresolved_items_withhold_lead_and_preserve_independent_rule(tail):
+    text = "４） 対象\n以下の資料については、公開の対象外です。\n問い合わせは窓口まで。\n" + tail
+    record = {"source_kind": "pdf", "text": text}
+    candidates = [rule(quote("b1", "公開の対象外です")), rule(quote("b1", "問い合わせは窓口まで"))]
+    if tail:
+        candidates.append(rule(quote("b1", "公開の対象外です"), subjects=[quote("b2", "一件目")]))
+    if "再審査" in tail:
+        candidates.append(rule(quote("b1", "再審査する")))
+    result, withheld, _, _ = compile_rules(
+        RuleProposal.model_validate({"units": [{"source_id": "s1", "rules": candidates, "unresolved": ""}], "notes": []}),
+        {"coverage_units": ["s1"], "records": [{"source_id": "s1", "package_id": "p1"}]},
+        {"s1": {"record": record, "table": "evidence"}},
+        allow_pdf_layout=True, legacy=False, enumerate_pdf=True,
+    )
+    assert result["coverage"][0]["claim_ids"] == ["s1-rule-2"]
+    assert [item["pointer"] for item in withheld] == [f"/units/0/rules/{i}" for i in range(len(candidates)) if i != 1]
 
 
 def test_inline_numbered_lead_keeps_its_original_character_start():

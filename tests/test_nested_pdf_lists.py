@@ -140,6 +140,10 @@ def test_missing_members_leave_their_introducing_statements_unresolved(tmp_path)
         "（２）以下の資料については、休日に限る。",
         "ア 赤の資料",
         "第２条 以下の資料については、館外搬出を許可する。",
+        "第３条 以下の資料については、複製を許可する。",
+        "次の資料については、廃棄を許可する。",
+        "申請書を保管する。",
+        "ア 青の資料",
     ):
         text.textLine(line)
     canvas.drawText(text)
@@ -147,7 +151,7 @@ def test_missing_members_leave_their_introducing_statements_unresolved(tmp_path)
 
     def propose(record):
         assert [(item["parent"], item["items"]) for item in record["enumerations"]] == [
-            ("b1", ["b2", "b3"]), ("b2", []), ("b3", ["b4"]), ("b5", []),
+            ("b1", ["b2", "b3"]), ("b2", []), ("b3", ["b4"]), ("b5", []), ("b6", []),
         ]
         action = quote("b1", "閲覧を許可する")
         return [
@@ -155,17 +159,24 @@ def test_missing_members_leave_their_introducing_statements_unresolved(tmp_path)
             rule(quote("b2", "平日に限る")),
             rule(quote("b5", "館外搬出を許可する")),
             rule(action, subjects=[quote("b4", "赤の資料")]),
+            rule(action, subjects=[quote("b4", "ア")]),
             rule(quote("b1", "台帳を保管する")),
+            rule(quote("b6", "複製を許可する")),
+            rule(quote("b6", "申請書を保管する")),
+            rule(quote("b6", "申請書を保管する"), {"kind": "condition", **quote("b6", "次の資料については")}),
         ]
 
     run = ingest_ontology_source(pdf_path, db, proposal_version=NESTED_ENUMERATION_VERSION,
                                  execute=True, adapter_id="fixture", complete=lambda wire: units(wire, propose))
-    assert (run["status"], run["claim_count"], run["withheld_rule_count"]) == ("complete", 2, 3)
+    assert (run["status"], run["claim_count"], run["withheld_rule_count"]) == ("complete", 3, 6)
     surviving, = lookup(db, run, "赤の資料")
     assert surviving["value"]["grounded_rule"]["enumeration"]["path"] == ["b1", "b3", "b4"]
     independent, = lookup(db, run, "台帳を保管する")
     assert "scope" not in independent["value"]["grounded_rule"]
+    other_independent, = lookup(db, run, "申請書を保管する")
+    assert "scope" not in other_independent["value"]["grounded_rule"]
     assert not lookup(db, run, "館外搬出を許可する")
+    assert not lookup(db, run, "複製を許可する")
 
 
 def test_ambiguous_child_hierarchies_keep_their_physical_members_for_validation():
