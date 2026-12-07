@@ -129,7 +129,7 @@ def test_boundary_logic_requires_full_secondary_clauses_and_preserves_raw_wraps(
     lines = pdf.beginText(40, 760)
     lines.setFont("HeiseiMin-W3", 12)
     for line in (
-        "第１条 甲の場合に限り、撮影を許可する。責任者の承認を得ることを条件とする。凍結中は対",
+        "第１条 甲の場合に限り、撮影を許可する。責任者の承認を得ることを条件とする。ただし凍結中は対",
         "象外。",
         "第２条 甲、乙、丙のいずれかに限り、撮影を許可する。",
         "第３条 （甲または乙）の一方のみとまでは言えない、二人そろうときも撮影を許可する。",
@@ -145,12 +145,12 @@ def test_boundary_logic_requires_full_secondary_clauses_and_preserves_raw_wraps(
 
     def propose(_):
         first = stated("condition", "b1", "甲の場合に限り")
-        limited = stated("condition", "b1", approved + "ことを条件とする")
-        frozen = stated("exception", "b1", "凍結中は対\n象外")
+        limited = stated("condition", "b1", approved + "ことを条件とする。")
+        frozen = stated("exception", "b1", "ただし凍結中は対\n象外。")
         target = quote("b1", "撮影を許可する")
         return [
             dict(rule(target, first, limited, frozen), logic=[guard(0, "甲"), guard(1, approved), guard(2, "凍結中")]),
-            dict(rule(target, first, stated("condition", "b1", "得ることを条件とする"), frozen),
+            dict(rule(target, first, stated("condition", "b1", "得ることを条件とする。"), frozen),
                  logic=[guard(0, "甲"), guard(1, "得る"), guard(2, "凍結中")]),
             dict(rule(target, first, limited), logic=[guard(0, "甲"), guard(1, approved)]),
             dict(rule(target, first), logic=None),
@@ -173,6 +173,7 @@ def test_boundary_logic_requires_full_secondary_clauses_and_preserves_raw_wraps(
     claims = sorted(lookup(db, run, ""), key=lambda item: item["reference"]["id"])
     assert len(claims) == 8
     active = claims[0]["value"]["grounded_rule"]["condition_logic"]
+    assert "ただし凍結中は対\n象外。" in {n["quote"]["exact"] for n in active["nodes"] if "quote" in n}
     facts = {n["label"]: n["id"] for n in active["nodes"] if n["operator"] == "fact"}
     ref = {k: v for k, v in claims[0]["reference"].items() if k != "kind"}
     assert evaluate_ontology_claim(db, **ref, facts={facts["甲"]: True, facts[approved]: True, facts["凍結中"]: False})[
@@ -181,7 +182,7 @@ def test_boundary_logic_requires_full_secondary_clauses_and_preserves_raw_wraps(
         "applicability"] == "does_not_apply"
     expected = [
         ("missing_requirement", "責任者の承認を得ることを条件とする"),
-        ("missing_exclusion", "凍結中は対\n象外"),
+        ("missing_exclusion", "ただし凍結中は対\n象外"),
         ("no_formula_proposed", "甲の場合に限り"),
         ("source_scope_unverified", "いずれか"),
         ("source_scope_unverified", "のみとまでは言えない"),

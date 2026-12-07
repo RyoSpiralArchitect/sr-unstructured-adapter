@@ -49,6 +49,7 @@ _UNSUPPORTED_BOUNDARY_OPERATOR = re.compile(r"[⇒⇔]")
 _ADDITIONAL_REQUIREMENT = re.compile(r"ことを(?:条件|要件)と(?:する|します)(?!ものでは|とは限)")
 _ADDITIONAL_EXCLUSION = re.compile(r"(?:対象に含め|適用し)(?:ない|ません)")
 _BOUNDARY_EXCEPTION_END = re.compile(r"は(?:(?:対象外|適用外)(?:とする|とします|です)?|(?:対象に含め|適用し)(?:ない|ません))$")
+_EXCEPTION_INTRODUCTION = re.compile(r"\s*ただし[、，,]?\s*")
 _CHOICE_CONTINUATION = re.compile(
     r"のみならず|だけでなく|(?:のみ|だけ)(?:と(?:まで)?は言え(?:ない|ません)|にとどまら(?:ない|ず)|に限定され(?:ない|ません))"
 )
@@ -150,23 +151,29 @@ def extend_condition_quote(reading, passage, selector):
 
 def _scoped_intervals(quote, qualifier_kind, facts, formulas, root, operators, *, boundary_logic=False):
     text = quote["exact"]
+    syntax = text
+    if boundary_logic:
+        syntax = text.rstrip()
+        if syntax.endswith(("。", "．", ".")):
+            syntax = syntax[:-1].rstrip()
     left, right = 0, len(text)
     checked_syntax = False
     if qualifier_kind == "condition":
-        wrapper = _QUOTED_REQUIREMENT.fullmatch(text)
-        suffix = _CASE_LIMIT.search(text) if wrapper is None else None
+        wrapper = _QUOTED_REQUIREMENT.fullmatch(syntax)
+        suffix = _CASE_LIMIT.search(syntax) if wrapper is None else None
         if wrapper is not None:
             left, right = wrapper.span("core")
             checked_syntax = True
-        elif suffix is not None and suffix.end() == right:
-            right = len(text[:suffix.start()].rstrip())
+        elif suffix is not None and suffix.end() == len(syntax):
+            right = len(syntax[:suffix.start()].rstrip())
             checked_syntax = True
     if boundary_logic and not checked_syntax:
-        folded = pdf_layout_fold(text)
+        folded = pdf_layout_fold(syntax)
         pattern = _ADDITIONAL_REQUIREMENT if qualifier_kind == "condition" else _BOUNDARY_EXCEPTION_END
         suffix = pattern.search(folded)
         if suffix is not None and suffix.end() == len(folded):
-            right = pdf_layout_offsets(text, 0, suffix.start())[1]
+            intro = _EXCEPTION_INTRODUCTION.match(folded) if qualifier_kind == "exception" else None
+            left, right = pdf_layout_offsets(syntax, intro.end() if intro is not None else 0, suffix.start())
             right = len(text[:right].rstrip())
             checked_syntax = True
     core = text[left:right]
