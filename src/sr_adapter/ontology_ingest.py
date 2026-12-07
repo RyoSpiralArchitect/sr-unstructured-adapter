@@ -181,9 +181,9 @@ def _request_key(source_name, source_hash, provider, model, first_request, plan,
     # Omitting the version retains the historical v3 native/v4 OCR identity.
     version = (OCR_VERSION if plan is not None else STRUCTURAL_VERSION) if proposal_version is None else proposal_version
     if type(version) is not int or version not in RAW_PROPOSAL_VERSIONS:
-        raise ValueError("Raw ingestion requires proposal version 3 through 13")
+        raise ValueError("Raw ingestion requires proposal version 3 through 14")
     if plan is not None and version < OCR_VERSION:
-        raise ValueError("OCR ingestion requires proposal version 4 through 13")
+        raise ValueError("OCR ingestion requires proposal version 4 through 14")
     if plan is None:
         fields = {"version": 1, "source_name": source_name, "source_sha256": source_hash,
             "provider": provider, "request": first_request, "proposal_instructions": INSTRUCTIONS_V2,
@@ -296,13 +296,14 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
     and binary xor/iff expressions, v7 for ordered paths, v8 for source-bound step
     qualifiers, v9 for locally quoted rules, v10 for explicit PDF enumerations,
     v11 for nested list scopes, v12 for Boolean conditions, or v13 for conditions
-    with explicit grouping and negation. OCR supports v4 and later.
+    with explicit grouping and negation. V14 adds explicit exclusive choice and
+    records the source of withheld conditions. OCR supports v4 and later.
     """
     source = Path(source)
     if type(proposal_version) is not int or proposal_version not in RAW_PROPOSAL_VERSIONS:
-        raise ValueError("Raw ingestion requires proposal version 3 through 13")
+        raise ValueError("Raw ingestion requires proposal version 3 through 14")
     if ocr is not None and proposal_version < OCR_VERSION:
-        raise ValueError("OCR ingestion requires proposal version 4 through 13")
+        raise ValueError("OCR ingestion requires proposal version 4 through 14")
     if complete is not None and (not callable(complete) or not isinstance(adapter_id, str) or not adapter_id.strip()):
         raise ValueError("A host model callable requires a stable adapter_id for replay and reuse")
     if complete is None and adapter_id is not None:

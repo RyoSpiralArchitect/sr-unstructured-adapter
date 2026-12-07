@@ -65,8 +65,8 @@ def inspect_vocabulary(connection, semantics, snapshot_id, selected_iris, offset
             raise ValueError("Unknown ontology vocabulary policy")
         from .narrative import _json_response
         from .grounded_rules import (
-            LOGIC_VERSION, NESTED_ENUMERATION_VERSION, RULE_AUTHOR, RULE_VERSION, RULE_VERSIONS,
-            SCOPED_LOGIC_VERSION, rule_terms,
+            BOUNDARY_LOGIC_VERSION, LOGIC_VERSION, NESTED_ENUMERATION_VERSION, RULE_AUTHOR, RULE_VERSION, RULE_VERSIONS,
+            rule_terms,
         )
         from .semantic_proposals import ProposalConfig, _proposal_model
         config = ProposalConfig.model_validate(read_json("config.json", 65536))
@@ -83,7 +83,8 @@ def inspect_vocabulary(connection, semantics, snapshot_id, selected_iris, offset
         if config.version in RULE_VERSIONS:
             terms = rule_terms(
                 nested=config.version >= NESTED_ENUMERATION_VERSION,
-                logical=config.version in (LOGIC_VERSION, SCOPED_LOGIC_VERSION),
+                logical=config.version >= LOGIC_VERSION,
+                boundary_logic=config.version == BOUNDARY_LOGIC_VERSION,
             )
             fixed = sorted((term.model_dump() for term in terms), key=canonical_json)
             if fixed != expected_terms:

@@ -6,7 +6,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen.canvas import Canvas
 
-from sr_adapter.grounded_rules import LOGIC_VERSION, SCOPED_LOGIC_VERSION
+from sr_adapter.grounded_rules import BOUNDARY_LOGIC_VERSION, LOGIC_VERSION, SCOPED_LOGIC_VERSION
 from sr_adapter.local_ontology import evaluate_ontology_claim, import_ontology
 from sr_adapter.ontology_ingest import _source_bundle
 from sr_adapter.relation_dataset_store import _save_snapshot
@@ -60,3 +60,148 @@ def test_explicit_condition_scope_roundtrips_under_its_version(tmp_path):
         assert len(facts) == 2
         assert evaluate_ontology_claim(db, **ref, facts=facts)["applicability"] == "applies"
         assert evaluate_ontology_claim(db, **ref, facts={})["applicability"] == "undetermined"
+
+
+def test_boundary_logic_roundtrips_exclusive_choice_and_withheld_evidence(tmp_path):
+    buffer = BytesIO()
+    pdf = Canvas(buffer)
+    pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3"))
+    lines = pdf.beginText(40, 760)
+    lines.setFont("HeiseiMin-W3", 12)
+    expression = "甲 XOR 乙"
+    condition = f"条件「{expression}」を満たす場合に限り"
+    target = "資料の館外貸出を許可する"
+    lines.textLine(f"第１条 {condition}、{target}。")
+    pdf.drawText(lines)
+    pdf.save()
+    inputs = _source_bundle(buffer.getvalue(), "boundary.pdf", tmp_path)
+    scoped = proposal_request(inputs, model="fixture", version=SCOPED_LOGIC_VERSION)
+    boundary = proposal_request(inputs, model="fixture", version=BOUNDARY_LOGIC_VERSION)
+
+    def operators(request):
+        schema = request["text"]["format"]["schema"]
+        return {operator for definition in schema["$defs"].values()
+                for operator in definition.get("properties", {}).get("operator", {}).get("enum", [])}
+
+    assert operators(boundary) == operators(scoped) | {"xor"}
+    assert boundary["input"][1] == scoped["input"][1]
+
+    def propose(_):
+        return [dict(rule(quote("b1", target), stated("condition", "b1", expression)),
+                     logic=[guard(0, "甲", "乙", operator=operator)]) for operator in ("xor", "or")]
+
+    response = units(boundary, propose)
+    manifest, files = render_semantic_proposal(inputs, model="fixture", response=response, version=BOUNDARY_LOGIC_VERSION)
+    folder = tmp_path / "boundary"
+    _save_snapshot(folder, files, manifest)
+    assert verify_semantic_proposal(folder) == (manifest, files)
+
+    db = tmp_path / "boundary.sqlite"
+    run = import_ontology(folder, db)
+    claims = sorted(lookup(db, run, ""), key=lambda item: item["reference"]["id"])
+    valid, rejected = claims
+    for item in claims:
+        assert item["value"]["grounded_rule"]["qualifiers"][0]["exact"] == condition
+    ref = {k: v for k, v in valid["reference"].items() if k != "kind"}
+    logic = valid["value"]["grounded_rule"]["condition_logic"]
+    a, b = sorted(node["id"] for node in logic["nodes"] if node["operator"] == "fact")
+    assert evaluate_ontology_claim(db, **ref, facts={a: True, b: False})["applicability"] == "applies"
+    assert evaluate_ontology_claim(db, **ref, facts={a: True, b: True})["applicability"] == "does_not_apply"
+    assert evaluate_ontology_claim(db, **ref, facts={a: True})["applicability"] == "undetermined"
+
+    ref = {k: v for k, v in rejected["reference"].items() if k != "kind"}
+    view = rejected["value"]
+    review = view["grounded_rule"]["condition_review"]
+    assert review["status"] == "withheld" and review["code"] and review["reason"]
+    assert review["evidence"]
+    records = {row["node_id"]: row["record"]["text"] for row in view["source_records"]}
+    for quote_view in review["evidence"]:
+        span = quote_view["source_span"]
+        assert records[span["node_id"]][span["start"]:span["end"]] == span["exact"]
+    evaluated = evaluate_ontology_claim(db, **ref, facts={})
+    assert evaluated["applicability"] == "unavailable" and evaluated["condition_review"] == review
+
+
+def test_boundary_logic_requires_full_secondary_clauses_and_preserves_raw_wraps(tmp_path):
+    buffer = BytesIO()
+    pdf = Canvas(buffer)
+    pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3"))
+    lines = pdf.beginText(40, 760)
+    lines.setFont("HeiseiMin-W3", 12)
+    for line in (
+        "第１条 甲の場合に限り、撮影を許可する。責任者の承認を得ることを条件とする。凍結中は対",
+        "象外。",
+        "第２条 甲、乙、丙のいずれかに限り、撮影を許可する。",
+        "第３条 （甲または乙）の一方のみとまでは言えない、二人そろうときも撮影を許可する。",
+        "第４条 甲の場合に限り、撮影を許可する。ただし、（乙または丙）の一方のみは対象外。",
+        "第５条 祝日の場合に限り、新料金を適用しない。",
+    ):
+        lines.textLine(line)
+    pdf.drawText(lines)
+    pdf.save()
+    inputs = _source_bundle(buffer.getvalue(), "boundary.pdf", tmp_path)
+    request = proposal_request(inputs, model="fixture", version=BOUNDARY_LOGIC_VERSION)
+    approved = "責任者の承認を得る"
+
+    def propose(_):
+        first = stated("condition", "b1", "甲の場合に限り")
+        limited = stated("condition", "b1", approved + "ことを条件とする")
+        frozen = stated("exception", "b1", "凍結中は対\n象外")
+        target = quote("b1", "撮影を許可する")
+        return [
+            dict(rule(target, first, limited, frozen), logic=[guard(0, "甲"), guard(1, approved), guard(2, "凍結中")]),
+            dict(rule(target, first, stated("condition", "b1", "得ることを条件とする"), frozen),
+                 logic=[guard(0, "甲"), guard(1, "得る"), guard(2, "凍結中")]),
+            dict(rule(target, first, limited), logic=[guard(0, "甲"), guard(1, approved)]),
+            dict(rule(target, first), logic=None),
+            dict(rule(quote("b2", "撮影を許可する"), stated("condition", "b2", "甲、乙、丙のいずれかに限り")),
+                 logic=[guard(0, "甲", "乙", operator="or")]),
+            dict(rule(quote("b3", "撮影を許可する"), stated("condition", "b3", "（甲または乙）の一方のみ")),
+                 logic=[guard(0, "甲", "乙", operator="xor")]),
+            dict(rule(quote("b4", "撮影を許可する"), stated("condition", "b4", "甲の場合に限り"),
+                      stated("exception", "b4", "（乙または丙）の一方のみは対象外")),
+                 logic=[guard(0, "甲"), guard(1, "乙", "丙", operator="xor")]),
+            dict(rule(quote("b5", "新料金を適用しない"), stated("condition", "b5", "祝日の場合に限り")),
+                 modality="prohibited", logic=[guard(0, "祝日")]),
+        ]
+
+    response = units(request, propose)
+    manifest, files = render_semantic_proposal(inputs, model="fixture", response=response, version=BOUNDARY_LOGIC_VERSION)
+    folder, db = tmp_path / "scopes", tmp_path / "scopes.sqlite"
+    _save_snapshot(folder, files, manifest)
+    run = import_ontology(folder, db)
+    claims = sorted(lookup(db, run, ""), key=lambda item: item["reference"]["id"])
+    assert len(claims) == 8
+    active = claims[0]["value"]["grounded_rule"]["condition_logic"]
+    facts = {n["label"]: n["id"] for n in active["nodes"] if n["operator"] == "fact"}
+    ref = {k: v for k, v in claims[0]["reference"].items() if k != "kind"}
+    assert evaluate_ontology_claim(db, **ref, facts={facts["甲"]: True, facts[approved]: True, facts["凍結中"]: False})[
+        "applicability"] == "applies"
+    assert evaluate_ontology_claim(db, **ref, facts={facts["甲"]: True, facts[approved]: True, facts["凍結中"]: True})[
+        "applicability"] == "does_not_apply"
+    expected = [
+        ("missing_requirement", "責任者の承認を得ることを条件とする"),
+        ("missing_exclusion", "凍結中は対\n象外"),
+        ("no_formula_proposed", "甲の場合に限り"),
+        ("source_scope_unverified", "いずれか"),
+        ("source_scope_unverified", "のみとまでは言えない"),
+    ]
+    for claim, (code, exact) in zip(claims[1:-2], expected, strict=True):
+        view = claim["value"]["grounded_rule"]
+        assert "condition_logic" not in view
+        review = view["condition_review"]
+        assert review["code"] == code
+        assert review["status"] == ("not_proposed" if code == "no_formula_proposed" else "withheld")
+        assert [q["exact"] for q in review["evidence"]] == [exact]
+    exception_claim, prohibition = claims[-2:]
+    exception_logic = exception_claim["value"]["grounded_rule"]["condition_logic"]
+    exception_facts = {n["label"]: n["id"] for n in exception_logic["nodes"] if n["operator"] == "fact"}
+    ref = {k: v for k, v in exception_claim["reference"].items() if k != "kind"}
+    assert evaluate_ontology_claim(db, **ref, facts=dict.fromkeys(exception_facts.values(), True))["applicability"] == "applies"
+    assert evaluate_ontology_claim(db, **ref, facts={exception_facts["甲"]: True, exception_facts["乙"]: True,
+                                                       exception_facts["丙"]: False})["applicability"] == "does_not_apply"
+    ref = {k: v for k, v in prohibition["reference"].items() if k != "kind"}
+    rule_view = prohibition["value"]["grounded_rule"]
+    holiday, = (n["id"] for n in rule_view["condition_logic"]["nodes"] if n["operator"] == "fact")
+    evaluated = evaluate_ontology_claim(db, **ref, facts={holiday: True})
+    assert evaluated["modality"] == "prohibited" and evaluated["applicability"] == "applies"

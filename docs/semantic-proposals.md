@@ -199,6 +199,15 @@ available for inspection and applicability stays unavailable. An explicit
 evidence when the proposed quote names only the enclosed expression.
 The v13 protocol is opt-in via `--proposal-version 13`.
 
+Select `--proposal-version 14` for explicit binary exclusive choice. The
+source can use `条件「（甲または乙）のいずれか一方だけが成立する」を満たす場合に限り`,
+`甲 XOR 乙`, or `甲⊕乙`. Both operands must have original source anchors.
+An unknown operand leaves exclusive choice unknown. Explicit grouping,
+approval phrases, exclusions, and the bounds of the applicable clause still
+need to agree with the proposed guard. A withheld guard remains readable with
+its reason and the original evidence available to the decision. This protocol
+covers recognized source constructions.
+
 Inspect `request.json` and the archived input. To execute, use a **new** directory
 and the existing `OPENAI_API_KEY` environment variable:
 

@@ -313,6 +313,13 @@ and `applicability: hypothetical`. An exclusion makes this rule inapplicable.
 The caller supplies the facts and interprets the assessment with the source.
 [Same-PDF truth-table evaluation](validation/pdf-boolean-conditions-2026-12-04.md)
 
+Select `--proposal-version 14` to evaluate a source-stated binary exclusive
+choice. Either operand being unknown makes the XOR result unknown. If a
+v14 guard is withheld, or if the model supplied no formula for the claim,
+`grounded_rule.condition_review` provides `status`, `code`, `reason`, and
+`evidence` with original `source_span` values. Evaluation returns the same
+review alongside `unavailable` when the claim has no evaluable formula.
+
 ### Read several search hits together
 
 When a search finds a policy and an exception in another document, copy the

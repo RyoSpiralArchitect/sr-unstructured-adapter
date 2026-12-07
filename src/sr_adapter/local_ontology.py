@@ -747,10 +747,13 @@ def evaluate_ontology_claim(database, *, collection, name, snapshot_id, id, fact
     claim = next(item for item in value["claims"] if item["id"] == id)
     result = {**_receipt(collection), "reference": inspection["reference"],
               "modality": claim["modality"], "claim_status": claim["status"]}
-    logic = value.get("grounded_rule", {}).get("condition_logic")
+    rule = value.get("grounded_rule", {})
+    logic = rule.get("condition_logic")
     if logic is None:
         if not isinstance(facts, dict) or facts:
             raise ValueError("This claim has no evaluable fact IDs")
+        if "condition_review" in rule:
+            result["condition_review"] = rule["condition_review"]
         return {**result, "evaluation_performed": False, "applicability": "unavailable"}
     assessment = evaluate_logic(logic, facts)
     condition = assessment["condition_result"]

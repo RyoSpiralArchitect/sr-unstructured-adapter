@@ -7,7 +7,9 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from .condition_logic import (
-    LOGIC_VERSION, SCOPED_LOGIC_VERSION, GuardProposal, compile_logic, extend_condition_quote, inspect_logic, logic_terms,
+    BOUNDARY_LOGIC_VERSION, LOGIC_VERSION, REVIEW_CODE, REVIEW_REASON, REVIEW_SOURCE, SCOPED_LOGIC_VERSION,
+    BoundaryGuardProposal, ConditionBoundaryError, GuardProposal, compile_logic, condition_review_arguments,
+    extend_condition_quote, inspect_logic, logic_terms,
 )
 from .relation_semantics import ClaimModality, ClaimStatus, Name, Term, Text, _Model, resolve_text_selector
 from .rule_passages import (
@@ -19,14 +21,17 @@ from .rule_passages import (
 RULE_VERSION = 9
 ENUMERATION_VERSION = 10
 NESTED_ENUMERATION_VERSION = 11
-RULE_VERSIONS = (RULE_VERSION, ENUMERATION_VERSION, NESTED_ENUMERATION_VERSION, LOGIC_VERSION, SCOPED_LOGIC_VERSION)
+RULE_VERSIONS = (RULE_VERSION, ENUMERATION_VERSION, NESTED_ENUMERATION_VERSION, LOGIC_VERSION, SCOPED_LOGIC_VERSION,
+                 BOUNDARY_LOGIC_VERSION)
 RULE_AUTHOR = "semantic-proposal/9.2 model:"
 LEGACY_RULE_AUTHOR = "semantic-proposal/9 model:"
 ENUMERATION_AUTHOR = "semantic-proposal/10 model:"
 NESTED_ENUMERATION_AUTHOR = "semantic-proposal/11 model:"
 LOGIC_AUTHOR = "semantic-proposal/12 model:"
 SCOPED_LOGIC_AUTHOR = "semantic-proposal/13 model:"
-RULE_AUTHORS = (LEGACY_RULE_AUTHOR, RULE_AUTHOR, ENUMERATION_AUTHOR, NESTED_ENUMERATION_AUTHOR, LOGIC_AUTHOR, SCOPED_LOGIC_AUTHOR)
+BOUNDARY_LOGIC_AUTHOR = "semantic-proposal/14 model:"
+RULE_AUTHORS = (LEGACY_RULE_AUTHOR, RULE_AUTHOR, ENUMERATION_AUTHOR, NESTED_ENUMERATION_AUTHOR, LOGIC_AUTHOR,
+                SCOPED_LOGIC_AUTHOR, BOUNDARY_LOGIC_AUTHOR)
 DRAFT_SCOPE_POLICY = "explicit_item_draft_v1"
 _DRAFT_TEXT = r"この(?P<item>[ア-ン])の運用は(?:現時点では|現在は)?(?:案|草案|未承認)(?:である|です)"
 _ITEM_DRAFT = re.compile(rf"(?:ただし、)?{_DRAFT_TEXT}[.。]?")
@@ -122,6 +127,14 @@ quote the entire condition including that wrapper. Keep the operative action out
 When AND and OR are mixed at the same written level, or negation scope is unclear, give logic=null.
 """
 
+BOUNDARY_LOGIC_INSTRUCTIONS = SCOPED_LOGIC_INSTRUCTIONS + """
+For explicit binary XOR or ⊕, or a parenthesized binary OR immediately limited by wording such as
+「のいずれか一方だけが成立する」, use one xor node with the two positive operands in source order.
+Include the exclusive wording in the condition quote. Unclear scope or negated limiting phrases require logic=null.
+Quote separately stated requirements such as 「ことを条件とする」 and exclusions such as 「対象に含めない」
+as their own exact qualifiers where they apply to the rule. Include original line breaks in these quotations.
+"""
+
 
 class RuleQuote(_Model):
     passage: Name
@@ -167,11 +180,23 @@ class LogicalRuleProposal(RuleProposal):
     units: list[LogicalRuleUnit] = Field(max_length=10000)
 
 
-def rule_terms(*, nested=False, logical=False):
+class BoundaryLogicalRule(LogicalRule):
+    logic: Annotated[list[BoundaryGuardProposal], Field(max_length=32)] | None
+
+
+class BoundaryLogicalRuleUnit(LogicalRuleUnit):
+    rules: list[BoundaryLogicalRule] = Field(max_length=1000)
+
+
+class BoundaryLogicalRuleProposal(LogicalRuleProposal):
+    units: list[BoundaryLogicalRuleUnit] = Field(max_length=10000)
+
+
+def rule_terms(*, nested=False, logical=False, boundary_logic=False):
     roles = (*_ROLES, "scope") if nested else _ROLES
     return [Term(iri=PREDICATE, kind="relation", label="source-local rule"),
             *(Term(iri=NS + role, kind="role", label=role) for role in roles),
-            *(logic_terms() if logical else ())]
+            *(logic_terms(boundary_logic=boundary_logic) if logical else ())]
 
 
 def rule_context(context, *, legacy, enumerate_pdf=False, nested=False):
@@ -350,7 +375,7 @@ def _item_modality(rule, item, reading, source_id, arguments):
 
 
 def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enumerate_pdf=False, allow_line_space=False,
-                  nested=False, apply_draft_scope=False, logical=False, scoped_logic=False):
+                  nested=False, apply_draft_scope=False, logical=False, scoped_logic=False, boundary_logic=False):
     """Return an ordinary typed overlay proposal. Retain failed rule indices in review, never strip a guard."""
     units = [u.source_id for u in proposal.units]
     if len(set(units)) != len(units) or set(units) != set(context["coverage_units"]):
@@ -396,13 +421,20 @@ def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enum
                         raise ValueError("Logic requires an original numbered PDF reading")
                     children, linked = compile_logic(rule, id=key, package=packages[alias], source_id=alias,
                                                      record=record, by_id=by_id, chain=chain, arguments=args,
-                                                     scoped_logic=scoped_logic)
+                                                     scoped_logic=scoped_logic, boundary_logic=boundary_logic)
                     if len(expressions) - len(claims) + len(children) > 5000 - rule_count:
                         raise ValueError("Logic exceeds the expression limit")
                     expressions.extend(children)
                     args.extend(linked)
                 except ValueError as error:
                     logic_findings.append({"rule_id": key, "source_id": alias, "reason": str(error)})
+                    if boundary_logic:
+                        code, span = (error.code, error.span) if isinstance(error, ConditionBoundaryError) else ("invalid_formula", None)
+                        args.extend(condition_review_arguments(args, code=code, reason=str(error), reading=record.get("text"),
+                                                               passages=blocks, source_id=alias, span=span))
+            elif boundary_logic and any(q.kind in ("condition", "exception") for q in rule.qualifiers):
+                args.extend(condition_review_arguments(args, code="no_formula_proposed", reason="The proposal supplied no evaluable formula",
+                                                       reading=record.get("text"), passages=blocks, source_id=alias))
             expressions.append({"id": key, "package_id": packages[alias], "operator": "atom",
                                 "predicate": PREDICATE, "arguments": args})
             claims.append({"id": key, "package_id": packages[alias], "expression_id": key, "basis": "source_interpretation",
@@ -418,7 +450,8 @@ def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enum
         coverage.append({"source_id": alias, "disposition": "unresolved" if note else "represented" if claim_ids else "context_only",
                          "claim_ids": claim_ids, "axiom_ids": [], "note": note})
     overlay = {"description": "Source-local rules with quoted targets and qualifications.",
-               "terms": [t.model_dump() for t in rule_terms(nested=nested, logical=logical)], "expressions": expressions, "claims": claims,
+               "terms": [t.model_dump() for t in rule_terms(nested=nested, logical=logical, boundary_logic=boundary_logic)],
+               "expressions": expressions, "claims": claims,
                "roles": [], "axioms": [], "paths": [], "claim_links": []} if claims else None
     return {"overlay": overlay, "coverage": coverage, "notes": proposal.notes}, findings, layout_matches, drafts, logic_findings
 
@@ -446,6 +479,7 @@ def inspect_rule(value):
             key = {"/sheet_name": "sheet", "/page": "page", "/row": "row"}[path]
             location[key] = int(entry["value_text"]) if entry["value_type"] == "integer" else entry["value_text"]
     result = {"claim_id": claim["id"], "subjects": [], "details": [], "qualifiers": []}
+    review_evidence = []
     for anchor in value["argument_anchors"]:
         if anchor["expression_id"] != expr["id"] or anchor["node_id"] != node:
             continue
@@ -463,6 +497,8 @@ def inspect_rule(value):
                     result["qualifiers"].append({"kind": role, **quote})
                 elif role == "scope":
                     result.setdefault("scope", []).append(quote)
+                elif role == REVIEW_SOURCE.removeprefix(NS):
+                    review_evidence.append(quote)
                 break
     if "target" not in result:
         return None
@@ -471,15 +507,23 @@ def inspect_rule(value):
         item = next((q for q in result["subjects"] if q["passage"] != parent), None)
         if item is not None and numbered_pdf(record):
             result["enumeration"] = {"parent_passage": parent, "item_passage": item["passage"]}
-    if result.get("scope") and value["author"].startswith((NESTED_ENUMERATION_AUTHOR, LOGIC_AUTHOR, SCOPED_LOGIC_AUTHOR)):
+    if result.get("scope") and value["author"].startswith((NESTED_ENUMERATION_AUTHOR, LOGIC_AUTHOR, SCOPED_LOGIC_AUTHOR,
+                                                           BOUNDARY_LOGIC_AUTHOR)):
         leads = sorted(result["scope"], key=lambda q: q["source_span"]["start"])
         lead_ids = [q["passage"] for q in leads]
         item_ids = {q["passage"] for q in result["subjects"] if q["passage"] not in lead_ids}
         if lead_ids[0] == result["target"]["passage"] and len(item_ids) == 1:
             item, = item_ids
             result["enumeration"] = {"parent_passage": lead_ids[0], "item_passage": item, "path": [*lead_ids, item]}
-    if value["author"].startswith((LOGIC_AUTHOR, SCOPED_LOGIC_AUTHOR)):
+    if value["author"].startswith((LOGIC_AUTHOR, SCOPED_LOGIC_AUTHOR, BOUNDARY_LOGIC_AUTHOR)):
         logic = inspect_logic(expr, value, {node})
         if logic is not None:
             result["condition_logic"] = logic
+    if value["author"].startswith(BOUNDARY_LOGIC_AUTHOR):
+        diagnostics = {arg["role"]: arg["value"]["lexical"] for arg in expr["arguments"]
+                       if arg["role"] in (REVIEW_CODE, REVIEW_REASON) and arg["value"]["kind"] == "literal"}
+        if REVIEW_CODE in diagnostics and REVIEW_REASON in diagnostics:
+            code = diagnostics[REVIEW_CODE]
+            result["condition_review"] = {"status": "not_proposed" if code == "no_formula_proposed" else "withheld",
+                                          "code": code, "reason": diagnostics[REVIEW_REASON], "evidence": review_evidence}
     return result

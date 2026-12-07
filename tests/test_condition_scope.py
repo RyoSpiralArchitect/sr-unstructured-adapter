@@ -1,6 +1,6 @@
 import pytest
 
-from sr_adapter.condition_scope import verify_explicit_scope
+from sr_adapter.condition_scope import EXCLUSIVE_QUALIFIER, EXPLICIT_XOR, verify_explicit_scope
 
 
 def spans(text, *facts):
@@ -81,3 +81,52 @@ def test_formula_must_match_order_scope_and_reachability(formulas):
     text = "（甲または乙）かつ丙"
     with pytest.raises(ValueError):
         verify_explicit_scope(text, spans(text, "甲", "乙", "丙"), formulas, "root")
+
+
+@pytest.mark.parametrize("text", ["甲 XOR 乙", "甲⊕乙", "（甲または乙）のいずれか一方だけが成立する",
+                                  "（甲または乙）の一方のみ", "（甲または乙）のどちらか一方だけ"])
+def test_boundary_verifies_exact_exclusive_disjunction_scope(text):
+    facts = spans(text, "甲", "乙")
+    formula = {"root": ("xor", ["甲", "乙"])}
+    assert verify_explicit_scope(text, facts, formula, "root", boundary_logic=True) == {**facts, "root": (0, len(text))}
+    with pytest.raises(ValueError, match="explicit exclusivity"):
+        verify_explicit_scope(text, facts, {"root": ("or", ["甲", "乙"])}, "root", boundary_logic=True)
+    with pytest.raises(ValueError):
+        verify_explicit_scope(text, facts, formula, "root")
+
+
+@pytest.mark.parametrize("group", ["（甲⊕乙）", "（（甲または乙）の一方のみ）"])
+def test_boundary_allows_negating_a_separately_delimited_xor(group):
+    text = f"NOT {group}"
+    facts = spans(text, "甲", "乙")
+    formula = {"inner": ("xor", ["甲", "乙"]), "root": ("not", ["inner"])}
+    assert verify_explicit_scope(text, facts, formula, "root", boundary_logic=True) == {
+        **facts, "inner": (4, len(text)), "root": (0, len(text)),
+    }
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("甲または乙の一方のみ", "parenthesized binary OR"),
+        ("（甲かつ乙）の一方のみ", "parenthesized binary OR"),
+        ("（甲または乙または丙）の一方のみ", "parenthesized binary OR"),
+        ("甲⊕乙⊕丙", "exactly two operands"),
+        ("甲⊕乙かつ丙", "mixed with another connective"),
+        ("NOT （甲または乙）の一方のみ", "requires separate parentheses"),
+        ("（甲または乙）の一方のみが成立しない", "requires separate parentheses"),
+    ],
+)
+def test_boundary_rejects_undelimited_or_overspecified_exclusivity(text, reason):
+    facts = spans(text, *(fact for fact in "甲乙丙" if fact in text))
+    with pytest.raises(ValueError, match=reason):
+        verify_explicit_scope(text, facts, {"root": ("xor", list(facts))}, "root", boundary_logic=True)
+
+
+def test_boundary_exclusivity_cannot_disappear_into_a_fact_label():
+    text = "片方だけ"
+    with pytest.raises(ValueError, match="cannot absorb"):
+        verify_explicit_scope(text, spans(text, text), {}, text, boundary_logic=True)
+    assert EXPLICIT_XOR.search("甲⊕乙")[0] == "⊕"
+    assert EXCLUSIVE_QUALIFIER.search("甲または乙の一方のみ")[0] == "の一方のみ"
+    assert EXCLUSIVE_QUALIFIER.search("両方不可")[0] == "両方不可"
