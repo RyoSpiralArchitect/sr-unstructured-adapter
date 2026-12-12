@@ -318,10 +318,9 @@ assessment, while `state` and `reason` describe that arrow under the policy.
 
 #### Distinguishing missing inputs from a contradiction
 
-Every occurrence of the same **host input name** keeps one Boolean value
-throughout a walk. A repeated label or local fact ID has no such effect.
-Use different input names if the state can change between two steps.
-The checker has no implicit state transitions.
+By default, every occurrence of the same **host input name** keeps one Boolean
+value throughout a walk. A repeated label or local fact ID has no such effect.
+To change a value, declare an [explicit effect](#state-changes-after-a-guard).
 
 Consider the [application diagram](../examples/consistent-approval.md)
 with these synthetic v14 clauses.
@@ -385,6 +384,80 @@ every walk. A cycle to the start still requires at least one hop.
   Supplying known facts or a tighter hop bound can reduce the search.
   Already open, blocked, unavailable and out-of-range results skip this
   refinement.
+
+#### State changes after a guard
+
+In the [approval diagram](../examples/approval-transition.md), the applicant
+must start unapproved and finish approved. Use these synthetic v14 rules
+with the [binding procedure](#binding-other-documents).
+
+```text
+第１条 条件「（承認済み）が成立しない」を満たす場合に限り、受付を許可する。
+第２条 本人確認済みの場合に限り、承認状態を承認済みに変更する処理を許可する。
+第３条 承認済みの場合に限り、発行を許可する。
+```
+
+| Arrow | Check before crossing | Effect on success |
+|---|---|---|
+| A → B | Article 1, map 承認済み to `approved` | none |
+| B → C | unconditional transfer | none |
+| B → D | Article 2, map 本人確認済み to `verified` | set `approved` to true |
+| D → C | unconditional | none |
+| C → E | Article 3, reuse `approved` | none |
+
+For B → D include the following binding in the JSON array, replacing
+placeholders with the exact source identifiers.
+
+```json
+{"edge_id": "<B to D>",
+ "rule": {"collection": "default", "name": "permissions.pdf", "snapshot_id": "<rule snapshot>",
+          "kind": "claim", "id": "<article 2>"},
+ "facts": {"<identity check fact>": "verified"},
+ "effects": {"approved": true}}
+```
+
+```sh
+echo '{"approved":false,"verified":true}' | sr-adapt knowledge ontology guarded-route \
+  --database routes.sqlite --policy-id "$POLICY" --source-id A --target-id E --max-hops 4 --facts -
+```
+
+| Initial approved | Verified | Hops | Result |
+|---|---|---|---|
+| false | true | 4 | `reachable` via A → B → D → C → E. B → D changes false to true. |
+| false | false | 4 | `blocked`. Verification fails and transfer leaves approval false. |
+| false | unknown | 4 | `undetermined`. Verification would allow the longer walk. |
+| unknown | true | 3 | `contradictory`. Transfer alone requires both initial values. |
+| unknown | true | 4 | `undetermined`. An initially unapproved applicant could take B → D. |
+
+Omit `effects` and bind again to compare the same diagram with fixed inputs.
+The last case becomes `contradictory` even though the arrow still says 承認処理.
+With a known false initial approval it is `blocked`.
+
+- Effects are host declarations. An action label or a permission in a PDF
+  cannot create a write. Either kind of binding accepts a nonempty map of
+  existing host fact names to Boolean constants. All assignments take
+  effect together after the check, only on that branch. A later write can
+  revoke approval. Unwritten inputs retain their values across visits.
+- Declarations with effects use `ontology_route_policy/2`. Changing an effect
+  changes the policy ID. Declarations without effects retain their original
+  `/1` IDs and evaluation format. No scenario state is written to SQLite.
+- With effects, top-level `facts` and `edges` describe the **initial** state.
+  Read `route.edges` and `trace` in order for actual guard values in the
+  simulation. Each trace entry gives the authored `edge_id`, guard state,
+  reason, `before`, `effects`, `after` and whether a write was `applied`.
+  A witness is hypothetical throughout. It can show a projected change
+  after a pending check, with `applied: false`. A blocked or unavailable
+  guard freezes all subsequent updates on that diagnostic walk.
+  A completion fills initial unknowns only.
+- The search keeps separate visits to a node with different assignments.
+  A return to the start still requires a real arrow. Beyond 1,024 search
+  states or 4,096 expanded arrows it returns `undetermined`, no walk,
+  `limit_exceeded` and `review_required`. The 16-unknown bound applies to
+  initial values still needed by pending guards.
+- Named scenarios expose `transition_mode` as `fixed_inputs` or
+  `declared_effects`. In tool traces `edge_index` indexes `edges`, including
+  repeated visits. A model can select a scenario and inspect its source
+  claims. It cannot supply effects, change inputs, or execute any approval.
 
 #### Asking about named scenarios
 

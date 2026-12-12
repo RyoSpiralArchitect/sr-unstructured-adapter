@@ -147,7 +147,12 @@ def refine_route(graph, walk, *, policy, facts):
     edges = _candidates(graph, **scope)
     aliases = {b["edge_id"]: b["facts"] for b in policy["bindings"] if "facts" in b}
     pending = [e for e in edges if e["state"] == "undetermined"]
-    names = sorted({name for e in pending for name in aliases[e["id"]].values() if facts.get(name) is None})
+
+    # A write shadows the initial column only on subsequent visits along that branch.
+    def inputs_at(edge):
+        return set(aliases[edge["id"]].values()) - edge.get("overrides", {}).keys()
+
+    names = sorted({name for e in pending for name in inputs_at(e) if facts.get(name) is None})
     if len(names) > MAX_UNKNOWNS:
         return {**walk, "consistency": {"status": "limit_exceeded", "unknown_count": len(names),
                                         "max_unknowns": MAX_UNKNOWNS}}
@@ -159,7 +164,9 @@ def refine_route(graph, walk, *, policy, facts):
     masks = dict.fromkeys((e["id"] for e in edges), universe)
     for edge in pending:
         logic = policy["rules"][edge["rule_index"]]["grounded_rule"]["condition_logic"]
-        values = {key: inputs[name] for key, name in aliases[edge["id"]].items()}
+        overrides = edge.get("overrides", {})
+        values = {key: inputs[name] if name not in overrides else (universe if overrides[name] else 0)
+                  for key, name in aliases[edge["id"]].items()}
         masks[edge["id"]] = _condition_mask(logic, values, universe)
 
     eligible = [e for e in edges if e["state"] != "unavailable"]
@@ -173,7 +180,7 @@ def refine_route(graph, walk, *, policy, facts):
         allowed = reduce(and_, (masks[e["id"]] for e in witness["edges"]), universe)
         sample = allowed & -allowed
         used = {name for e in witness["edges"] if e["state"] == "undetermined"
-                for name in aliases[e["id"]].values()}
+                for name in inputs_at(e)}
         info.update(status="satisfiable", witness_assignment_count=allowed.bit_count(),
                     example_completion={name: bool(sample & col) for name, col in columns.items() if name in used})
         return {**walk, "witness": witness, "consistency": info}

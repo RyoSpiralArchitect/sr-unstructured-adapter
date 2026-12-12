@@ -57,6 +57,8 @@ written arrows, or add `--graphs` to an ontology question.
 to compare approved, denied, unknown and exceptional scenarios in SQLite.
 [Check shared inputs across hops](docs/local-ontology.md#distinguishing-missing-inputs-from-a-contradiction)
 to distinguish a pending route from one requiring both X and NOT X.
+[Declare a state change](docs/local-ontology.md#state-changes-after-a-guard)
+to model a step such as approval and inspect the values before and after each hop.
 Use `guarded-route` locally or offer named scenarios to a model with
 `--graphs --scenarios`.
 

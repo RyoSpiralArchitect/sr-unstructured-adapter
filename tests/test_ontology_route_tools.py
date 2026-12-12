@@ -41,12 +41,13 @@ def test_host_scenarios_cannot_be_overridden_or_cross_collections(configured):
         OntologyTools(db, ("default",), route_scenarios=scenarios)
     tools = OntologyTools(db, ("default", "other"), include_graphs=True, route_scenarios=scenarios)
     scenarios["承認待ち"]["facts"]["approved"] = True
-    for overrides in ({"policy_id": "f" * 64}, {"facts": {"approved": True}}, {"source_id": "B"},
+    for overrides in ({"effects": {"approved": True}}, {"policy_id": "f" * 64}, {"facts": {"approved": True}}, {"source_id": "B"},
                       {"scenario": "unknown"}, {"scenario": None}, {"max_hops": 4}, {"database": "other.db"}):
         assert tools.call(TOOL, {**ARGS, **overrides})["error"]["code"] == "invalid_arguments"
     assert tools.call(TOOL, {**ARGS, "collection": "other"})["error"]["code"] == "collection_not_allowed"
     result = tools.call(TOOL, ARGS)
     assert result["route_state"] == "undetermined" and result["route"] is None
+    assert result["transition_mode"] == "fixed_inputs" and "trace" not in result
     assert result["witness"] == {"nodes": ["A", "B", "C"], "edge_indices": [0, 1]}
     assert result["facts"]["approved"] is None and result["historical"] is False
     assert "ただし凍結中は対象外" not in json.dumps(result, ensure_ascii=False)

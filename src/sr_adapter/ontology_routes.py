@@ -21,10 +21,12 @@ from .local_ontology import (
 from .ontology_context import MAX_RAW_BYTES
 from .ontology_graphs import inspect_ontology_graph
 from .route_consistency import refine_route
+from .route_transitions import edge_state, transition_route
 from .rule_passages import passages, pdf_layout_fold
 from .tables import canonical_json
 
 _PROFILE = "ontology_route_policy/1"
+_TRANSITIONS = "ontology_route_policy/2"
 _SQL = ("CREATE TABLE sro_route_policies (policy_id TEXT PRIMARY KEY NOT NULL, "
         "collection TEXT NOT NULL, declaration BLOB NOT NULL)")
 _MAX_BYTES = 1024 * 1024
@@ -34,6 +36,12 @@ _GUIDANCE = (
     "An exclusion disables its own permission and never grants another one. A completion fixes shared "
     "unknowns for the whole walk and is hypothetical. Conflict details concern the rejected witness. "
     "No real-world authorization."
+)
+_STATE_GUIDANCE = (
+    "Facts and top-level edges describe the initial state. Use trace for each visit. Only explicit host "
+    "effects change values, after a successful guard. Other values persist. Labels do not write facts. "
+    "Only route is traversable. Witness steps are hypothetical diagnostics, never applied. A completion "
+    "supplies hypothetical initial values only. Conflicts concern the rejected witness. No real authorization."
 )
 
 
@@ -48,9 +56,16 @@ def _policy_schema(connection, *, create=False):
 def _validate_binding(binding, collection):
     if type(binding) is not dict or type(binding.get("edge_id")) is not str:
         raise ValueError("Use one explicit binding per arrow ID")
-    if set(binding) == {"edge_id", "unconditional"} and binding["unconditional"] is True:
+    if "effects" in binding:
+        effects = binding["effects"]
+        if type(effects) is not dict or not effects or any(type(v) is not bool for v in effects.values()):
+            raise ValueError("Effects must assign true or false to one or more scenario names")
+        for name in effects:
+            _name(name)
+    fields = binding.keys() - {"effects"}
+    if fields == {"edge_id", "unconditional"} and binding["unconditional"] is True:
         return
-    if set(binding) != {"edge_id", "rule", "facts"}:
+    if fields != {"edge_id", "rule", "facts"}:
         raise ValueError("Each binding requires either unconditional=true or a pinned rule and fact mapping")
     ref, names = binding["rule"], binding["facts"]
     if (type(ref) is not dict or set(ref) != {"collection", "name", "snapshot_id", "kind", "id"}
@@ -79,7 +94,8 @@ def _declaration(scope, bindings):
         _validate_binding(binding, scope["collection"])
     if len({item["edge_id"] for item in bindings}) != len(bindings):
         raise ValueError("Duplicate edge binding")
-    payload = canonical_json({"profile": _PROFILE, "graph": scope,
+    profile = _TRANSITIONS if any("effects" in b for b in bindings) else _PROFILE
+    payload = canonical_json({"profile": profile, "graph": scope,
                               "bindings": sorted(bindings, key=lambda item: item["edge_id"])})
     if len(payload) > _MAX_BYTES:
         raise ValueError("Route policy declaration exceeds 1 MiB")
@@ -213,7 +229,10 @@ def _read_policy(connection, database, collection, policy_id):
             raise ValueError("Map every fact ID of this exact rule once")
         names.update(item["facts"].values())
         linked[item["edge_id"]] = index
-    result = {**_receipt(collection), **declaration, "policy_id": policy_id, "guidance": _GUIDANCE,
+    if any(item.get("effects", {}).keys() - names for item in bindings):
+        raise ValueError("Effects can only set scenario names mapped to verified rule facts")
+    guidance = _STATE_GUIDANCE if declaration["profile"] == _TRANSITIONS else _GUIDANCE
+    result = {**_receipt(collection), **declaration, "policy_id": policy_id, "guidance": guidance,
               "graph_snapshot_id": graph["graph_snapshot_id"], "active_snapshot_id": graph["active_snapshot_id"],
               "fact_names": sorted(names), "issues": graph["issues"],
               "unbound_edge_ids": sorted(edges - {item["edge_id"] for item in bindings}),
@@ -247,27 +266,9 @@ def inspect_ontology_policy(database, *, collection="default", policy_id, _conne
         return _read_policy(connection, database, collection, policy_id)[0]
 
 
-def _edge_state(link, evaluation):
-    rule = link["grounded_rule"]
-    applies = evaluation["applicability"]
-    if link["warnings"] or "condition_review" in rule or any(q["kind"] == "status" for q in rule["qualifiers"]):
-        return "unavailable", "review_required"
-    if evaluation["modality"] == "prohibited" and applies == "applies":
-        return "blocked", "prohibition_applies"
-    if evaluation["modality"] != "permitted":
-        return "unavailable", "no_permission"
-    if applies == "applies":
-        return "open", "permission_applies"
-    if applies == "does_not_apply":
-        return "blocked", "excluded" if evaluation["excludes"] else "requirement_not_met"
-    if applies == "undetermined":
-        return "undetermined", "missing_facts"
-    return "unavailable", "rule_unavailable"
-
-
 def evaluate_ontology_route(database, *, collection="default", policy_id, source_id, target_id, facts,
                             max_hops=8, _connect=None):
-    """Apply caller facts once per bound arrow in one transaction, then search by certainty and length."""
+    """Read a pinned policy and evaluate walks from the supplied initial facts without persisting changes."""
     with _reader(database, _connect=_connect) as connection:
         policy, graph, rules, linked = _read_policy(connection, database, collection, policy_id)
     if (type(facts) is not dict or facts.keys() - set(policy["fact_names"])
@@ -285,16 +286,21 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
             index = linked[arrow["id"]]
             values = {key: facts.get(alias) for key, alias in binding["facts"].items()}
             assessment = _evaluate_inspection(rules[index], values)
-            state, reason = _edge_state(policy["rules"][index], assessment)
+            state, reason = edge_state(policy["rules"][index], assessment)
             edge = {**arrow, "state": state, "reason": reason, "rule_index": index,
                     "evaluation": {key: assessment[key] for key in (
                         "claim_status", "modality", "evaluation_performed", "applicability", "requires",
                         "excludes", "condition_result", "facts") if key in assessment}}
         edges.append(edge)
     evaluated = {**graph, "edges": edges}
-    walk = guarded_diagram_route(evaluated, source_id=source_id, target_id=target_id, max_hops=max_hops)
-    walk = refine_route(evaluated, walk, policy=policy, facts=facts)
+    scope = {"source_id": source_id, "target_id": target_id, "max_hops": max_hops}
+    if policy["profile"] == _TRANSITIONS:
+        walk = transition_route(evaluated, **scope, policy=policy, facts=facts)
+    else:
+        walk = guarded_diagram_route(evaluated, **scope)
+        walk = refine_route(evaluated, walk, policy=policy, facts=facts)
     limited = walk.get("consistency", {}).get("status") == "limit_exceeded"
     return {**policy, **walk, "header": graph["header"], "source": graph["source"],
             "facts": {name: facts.get(name) for name in policy["fact_names"]}, "edges": edges,
-            "review_required": limited or bool(policy["issues"]) or any(e["state"] == "unavailable" for e in edges)}
+            "review_required": limited or bool(policy["issues"]) or walk["route_state"] == "unavailable"
+            or any(e["state"] == "unavailable" for e in edges)}

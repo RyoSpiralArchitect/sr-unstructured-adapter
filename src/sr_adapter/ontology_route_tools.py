@@ -8,10 +8,15 @@ from .tables import canonical_json
 
 ROUTE_TOOL = "evaluate_ontology_route"
 ROUTE_GUIDANCE = (
-    " For conditional routes call evaluate_ontology_route for each requested host scenario, batching "
-    "independent calls. find_ontology_route is structural only. Report scenario facts as caller inputs. "
-    "Only route is traversable, never witness. Inspect distinct arrow and rule claims once and cite both. "
-    "One host input retains the same value throughout a walk. A contradictory route has no joint "
+    " For named route scenarios, start directly with evaluate_ontology_route once per requested scenario "
+    "in batches. Each result already contains the pinned graph, rules' references and all inspection actions. "
+    "Next batch the distinct relevant result.inspect[] actions across scenarios, including every requested "
+    "arrow and rule. Copy them exactly. Do not repeat completed calls. Cite their inspected handles. "
+    "Only route is traversable, never witness. Facts are initial host inputs. Read trace in visit order. "
+    "Explain transition_mode for each policy: fixed_inputs means NO arrow changes any value, even on "
+    "branches outside the witness. Under declared_effects only the listed host effects change values after "
+    "a guard passes. Compare policies on the same labels. Explain conflicting requirements using the "
+    "specific true/false values in conflict_requirements. A contradictory route has no joint "
     "completion within the bound. A rejected witness can coexist with a different satisfiable witness. "
     "Example completions are hypothetical, never observed facts. A limit or review hold proves no contradiction. "
     "Keep historical versions separate. Never infer actual authorization."
@@ -60,6 +65,7 @@ def route_navigation(database, scenario, spec, *, connect):
     # Each index points into inspect[], including for repeated local IDs across rulebooks.
     references = [rule["reference"] for rule in result["rules"]]
     aliases = {b["edge_id"]: b["facts"] for b in result["bindings"] if "facts" in b}
+    effects = {b["edge_id"]: b["effects"] for b in result["bindings"] if "effects" in b}
     edges = []
     positions = {}
     for edge in result["edges"]:
@@ -74,6 +80,8 @@ def route_navigation(database, scenario, spec, *, connect):
             row["warnings"] = result["rules"][edge["rule_index"]]["warnings"]
             row["evaluation"] = edge["evaluation"]
             row["fact_aliases"] = aliases[edge["id"]]
+        if edge["id"] in effects:
+            row["effects"] = effects[edge["id"]]
         edges.append(row)
     historical = (scope["snapshot_id"] != result["active_snapshot_id"] or any(
         rule["reference"]["snapshot_id"] != rule["active_snapshot_id"] for rule in result["rules"]
@@ -85,6 +93,10 @@ def route_navigation(database, scenario, spec, *, connect):
             "nodes": [node["id"] for node in walk["nodes"]],
             "edge_indices": [positions[edge["id"]] for edge in walk["edges"]],
         }
+    if "trace" in result:
+        paths["edge_state_scope"] = result["edge_state_scope"]
+        paths["trace"] = [{**{k: v for k, v in step.items() if k != "edge_id"},
+                           "edge_index": positions[step["edge_id"]]} for step in result["trace"]]
     if "consistency" in result:
         check = result["consistency"].copy()
         for field in ("conflict", "rejected_witness"):
@@ -96,6 +108,7 @@ def route_navigation(database, scenario, spec, *, connect):
         **{key: result[key] for key in ("status", "collection", "policy_id", "source_id", "target_id",
                                          "max_hops", "facts", "route_state", "review_required")},
         **paths, "scenario": scenario, "historical": historical, "edges": edges,
+        "transition_mode": "declared_effects" if effects else "fixed_inputs",
         "issue_lines": [issue["anchor"]["line"] for issue in result["issues"]],
         "route_guidance": result["guidance"], "evidence_included": False, "references": references,
         "inspect": [{"name": "inspect_ontology", "arguments": ref} for ref in references],

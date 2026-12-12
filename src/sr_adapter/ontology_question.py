@@ -193,7 +193,7 @@ def answer_ontology_question(
             for turn in range(max_rounds):
                 request = {
                     "guidance": GUIDANCE + (
-                        " For diagram questions, list_ontology_graphs then use find_ontology_route or "
+                        " For structural diagram questions, list_ontology_graphs then use find_ontology_route or "
                         "ontology_graph_neighbors directly when local IDs are known. If you need IDs, "
                         "inspect_ontology_graph first. Inspect each arrow claim before citing. Report graph issues, "
                         "keep labels on their arrows and distinguish direct arrows from composed routes. "
