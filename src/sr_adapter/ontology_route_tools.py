@@ -11,6 +11,9 @@ ROUTE_GUIDANCE = (
     " For conditional routes call evaluate_ontology_route for each requested host scenario, batching "
     "independent calls. find_ontology_route is structural only. Report scenario facts as caller inputs. "
     "Only route is traversable, never witness. Inspect distinct arrow and rule claims once and cite both. "
+    "One host input retains the same value throughout a walk. A contradictory route has no joint "
+    "completion within the bound. A rejected witness can coexist with a different satisfiable witness. "
+    "Example completions are hypothetical, never observed facts. A limit or review hold proves no contradiction. "
     "Keep historical versions separate. Never infer actual authorization."
 )
 
@@ -56,6 +59,7 @@ def route_navigation(database, scenario, spec, *, connect):
     scope = {key: result["graph"][key] for key in ("collection", "name", "snapshot_id")}
     # Each index points into inspect[], including for repeated local IDs across rulebooks.
     references = [rule["reference"] for rule in result["rules"]]
+    aliases = {b["edge_id"]: b["facts"] for b in result["bindings"] if "facts" in b}
     edges = []
     positions = {}
     for edge in result["edges"]:
@@ -69,6 +73,7 @@ def route_navigation(database, scenario, spec, *, connect):
             row["rule_inspect_index"] = edge["rule_index"]
             row["warnings"] = result["rules"][edge["rule_index"]]["warnings"]
             row["evaluation"] = edge["evaluation"]
+            row["fact_aliases"] = aliases[edge["id"]]
         edges.append(row)
     historical = (scope["snapshot_id"] != result["active_snapshot_id"] or any(
         rule["reference"]["snapshot_id"] != rule["active_snapshot_id"] for rule in result["rules"]
@@ -80,6 +85,13 @@ def route_navigation(database, scenario, spec, *, connect):
             "nodes": [node["id"] for node in walk["nodes"]],
             "edge_indices": [positions[edge["id"]] for edge in walk["edges"]],
         }
+    if "consistency" in result:
+        check = result["consistency"].copy()
+        for field in ("conflict", "rejected_witness"):
+            key = field + "_edge_ids"
+            if key in check:
+                check[field + "_edge_indices"] = [positions[identity] for identity in check.pop(key)]
+        paths["consistency"] = check
     return {
         **{key: result[key] for key in ("status", "collection", "policy_id", "source_id", "target_id",
                                          "max_hops", "facts", "route_state", "review_required")},

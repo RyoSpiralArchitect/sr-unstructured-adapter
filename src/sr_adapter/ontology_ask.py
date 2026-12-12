@@ -60,7 +60,10 @@ def _call_openai(request, client, secret, root, calls):
             {
                 "role": "system",
                 "content": request["guidance"]
-                + " Respond with one JSON object. Copy supplemental handles from supplemental_catalog.",
+                + " Respond with one JSON object. Copy supplemental handles from supplemental_catalog."
+                " The host reads only your final message for this turn. To request tools, put actions and "
+                "answer=null in that final message and end the turn. The host will supply results in a new "
+                "request. Commentary cannot execute actions.",
             },
             {"role": "user", "content": canonical_json(request).decode("utf-8")},
         ],

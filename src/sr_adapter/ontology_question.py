@@ -352,7 +352,9 @@ def question_response(raw):
         if m.get("type") == "message" and m.get("role") == "assistant"
     ]
     final = [m for m in messages if m.get("phase") == "final_answer"]
-    selected = final if final else messages
+    # Legacy responses can omit the phase. Never treat intermediate commentary
+    # as an executable turn, even if the provider omits its final message.
+    selected = final or [m for m in messages if m.get("phase") is None]
     if len(selected) != 1:
         raise ValueError("Ambiguous final assistant response")
     parts = selected[0].get("content", [])

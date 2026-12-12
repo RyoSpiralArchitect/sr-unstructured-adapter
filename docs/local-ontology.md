@@ -310,12 +310,81 @@ assessment, while `state` and `reason` describe that arrow under the policy.
   draft and unrepresented proviso wording in the selected passages.
   These conservative checks are incomplete and can flag quoted wording.
 - Search prefers an entirely open walk, then the shortest length, then source
-  order. If none is open, `route` is null. A diagnostic `witness` can explain
-  an `undetermined`, `unavailable` or `blocked` alternative, in that order.
-  Each arrow uses three-valued evaluation independently. A witness does not
-  prove that all missing facts can be satisfied together. With no structural
-  walk within `max_hops` (default 8, range 1–32), the state is
+  order. If none is open, `route` is null. Use `route_state` to interpret the
+  diagnostic `witness`. A missing input can leave a possible walk pending
+  or reveal a contradiction when considered together with other arrows.
+  With no structural walk within `max_hops` (default 8, range 1–32), the state is
   `not_found_within_limit`. Check diagram issues and `review_required`.
+
+#### Distinguishing missing inputs from a contradiction
+
+Every occurrence of the same **host input name** keeps one Boolean value
+throughout a walk. A repeated label or local fact ID has no such effect.
+Use different input names if the state can change between two steps.
+The checker has no implicit state transitions.
+
+Consider the [application diagram](../examples/consistent-approval.md)
+with these synthetic v14 clauses.
+
+```text
+第１条 承認済みの場合に限り、受付を許可する。
+第２条 条件「（承認済み）が成立しない」を満たす場合に限り、通常発行を許可する。
+第３条 条件「（凍結中）が成立しない」を満たす場合に限り、特例審査を許可する。
+```
+
+Following the binding procedure above, bind A → B to article 1 and B → C
+to article 2, mapping both occurrences of 承認済み to `approved`. Bind B → D
+to article 3 with 凍結中 mapped to `frozen`. Mark D → C unconditional.
+Use the resulting policy ID and supply no facts to leave both inputs unknown.
+
+```sh
+for bound in 2 3; do
+  echo '{}' | sr-adapt knowledge ontology guarded-route --database routes.sqlite \
+    --policy-id "$POLICY" --source-id A --target-id C --max-hops "$bound" --facts -
+done
+```
+
+| Query | Unknowns on eligible arrows | Joint result |
+|---|---|---|
+| A → C within two hops | approved | `contradictory` · neither value satisfies both arrows |
+| A → D within two hops | approved, frozen | `undetermined` · approval and no freeze would suffice |
+| A → C within three hops | approved, frozen | `undetermined` · A → B → D → C remains possible |
+| A → C within three hops, approved and unfrozen | none | `reachable` · A → B → D → C |
+| A → C within two hops, approved | none | `blocked` · B → C already fails |
+
+When the initial best walk is pending, `consistency` checks the v14
+requirements and exclusions across **all** candidate walks within the bound.
+One bit represents a complete assignment. At each depth the search intersects
+assignments along arrows and combines alternatives reaching the same node.
+This preserves different feasible prefixes through a merge without listing
+every walk. A cycle to the start still requires at least one hop.
+
+- `satisfiable` keeps the route pending. The shortest compatible `witness`
+  comes with a hypothetical `example_completion` for its unknown inputs.
+  The caller's `facts` stay unchanged. Even if every completion permits
+  some walk, a confirmed route still needs individually open arrows.
+- `unsatisfiable` gives `route_state: contradictory`. No shared completion
+  works, even after treating unbound and other unavailable arrows optimistically.
+  If an unavailable arrow could change that conclusion, the result is
+  `unavailable` and requires review.
+- `assignment_count` counts the combinations of `unknowns` on pending arrows
+  in non-blocked walks within the bound. `feasible_assignment_count` counts
+  combinations allowing at least one fully evaluable walk. The optional
+  `witness_assignment_count` uses that same input space for one witness.
+  These counts carry no probability or frequency interpretation.
+- If the original pending walk is inconsistent, `rejected_witness_edge_ids`
+  records that walk, even when a compatible detour exists. Its
+  `conflict_edge_ids` are a subset that fails together and works if any
+  one member is removed. The corresponding `conflict_requirements` show
+  individually forced input values. An empty entry is possible for a
+  compound formula. Follow each edge's rule index for the original quotes.
+  The subset explains a particular walk. The bounded search establishes
+  whether another walk can work.
+- More than 16 relevant unknowns leaves the result pending with
+  `consistency.status: limit_exceeded` and `review_required: true`.
+  Supplying known facts or a tighter hop bound can reduce the search.
+  Already open, blocked, unavailable and out-of-range results skip this
+  refinement.
 
 #### Asking about named scenarios
 
@@ -333,7 +402,10 @@ The host supplies 1–12 named scenarios (up to 64 KiB) via `--scenarios` or
 `max_hops`. The model can select only a configured name and collection.
 The tool's zero-based `edge_indices` select entries in `edges`. The
 `arrow_inspect_index` and `rule_inspect_index` select actions in `inspect`
-even when a local claim ID occurs in multiple documents. Only inspecting
+even when a local claim ID occurs in multiple documents. `fact_aliases`
+connects local fact IDs to host inputs. `consistency.conflict_edge_indices`
+and `consistency.rejected_witness_edge_indices` refer to the same ordered
+`edges` array as the candidate walk. Only inspecting
 a claim makes it available for citation. Review the recorded scenario
 calls alongside the answer because citation linking verifies references
 and does not grade the explanation.

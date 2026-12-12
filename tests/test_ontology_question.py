@@ -365,6 +365,11 @@ def test_final_phase_selected_without_running_commentary_actions():
     assert result["answer"]["text"] == "done"
     with pytest.raises(ValueError):
         question_response({"status": "completed", "output": [final, final]})
+    intermediate = message("commentary", {"actions": [{"name": "evaluate_ontology_route"}], "answer": None})
+    with pytest.raises(ValueError):
+        question_response({"status": "completed", "output": [intermediate]})
+    legacy = {k: v for k, v in final.items() if k != "phase"}
+    assert question_response({"status": "completed", "output": [intermediate, legacy]}) == result
 
 
 def test_malformed_later_action_retains_completed_tool_output(saved, tmp_path):

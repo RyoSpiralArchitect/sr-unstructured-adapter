@@ -20,6 +20,7 @@ from .local_ontology import (
 )
 from .ontology_context import MAX_RAW_BYTES
 from .ontology_graphs import inspect_ontology_graph
+from .route_consistency import refine_route
 from .rule_passages import passages, pdf_layout_fold
 from .tables import canonical_json
 
@@ -30,7 +31,9 @@ _MAX_BYTES = 1024 * 1024
 _GUIDANCE = (
     "Evaluate only this pinned host policy on the parsed arrows. Bindings and scenario inputs are caller "
     "declarations. Only route is traversable. A witness explains a blocked or unresolved alternative. "
-    "An exclusion disables its own permission and never grants another one. No real-world authorization."
+    "An exclusion disables its own permission and never grants another one. A completion fixes shared "
+    "unknowns for the whole walk and is hypothetical. Conflict details concern the rejected witness. "
+    "No real-world authorization."
 )
 
 
@@ -288,7 +291,10 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
                         "claim_status", "modality", "evaluation_performed", "applicability", "requires",
                         "excludes", "condition_result", "facts") if key in assessment}}
         edges.append(edge)
-    walk = guarded_diagram_route({**graph, "edges": edges}, source_id=source_id, target_id=target_id, max_hops=max_hops)
+    evaluated = {**graph, "edges": edges}
+    walk = guarded_diagram_route(evaluated, source_id=source_id, target_id=target_id, max_hops=max_hops)
+    walk = refine_route(evaluated, walk, policy=policy, facts=facts)
+    limited = walk.get("consistency", {}).get("status") == "limit_exceeded"
     return {**policy, **walk, "header": graph["header"], "source": graph["source"],
             "facts": {name: facts.get(name) for name in policy["fact_names"]}, "edges": edges,
-            "review_required": bool(policy["issues"]) or any(e["state"] == "unavailable" for e in edges)}
+            "review_required": limited or bool(policy["issues"]) or any(e["state"] == "unavailable" for e in edges)}
