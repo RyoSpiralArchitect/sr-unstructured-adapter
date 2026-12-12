@@ -743,12 +743,18 @@ def inspect_ontology(database, *, collection, name, snapshot_id, kind, id, vocab
 
 def evaluate_ontology_claim(database, *, collection, name, snapshot_id, id, facts):
     """Evaluate one pinned claim's saved guards using caller-supplied truth values."""
+    inspection = inspect_ontology(database, collection=collection, name=name, snapshot_id=snapshot_id, kind="claim", id=id)
+    return _evaluate_inspection(inspection, facts)
+
+
+def _evaluate_inspection(inspection, facts):
+    """Share rule semantics across single-claim and transaction-pinned graph reads."""
     from .condition_logic import evaluate_logic
 
-    inspection = inspect_ontology(database, collection=collection, name=name, snapshot_id=snapshot_id, kind="claim", id=id)
+    reference = inspection["reference"]
     value = inspection["value"]
-    claim = next(item for item in value["claims"] if item["id"] == id)
-    result = {**_receipt(collection), "reference": inspection["reference"],
+    claim = next(item for item in value["claims"] if item["id"] == reference["id"])
+    result = {**_receipt(reference["collection"]), "reference": reference,
               "modality": claim["modality"], "claim_status": claim["status"]}
     rule = value.get("grounded_rule", {})
     logic = rule.get("condition_logic")

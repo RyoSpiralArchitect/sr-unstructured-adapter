@@ -73,3 +73,26 @@ def diagram_route(graph, *, source_id, target_id, max_hops=8):
         kind = "direct" if len(edges) == 1 else "composed"
     return {"source_id": source_id, "target_id": target_id, "max_hops": max_hops,
             "route_kind": kind, "hop_count": len(edges) or None, "nodes": visits, "edges": edges}
+
+
+def guarded_diagram_route(graph, *, source_id, target_id, max_hops=8):
+    """Prefer an open walk over any shorter walk that needs a guard decision.
+
+    Each pass admits one more edge state. The first successful pass minimizes
+    the worst state on a complete walk, then its length, then source order.
+    Only an entirely open walk can populate the traversable route.
+    """
+    states = ("open", "undetermined", "unavailable", "blocked")
+    if any(edge.get("state") not in states for edge in graph["edges"]):
+        raise ValueError("Every diagram edge requires a valid guard state")
+
+    scope = {"source_id": source_id, "target_id": target_id, "max_hops": max_hops}
+    for index, state in enumerate(states):
+        allowed = states[:index + 1]
+        edges = [edge for edge in graph["edges"] if edge["state"] in allowed]
+        walk = diagram_route({**graph, "edges": edges}, **scope)
+        if walk["edges"]:
+            if state == "open":
+                return {**scope, "route_state": "reachable", "route": walk, "witness": None}
+            return {**scope, "route_state": state, "route": None, "witness": walk}
+    return {**scope, "route_state": "not_found_within_limit", "route": None, "witness": None}

@@ -53,6 +53,10 @@ For [Mermaid diagrams](docs/local-ontology.md#authored-diagrams-in-sqlite), run
 The offline reader preserves diagram-local nodes, parallel arrows, loops and
 line evidence. Use `graphs`, `inspect-graph`, `neighbors` and `route` to follow
 written arrows, or add `--graphs` to an ontology question.
+[Bind v14 conditions to individual arrows](docs/local-ontology.md#conditional-routes-with-v14-rules)
+to compare approved, denied, unknown and exceptional scenarios in SQLite.
+Use `guarded-route` locally or offer named scenarios to a model with
+`--graphs --scenarios`.
 
 The opt-in [table knowledge and lakehouse path](docs/table-knowledge-lakehouse.md)
 preserves ruled PDF cells and coordinates, maps them to grounded entity mentions
