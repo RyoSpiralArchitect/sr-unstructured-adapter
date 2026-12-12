@@ -6,19 +6,45 @@ import sys
 import uuid
 
 
+_GRAPH_READS = {
+    "graphs": "List the diagrams in one document version",
+    "inspect-graph": "Read the authored nodes, arrows and evidence of one diagram",
+    "neighbors": "Read incoming or outgoing arrows for one local node ID",
+    "route": "Find one shortest directed route in one diagram",
+}
+
+
 def add_parser(commands):
     from .local_ontology import DEFAULT_LIST_LIMIT, MAX_BATCH_INSPECTIONS, SEARCH_VERIFICATION_MODES
     from .semantic_proposals import RAW_PROPOSAL_VERSIONS, UNIVERSAL_VERSION
 
     parser = commands.add_parser("ontology", help="Ingest raw sources into one reusable local SQLite ontology")
     sub = parser.add_subparsers(dest="ontology_command", required=True)
-    for name in ("ingest", "import", "recover", "list", "search", "inspect", "inspect-path", "evaluate", "status", "tools", "call"):
-        command = sub.add_parser(name)
+    for action, help_text in _GRAPH_READS.items():
+        command = sub.add_parser(action, help=help_text)
         command.add_argument("--database", required=True, type=Path)
-        if name in {"ingest", "import"}:
+        command.add_argument("--collection", default="default")
+        command.add_argument("--name", required=True)
+        command.add_argument("--snapshot-id", required=action != "graphs")
+        if action != "graphs":
+            command.add_argument("--graph-id", required=True)
+        if action == "neighbors":
+            command.add_argument("--node-id", required=True)
+            command.add_argument("--direction", choices=("outgoing", "incoming", "both"), default="outgoing")
+        if action == "route":
+            command.add_argument("--source-id", required=True)
+            command.add_argument("--target-id", required=True)
+            command.add_argument("--max-hops", type=int, default=8, help="1..32 directed arrows (default 8)")
+    for name in ("ingest", "import", "ingest-graphs", "recover", "list", "search", "inspect", "inspect-path", "evaluate", "status", "tools", "call"):
+        if name == "ingest-graphs":
+            command = sub.add_parser(name, help="Store Markdown Mermaid diagrams locally without a model")
+        else:
+            command = sub.add_parser(name)
+        command.add_argument("--database", required=True, type=Path)
+        if name in {"ingest", "import", "ingest-graphs"}:
             command.add_argument("source", type=Path)
             command.add_argument("--name", help="Document entry name; defaults to its source filename")
-        if name in {"ingest", "import", "recover"}:
+        if name in {"ingest", "import", "ingest-graphs", "recover"}:
             command.add_argument("--expected-snapshot", help="Current version required to replace a document")
         if name not in {"status", "recover", "tools", "call"}:
             command.add_argument("--collection", default="default")
@@ -71,6 +97,7 @@ def add_parser(commands):
             command.add_argument("run_id")
         if name in {"tools", "call"}:
             command.add_argument("--collections", nargs="+", required=True)
+            command.add_argument("--graphs", action="store_true", help="Enable diagram navigation tools")
         if name == "call":
             command.add_argument("tool")
             command.add_argument("--arguments", type=Path, required=True, help="JSON object of tool arguments")
@@ -90,6 +117,7 @@ def add_parser(commands):
     ask.add_argument("--max-rounds", type=int, default=6)
     ask.add_argument("--snapshot-mode", choices=("copy", "wal"), default="copy",
                      help="Pin a private database copy (default) or a read transaction on a local WAL database")
+    ask.add_argument("--graphs", action="store_true", help="Enable diagram navigation tools")
     ask.add_argument("--execute", action="store_true", help="Send the question and retrieved evidence to OpenAI")
     ask.add_argument("--json", action="store_true", help="Emit the answer and citations as JSON")
     show = sub.add_parser("show-answer", help="Read an answer and its saved citations offline")
@@ -110,6 +138,27 @@ def handle(args):
     )
     from .ontology_tools import OntologyTools
     command = args.ontology_command
+    if command == "ingest-graphs":
+        from .ontology_graphs import DiagramInputError, ingest_ontology_graphs
+        try:
+            return ingest_ontology_graphs(args.source, args.database, collection=args.collection,
+                                          name=args.name, expected_snapshot=args.expected_snapshot)
+        except DiagramInputError as error:
+            return {"status": "failed", "error_type": "DiagramInputError", "message": str(error)}
+    if command in _GRAPH_READS:
+        from .ontology_graphs import (
+            find_ontology_route, inspect_ontology_graph, list_ontology_graphs, ontology_graph_neighbors,
+        )
+        scope = {"collection": args.collection, "name": args.name, "snapshot_id": args.snapshot_id}
+        if command == "graphs":
+            return list_ontology_graphs(args.database, **scope)
+        scope["graph_id"] = args.graph_id
+        if command == "inspect-graph":
+            return inspect_ontology_graph(args.database, **scope)
+        if command == "neighbors":
+            return ontology_graph_neighbors(args.database, **scope, node_id=args.node_id, direction=args.direction)
+        return find_ontology_route(args.database, **scope, source_id=args.source_id, target_id=args.target_id,
+                                   max_hops=args.max_hops)
     if command == "ask":
         from .ontology_answer import read_ontology_answer
         from .ontology_ask import ask_ontology
@@ -118,7 +167,7 @@ def handle(args):
         receipt = ask_ontology(
             args.database, collection=args.collection, targets=args.target, question=args.question,
             destination=destination, execute=args.execute, max_rounds=args.max_rounds,
-            snapshot_mode=args.snapshot_mode,
+            snapshot_mode=args.snapshot_mode, include_graphs=args.graphs,
         )
         if "inspections_sha256" in receipt:
             return read_ontology_answer(destination)
@@ -189,7 +238,7 @@ def handle(args):
     if command == "recover":
         from .ontology_recovery import recover_ontology_ingestion
         return recover_ontology_ingestion(args.database, args.run_id, expected_snapshot=args.expected_snapshot)
-    tools = OntologyTools(args.database, tuple(args.collections))
+    tools = OntologyTools(args.database, tuple(args.collections), include_graphs=args.graphs)
     if command == "tools":
         return {"status": "complete", "tools": tools.definitions()}
     with args.arguments.open("rb") as stream:

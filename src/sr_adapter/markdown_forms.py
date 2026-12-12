@@ -1,10 +1,11 @@
 """Read source-local Markdown syntax over immutable narrative evidence lines.
 
-Only data rows of explicit pipe tables and whole directed-edge statements in
-closed Mermaid flowchart fences receive metadata. All references point to the
+The proposal view annotates data rows of explicit pipe tables and complete
+directed-edge statements in closed Mermaid flowchart fences. It references
 original evidence rows, including header and node-label declarations. If
 annotations exceed 256 KiB for a document, its representation falls back to
-the original source lines.
+the original source lines. The independent diagram projection also retains
+isolated nodes, individual arrow identities and source-bound review issues.
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ import re
 
 from markdown_it import MarkdownIt
 
-from .tables import canonical_json
+from .tables import canonical_json, identifier
 
 
 @dataclass(frozen=True)
@@ -29,9 +30,9 @@ class _FormsTooLarge(Exception):
 
 
 class _DocumentForms:
-    def __init__(self):
+    def __init__(self, limit=256 * 1024):
         self.rows = {}
-        self.remaining = 256 * 1024
+        self.remaining = limit
 
     def charge(self, value):
         self.remaining -= len(canonical_json(value)) + 1  # Include a separator.
@@ -102,7 +103,7 @@ def _table_forms(lines, forms):
 
 # Consume a complete single-line statement before emitting any of its edges.
 # Basic rectangle labels and pipe edge labels are plain text, never rendered.
-_CHART = re.compile(r"(?:flowchart|graph)\s+(?:TD|TB|BT|LR|RL)\s*;?")
+_CHART = re.compile(r"(?:flowchart|graph)\s+(TD|TB|BT|LR|RL)\s*;?")
 _NODE = re.compile(r'(\w+(?:-\w+)*)(?:\[("[^"\[\]<>\x60]+"|[^"\[\]<>\x60]+)\])?')
 _ARROW = re.compile(r'\s*-->\s*(?:\|([^|<>\x60]+)\|\s*)?')
 
@@ -198,7 +199,7 @@ def _mermaid_forms(lines, forms):
             in zip(endpoints, endpoints[1:], labels)))
 
 
-def _document_forms(lines, forms):
+def _document_blocks(lines):
     if not lines:
         return
     # Keep one entry per source line plus at most two blank lines per physical
@@ -232,17 +233,16 @@ def _document_forms(lines, forms):
             continue
         start, end = token.map
         if token.type == "paragraph_open":
-            _table_forms([line for line in locations[start:end] if line is not None], forms)
+            yield "paragraph", [line for line in locations[start:end] if line is not None]
         elif token.type == "fence" and token.info.strip().casefold() == "mermaid" and end > start + 1:
             # CommonMark also emits a fence token for unterminated examples.
             last = locations[end - 1]
             closing = _FENCE.fullmatch(last.text) if last is not None else None
             if closing and closing[1].startswith(token.markup) and not closing[2].strip(" \t"):
-                _mermaid_forms([line for line in locations[start + 1:end - 1] if line is not None], forms)
+                yield "mermaid", [line for line in locations[start + 1:end - 1] if line is not None]
 
 
-def markdown_forms(source, *, references=None):
-    """Map original evidence node IDs to syntax. Optionally alias nested references."""
+def _documents(source):
     if not source.narrative:
         return {}
     packages = {pid for pid, origin in source.sources.items() if origin["source_name"].lower().endswith((".md", ".txt"))}
@@ -252,11 +252,22 @@ def markdown_forms(source, *, references=None):
                 and row["line_start"] is not None and row["line_start"] == row["line_end"]):
             node_id = source.node_id("evidence", row)
             documents[row["package_id"]].append(_Line(row["line_start"], row["text"], node_id))
-    forms = {}
     for lines in documents.values():
+        lines.sort(key=lambda line: line.number)
+    return documents
+
+
+def markdown_forms(source, *, references=None):
+    """Map original evidence node IDs to syntax. Optionally alias nested references."""
+    forms = {}
+    for lines in _documents(source).values():
         document = _DocumentForms()
         try:
-            _document_forms(sorted(lines, key=lambda line: line.number), document)
+            for kind, block in _document_blocks(lines):
+                if kind == "paragraph":
+                    _table_forms(block, document)
+                else:
+                    _mermaid_forms(block, document)
         except _FormsTooLarge:
             continue
         forms.update(document.rows)
@@ -267,3 +278,105 @@ def markdown_forms(source, *, references=None):
                     if key.endswith("_node_id"):
                         record[key] = references[record[key]]
     return forms
+
+
+# A control statement such as 'end' must not become an isolated node. Keep
+# the original proposal hints independent of this stricter diagram contract.
+_CONTROL_WORDS = frozenset("""
+    flowchart graph subgraph end direction class classDef style linkStyle click
+    accTitle accDescr
+""".split())
+
+
+def _could_continue(text):
+    if (text.count('"') % 2 or text.count("|") % 2 or text.count("`") % 2
+            or any(text.count(left) != text.count(right)
+                   for left, right in (("[", "]"), ("{", "}"), ("(", ")")))):
+        return True
+    # Edge text can also start without quotes, e.g. "A -- label ... --> B".
+    markers = re.findall(r"[-.=]{2,}>?", text)
+    return bool(markers) and markers[-1] in {"--", "==", "-."}
+
+
+def _diagram_rows(lines, graph):
+    # A long chain repeats its original line in each anchor. Charge each row
+    # before appending, never serialize the entire potentially expanded graph.
+    budget = _DocumentForms(1024 * 1024)
+    budget.charge(graph)
+
+    def append(key, item):
+        budget.charge(item)
+        graph[key].append(item)
+
+    first = {}
+    declarations = defaultdict(dict)
+    uncertain = set()
+    for line in lines:
+        text = line.text.strip()
+        anchor = {"node_id": line.node_id, "line": line.number, "text": line.text}
+        if text.startswith("%%"):
+            if text.startswith("%%{") and not text.endswith("}%%"):
+                return {"code": "unsupported_multiline", "anchor": anchor}
+            continue
+        statement = _statement(text)
+        if statement is None or any(name in _CONTROL_WORDS for name, _ in statement[0]):
+            # An apparent arrow on the next line can be inside a label or
+            # description. Withhold the entire diagram, including any prefix.
+            if _could_continue(text):
+                return {"code": "unsupported_multiline", "anchor": anchor}
+            uncertain.update(_uncertain_labels(text))
+            append("issues", {"code": "unsupported_statement", "anchor": anchor})
+            continue
+
+        nodes, labels = statement
+        for name, label in nodes:
+            first.setdefault(name, anchor)
+            if label is not None:
+                declarations[name].setdefault(label, anchor)
+        for offset, label in enumerate(labels):
+            append("edges", {"id": identifier("mermaid-edge", line.node_id, offset),
+                             "source_id": nodes[offset][0], "target_id": nodes[offset + 1][0],
+                             "label": label, "anchor": anchor})
+
+    conflicts = {}
+    for name, anchor in first.items():
+        choices = declarations[name]
+        label, status = name, "id"
+        if name in uncertain or len(choices) > 1:
+            status = "ambiguous"
+            for declaration in choices.values():
+                conflicts[declaration["node_id"]] = declaration
+        elif choices:
+            (label, anchor), = choices.items()
+            status = "explicit"
+        append("nodes", {"id": name, "label": label, "label_status": status, "anchor": anchor})
+    for anchor in conflicts.values():
+        append("issues", {"code": "ambiguous_label", "anchor": anchor})
+    graph["issues"].sort(key=lambda item: item["anchor"]["line"])
+
+
+def mermaid_diagrams(source):
+    """Yield one directed graph per closed top-level Mermaid flowchart fence.
+
+    Graph IDs are header evidence IDs. A local name is unique only within
+    its graph. The order of nodes is first mention and edges are in source
+    order, including parallel edges, loops and each separate step in a chain.
+    """
+    for package_id, lines in _documents(source).items():
+        for kind, block in _document_blocks(lines):
+            if kind != "mermaid" or not block:
+                continue
+            header = block[0]
+            chart = _CHART.fullmatch(header.text.strip())
+            if not chart:
+                continue
+            graph = {"graph_id": header.node_id, "package_id": package_id, "direction": chart[1],
+                     "header": {"node_id": header.node_id, "line": header.number, "text": header.text},
+                     "nodes": [], "edges": [], "issues": []}
+            try:
+                issue = _diagram_rows(block[1:], graph)
+            except _FormsTooLarge:
+                issue = {"code": "projection_too_large", "anchor": graph["header"]}
+            if issue:
+                graph.update(nodes=[], edges=[], issues=[issue])
+            yield graph

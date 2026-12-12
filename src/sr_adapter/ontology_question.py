@@ -19,6 +19,7 @@ from .ontology_response import (
     validate_final_answer,
     validate_target_sources,
 )
+from .ontology_graph_tools import GRAPH_READS, compact_graph_history
 from .ontology_tools import OntologyTools
 from .tables import canonical_json
 
@@ -88,6 +89,7 @@ def answer_ontology_question(
     max_inspections=20,
     max_context_bytes=2 * 1024 * 1024,
     snapshot_mode="copy",
+    include_graphs=False,
 ):
     """The trusted host supplies a model callable; there are no implicit network calls.
 
@@ -108,6 +110,8 @@ def answer_ontology_question(
         raise ValueError(
             "Use a nonempty question up to 8192 characters and a model callable"
         )
+    if type(include_graphs) is not bool:
+        raise ValueError("Use a boolean to enable diagram navigation")
     if snapshot_mode not in ("copy", "wal"):
         raise ValueError("Use copy or wal snapshot mode")
     for value, lower, upper in (
@@ -152,6 +156,8 @@ def answer_ontology_question(
             "actions_per_turn": MAX_ACTIONS_PER_TURN,
         },
     }
+    if include_graphs:
+        receipt["include_graphs"] = True
     atomic_json(root / "receipt.json", receipt)
     try:
         with _question_snapshot(configured.database, snapshot_mode) as (read_database, connect):
@@ -176,10 +182,18 @@ def answer_ontology_question(
                 max_response_bytes=1024 * 1024,
                 _pinned_cache=_PinnedSearchCache(),
                 _connect=connect,
+                include_graphs=include_graphs,
             )
             for turn in range(max_rounds):
                 request = {
-                    "guidance": GUIDANCE,
+                    "guidance": GUIDANCE + (
+                        " For diagram questions, list_ontology_graphs then use find_ontology_route or "
+                        "ontology_graph_neighbors directly when local IDs are known. If you need IDs, "
+                        "inspect_ontology_graph first. Inspect each arrow claim before citing. Report graph issues, "
+                        "keep labels on their arrows and distinguish direct arrows from composed routes. "
+                        "For a comparison confined to named diagrams, check all those diagrams for differences."
+                        if include_graphs else ""
+                    ),
                     "question": question,
                     "tools": tools.definitions(),
                     "history": history,
@@ -287,9 +301,11 @@ def answer_ontology_question(
                         )
                     if (
                         result.get("status") == "complete"
-                        and name in ("compare_ontology_claims", "inspect_ontology_path")
+                        and name in ("compare_ontology_claims", "inspect_ontology_path", *GRAPH_READS)
                     ):
-                        discovered.update(_key(ref) for ref in result["references"])
+                        discovered.update(_key(ref) for ref in result.get("references", ()))
+                        if name in GRAPH_READS:
+                            compact_graph_history(result)
                     if (
                         result.get("status") == "complete"
                         and name == "inspect_ontology"

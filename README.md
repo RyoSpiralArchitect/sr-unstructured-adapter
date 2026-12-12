@@ -48,6 +48,12 @@ The [cross-format probe](docs/cross-format-ontology-2026-11-03.md) covers confli
 synthetic PDF/DOCX/image sources, source-local unknown roles and lossless context
 packing. Raw ingestion defaults to source-agnostic proposal v5 with `gpt-6-luna`.
 
+For [Mermaid diagrams](docs/local-ontology.md#authored-diagrams-in-sqlite), run
+`sr-adapt knowledge ontology ingest-graphs examples/approval-flow.md --database flow.sqlite`.
+The offline reader preserves diagram-local nodes, parallel arrows, loops and
+line evidence. Use `graphs`, `inspect-graph`, `neighbors` and `route` to follow
+written arrows, or add `--graphs` to an ontology question.
+
 The opt-in [table knowledge and lakehouse path](docs/table-knowledge-lakehouse.md)
 preserves ruled PDF cells and coordinates, maps them to grounded entity mentions
 and relations, and exports JSON-LD, Parquet, SQLite, ADLS Gen2, and Databricks Delta

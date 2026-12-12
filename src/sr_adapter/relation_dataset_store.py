@@ -127,7 +127,7 @@ def _search_file(dataset):
 
 
 def export_relation_view(bundle, destination, *, view):
-    """Derive search cards or a graph locally from a replay-verified base dataset."""
+    """Derive search cards, an assertion graph or authored diagrams locally from a replay-verified base dataset."""
     from .relation_views import project_relation_view
     source, inputs = _load_dataset(bundle, allow_view=False)
     dataset = project_relation_view(source, view=view)

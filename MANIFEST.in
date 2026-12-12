@@ -48,3 +48,6 @@ include docs/narrative-foundry-2026-10-17.md
 recursive-include data/knowledge/narrative-mock *
 include scripts/probe_narrative_relations.py
 recursive-include docs/validation/narrative-foundry-2026-10-17 *
+
+include examples/approval-flow.md
+include docs/local-ontology.md

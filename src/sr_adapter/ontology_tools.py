@@ -13,6 +13,7 @@ from .local_ontology import (
     list_ontologies,
     search_ontology,
 )
+from .ontology_graph_tools import GRAPH_READS, diagram_text_context, graph_definitions, graph_navigation
 from .relation_agent import RelationEvidenceTools, _failure
 from .tables import canonical_json
 
@@ -21,12 +22,18 @@ from .tables import canonical_json
 class OntologyTools(RelationEvidenceTools):
     """Reuse the host allowlist, argument validator and response-budget contract."""
 
+    include_graphs: bool = field(default=False, kw_only=True)
     _pinned_cache: _PinnedSearchCache | None = field(
         default=None, repr=False, compare=False
     )
     _connect: Callable[[], Connection] | None = field(
         default=None, repr=False, compare=False, kw_only=True
     )
+
+    def __post_init__(self):
+        super().__post_init__()
+        if type(self.include_graphs) is not bool:
+            raise ValueError("Use a boolean to enable diagram navigation")
 
     def definitions(self):
         collection = {"type": "string", "enum": list(self.collections)}
@@ -89,6 +96,7 @@ class OntologyTools(RelationEvidenceTools):
                 )
             },
         }
+        graphs = graph_definitions({"collection": collection, "name": name, "snapshot_id": snapshot}) if self.include_graphs else []
         return [
             {
                 "name": tool,
@@ -101,6 +109,7 @@ class OntologyTools(RelationEvidenceTools):
                 },
             }
             for tool, description, fields, required in [
+                *graphs,
                 (
                     "compare_ontology_claims",
                     "Compare two pinned claims with source-local conditions and vocabulary. Differences are candidates, not contradiction or precedence proof; inspect both returned references before citing.",
@@ -156,7 +165,9 @@ class OntologyTools(RelationEvidenceTools):
         if invalid is not None:
             return invalid
         try:
-            if name == "compare_ontology_claims":
+            if name in GRAPH_READS:
+                result = graph_navigation(self.database, name, arguments, connect=self._connect)
+            elif name == "compare_ontology_claims":
                 from .ontology_compare import compare_ontology_claims
 
                 references = [
@@ -227,6 +238,8 @@ class OntologyTools(RelationEvidenceTools):
                 result = inspect_ontology(
                     self.database, _connect=self._connect, _load_semantics=_load_semantics, **arguments
                 )
+                if self.include_graphs and arguments["kind"] == "claim":
+                    diagram_text_context(result["value"])
             result.update(tool=name, tool_contract_version=1, guidance=GUIDANCE)
             size = len(canonical_json(result))
             if size > self.max_response_bytes and name == "inspect_ontology" and arguments["kind"] == "claim":

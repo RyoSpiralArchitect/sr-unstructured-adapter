@@ -147,6 +147,7 @@ def ask_ontology(
     execute=False,
     max_rounds=6,
     snapshot_mode="copy",
+    include_graphs=False,
     api_key=None,
     transport=None,
 ):
@@ -155,6 +156,8 @@ def ask_ontology(
         raise ValueError("Use a nonempty question up to 8192 characters")
     if type(max_rounds) is not int or not 1 <= max_rounds <= 32:
         raise ValueError("Use one to 32 model rounds")
+    if type(include_graphs) is not bool:
+        raise ValueError("Use a boolean to enable diagram navigation")
     if snapshot_mode not in ("copy", "wal"):
         raise ValueError("Use copy or wal snapshot mode")
     targets = tuple(targets)
@@ -191,6 +194,7 @@ def ask_ontology(
             "model_calls": 0,
             "max_model_calls": max_rounds,
             "target_sources": scopes,
+            **({"include_graphs": True} if include_graphs else {}),
             **({"snapshot_mode": "wal"} if snapshot_mode == "wal" else {}),
         }
     secret = api_key if api_key is not None else os.environ.get("OPENAI_API_KEY")
@@ -215,6 +219,7 @@ def ask_ontology(
             max_tool_calls=24,
             max_inspections=MAX_INSPECTIONS,
             snapshot_mode=snapshot_mode,
+            include_graphs=include_graphs,
             complete=lambda request: _call_openai(request, client, secret, root, calls),
         )
     known = {

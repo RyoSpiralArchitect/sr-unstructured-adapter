@@ -112,6 +112,107 @@ unselected columns (131,072 characters with Python's default setting).
 The [public-document evaluation](validation/public-ontology-2026-12-04.md)
 records actual workbook and PDF outcomes, plus source-only CSV checks.
 
+## Authored diagrams in SQLite
+
+Start with [the two approval diagrams](../examples/approval-flow.md).
+The first draws two arrows from application to permission, with `承認時のみ`
+on the second arrow. The other draws a direct arrow with the same endpoint
+IDs. A separate node also named `審査` is isolated. The two return arrows
+from B to D have different labels.
+
+```sh
+pip install 'sr-unstructured-adapter[ontology]'
+sr-adapt knowledge ontology ingest-graphs examples/approval-flow.md --database flow.sqlite
+sr-adapt knowledge ontology graphs --database flow.sqlite --name approval-flow.md
+```
+
+`ingest-graphs` runs locally with zero model requests. It saves the original
+bytes, the [four diagram tables](relation-views.md#authored-flowcharts) and
+an explicit `local-mermaid/1` overlay. One `showsNode` or `drawsArrow`
+claim describes each written element. Use `search` or `inspect` to read a
+claim's source, including the diagram header and endpoint label declarations.
+The source text surrounding the diagram remains available. The local reader
+makes no claims about that prose or the actual eligibility of an applicant.
+
+In `graphs`, copy `reference.snapshot_id` and one `graphs[].graph_id`.
+The first pins an ontology version and the second selects one header. The
+separate `graph_snapshot_id` identifies the derived tables for the entire
+source. Supply the ontology version when navigating.
+
+```sh
+sr-adapt knowledge ontology inspect-graph --database flow.sqlite --name approval-flow.md \
+  --snapshot-id "$SNAPSHOT" --graph-id "$GRAPH"
+sr-adapt knowledge ontology neighbors --database flow.sqlite --name approval-flow.md \
+  --snapshot-id "$SNAPSHOT" --graph-id "$GRAPH" --node-id B --direction both
+sr-adapt knowledge ontology route --database flow.sqlite --name approval-flow.md \
+  --snapshot-id "$SNAPSHOT" --graph-id "$GRAPH" --source-id A --target-id C --max-hops 4
+```
+
+The same database works from Python without the original document, Arrow
+or a provider key.
+
+```python
+from sr_adapter.ontology_graphs import list_ontology_graphs, find_ontology_route
+
+db = "flow.sqlite"
+catalog = list_ontology_graphs(db, name="approval-flow.md")
+for graph in catalog["graphs"]:
+    route = find_ontology_route(db, **catalog["reference"], graph_id=graph["graph_id"],
+                                source_id="A", target_id="C", max_hops=4)
+    print(route["route_kind"], [n["label"] for n in route["nodes"]])
+    for arrow in route["edges"]:
+        print(arrow["anchor"]["line"], arrow["anchor"]["text"])
+```
+
+- Local IDs are case-sensitive and scoped by diagram and version. Use
+  `direction=outgoing`, `incoming` or `both` for neighbors. Each written
+  arrow has a distinct ID, including parallel arrows and hops on the same line.
+- The route is a shortest **nonempty** directed walk. Ties follow source order.
+  A query from A to A needs a loop or cycle. The default is 8 hops, range 1–32.
+  `direct` means one arrow, `composed` means several. A bound of 1 returns
+  `not_found_within_limit` for the first A to C query. A miss only describes
+  the parsed graph within the chosen bound. Traversal never adds a new edge.
+- Read `issues` and `review_required`. An unsupported statement can leave
+  the chart incomplete. Ambiguous labels fall back to local IDs. A risky
+  multiline statement or a chart exceeding its 1 MiB expansion budget withholds
+  the chart's topology. No supported nodes in the entire document means no
+  local activation. The portable diagram view retains issue-only diagrams.
+- The input is a closed, top-level Mermaid flowchart fence in a UTF-8
+  `.md` or `.txt` file. The supported subset includes single-line IDs,
+  rectangle labels, `-->`, pipe labels and chains. The existing source limits
+  apply (500 nonblank units and 64 KiB of extracted text). Local declaration
+  mode accepts at most 1,000 nodes and arrows combined. Labels remain literal.
+  They do not cause evaluation of a rule or execution of any action.
+
+Ordinary ontology imports also store supported diagrams alongside the
+original semantic overlay. They retain the overlay's claim IDs. No claim link
+is guessed from a similar label. The diagram projection shares the activation
+transaction and is verified against canonical SQLite source rows on reads.
+Older entries without a diagram index report `storage=source_replay` and stay
+read-only. Use `--expected-snapshot` to replace an existing entry. An old
+version remains addressable by its original scope.
+
+### Diagram navigation for models
+
+Use `OntologyTools(database, ("default",), include_graphs=True)` or add
+`--graphs` to `tools`, `call` or `ask`. Four additional read-only tools
+can list and inspect diagrams, find neighbors and trace a route. A model
+can follow a route's `inspect_ontology` actions to obtain exact citation
+handles. Full charts and large neighbor sets share one inspection scope.
+Combine it with each returned ID using the indicated `id_field`. Chart
+navigation alone creates no citation handles. With an
+independently authored overlay, search and inspect its own claims for evidence.
+The optional question mode preserves all surrounding text lines and the full
+cited records while sharing document metadata. The usual response, inspection
+and context limits still apply. Inspect large diagrams through the local API
+if a tool response exceeds its budget.
+
+```sh
+# Preview the pinned question. Adding --execute sends the question and retrieved evidence to Luna.
+sr-adapt knowledge ontology ask --database flow.sqlite --target approval-flow.md --graphs \
+  '2つの図でAからCへの最短経路はどう違いますか。各矢印の根拠行と条件を示してください。'
+```
+
 ## Local OCR and mixed PDFs
 
 ```bash
