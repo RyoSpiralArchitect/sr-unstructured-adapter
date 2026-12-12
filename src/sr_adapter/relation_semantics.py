@@ -820,6 +820,9 @@ def trace_semantic_claim(source, overlay, *, claim_id):
         if semantics.model.author.startswith(RULE_AUTHORS):
             rule = inspect_rule(result)
             if rule is not None:
+                if "proposed_action" in rule:
+                    from .approval_actions import inspect_action
+                    rule["action"] = inspect_action(rule, result)
                 result["grounded_rule"] = rule
     _bounded(result, MAX_RESULT_BYTES)
     return result

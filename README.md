@@ -59,6 +59,9 @@ to compare approved, denied, unknown and exceptional scenarios in SQLite.
 to distinguish a pending route from one requiring both X and NOT X.
 [Declare a state change](docs/local-ontology.md#state-changes-after-a-guard)
 to model a step such as approval and inspect the values before and after each hop.
+With [v15 source actions](docs/local-ontology.md#approval-actions-from-pdf-text),
+compare approval permission, an operative step, deemed approval and revocation
+using the cited Japanese provision to determine the simulated change.
 Use `guarded-route` locally or offer named scenarios to a model with
 `--graphs --scenarios`.
 

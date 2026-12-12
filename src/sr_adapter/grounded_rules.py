@@ -8,7 +8,7 @@ from pydantic import Field
 
 from .condition_logic import (
     BOUNDARY_LOGIC_VERSION, LOGIC_VERSION, REVIEW_CODE, REVIEW_REASON, REVIEW_SOURCE, SCOPED_LOGIC_VERSION,
-    BoundaryGuardProposal, ConditionBoundaryError, GuardProposal, compile_logic, condition_review_arguments,
+    BoundaryGuardProposal, ConditionBoundaryError, GuardProposal, _literal, compile_logic, condition_review_arguments,
     extend_condition_quote, inspect_logic, logic_terms,
 )
 from .relation_semantics import ClaimModality, ClaimStatus, Name, Term, Text, _Model, resolve_text_selector
@@ -21,8 +21,9 @@ from .rule_passages import (
 RULE_VERSION = 9
 ENUMERATION_VERSION = 10
 NESTED_ENUMERATION_VERSION = 11
+ACTION_VERSION = 15
 RULE_VERSIONS = (RULE_VERSION, ENUMERATION_VERSION, NESTED_ENUMERATION_VERSION, LOGIC_VERSION, SCOPED_LOGIC_VERSION,
-                 BOUNDARY_LOGIC_VERSION)
+                 BOUNDARY_LOGIC_VERSION, ACTION_VERSION)
 RULE_AUTHOR = "semantic-proposal/9.2 model:"
 LEGACY_RULE_AUTHOR = "semantic-proposal/9 model:"
 ENUMERATION_AUTHOR = "semantic-proposal/10 model:"
@@ -30,8 +31,9 @@ NESTED_ENUMERATION_AUTHOR = "semantic-proposal/11 model:"
 LOGIC_AUTHOR = "semantic-proposal/12 model:"
 SCOPED_LOGIC_AUTHOR = "semantic-proposal/13 model:"
 BOUNDARY_LOGIC_AUTHOR = "semantic-proposal/14 model:"
+ACTION_AUTHOR = "semantic-proposal/15 model:"
 RULE_AUTHORS = (LEGACY_RULE_AUTHOR, RULE_AUTHOR, ENUMERATION_AUTHOR, NESTED_ENUMERATION_AUTHOR, LOGIC_AUTHOR,
-                SCOPED_LOGIC_AUTHOR, BOUNDARY_LOGIC_AUTHOR)
+                SCOPED_LOGIC_AUTHOR, BOUNDARY_LOGIC_AUTHOR, ACTION_AUTHOR)
 DRAFT_SCOPE_POLICY = "explicit_item_draft_v1"
 _DRAFT_TEXT = r"この(?P<item>[ア-ン])の運用は(?:現時点では|現在は)?(?:案|草案|未承認)(?:である|です)"
 _ITEM_DRAFT = re.compile(rf"(?:ただし、)?{_DRAFT_TEXT}[.。]?")
@@ -39,6 +41,7 @@ _DRAFT_SENTENCE = re.compile(rf"(?:^|(?<=。))\s*(?:ただし、)?(?P<statement>
 _OPEN_QUOTE = {"「": "」", "『": "』", "“": "”", "（": "）", "(": ")"}
 NS = "urn:sr:grounded-rule:"
 PREDICATE = NS + "statement"
+PROPOSED_ACTION = NS + "proposed-action"
 _ROLES = ("target", "subject", "detail", "condition", "exception", "status")
 
 INSTRUCTIONS = """Extract source-local rules, restrictions, and stated provisions from the supplied records.
@@ -136,6 +139,26 @@ as their own exact qualifiers where they apply to the rule. Include original lin
 """
 
 
+ACTION_INSTRUCTIONS = BOUNDARY_LOGIC_INSTRUCTIONS + """
+For each rule set action to the directly stated Japanese approval operation, or null. Keep the complete
+operative verb phrase as the exact target (without final punctuation), placing participants and conditions
+in their own fields. Distinguish the following forms even if their conditions and actors are identical:
+- 承認できる: permission, modality permitted. This grants permission only.
+- 承認する: execution, an operative step. Use required for a directive or descriptive for a procedure.
+- 承認したものとみなす: deemed, a rule treating something as approved without an actual approval event.
+- 承認を取り消す: revocation, an operative step withdrawing approval.
+Read the entire predicate through its final modal or negative ending before assigning action. Never extract
+the embedded verb as a separate operation or trim the ending from target. Only the direct permission to
+approve 承認できる takes action=permission. For any other permission, possibility, intention, proposal,
+negation or prohibition set action=null. For example 承認を取り消すことができる has modality permitted,
+action=null; 承認する予定である and 承認を取り消さない also have action=null.
+Execution, deemed and revocation require an asserted operative step with modality required or descriptive.
+Keep a stated applicability condition with the step. For drafts, quoted wording, reports of past events,
+hypothetical examples, ambiguous or unrelated actions set action=null. Still extract their source-local
+rules and exact qualifications where supported. Never infer actual events, invent a state or supply updates.
+"""
+
+
 class RuleQuote(_Model):
     passage: Name
     exact: Annotated[str, Field(min_length=1, max_length=65536)]
@@ -192,8 +215,22 @@ class BoundaryLogicalRuleProposal(LogicalRuleProposal):
     units: list[BoundaryLogicalRuleUnit] = Field(max_length=10000)
 
 
-def rule_terms(*, nested=False, logical=False, boundary_logic=False):
+class ActionRule(BoundaryLogicalRule):
+    action: Literal["permission", "execution", "deemed", "revocation"] | None
+
+
+class ActionRuleUnit(BoundaryLogicalRuleUnit):
+    rules: list[ActionRule] = Field(max_length=1000)
+
+
+class ActionRuleProposal(BoundaryLogicalRuleProposal):
+    units: list[ActionRuleUnit] = Field(max_length=10000)
+
+
+def rule_terms(*, nested=False, logical=False, boundary_logic=False, actions=False):
     roles = (*_ROLES, "scope") if nested else _ROLES
+    if actions:
+        roles = (*roles, "proposed-action")
     return [Term(iri=PREDICATE, kind="relation", label="source-local rule"),
             *(Term(iri=NS + role, kind="role", label=role) for role in roles),
             *(logic_terms(boundary_logic=boundary_logic) if logical else ())]
@@ -375,7 +412,8 @@ def _item_modality(rule, item, reading, source_id, arguments):
 
 
 def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enumerate_pdf=False, allow_line_space=False,
-                  nested=False, apply_draft_scope=False, logical=False, scoped_logic=False, boundary_logic=False):
+                  nested=False, apply_draft_scope=False, logical=False, scoped_logic=False, boundary_logic=False,
+                  actions=False):
     """Return an ordinary typed overlay proposal. Retain failed rule indices in review, never strip a guard."""
     units = [u.source_id for u in proposal.units]
     if len(set(units)) != len(units) or set(units) != set(context["coverage_units"]):
@@ -435,6 +473,9 @@ def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enum
             elif boundary_logic and any(q.kind in ("condition", "exception") for q in rule.qualifiers):
                 args.extend(condition_review_arguments(args, code="no_formula_proposed", reason="The proposal supplied no evaluable formula",
                                                        reading=record.get("text"), passages=blocks, source_id=alias))
+            if actions and rule.action is not None:
+                # This is the proposal attached to the quoted target, never a state assignment.
+                args.append(_literal(PROPOSED_ACTION, rule.action))
             expressions.append({"id": key, "package_id": packages[alias], "operator": "atom",
                                 "predicate": PREDICATE, "arguments": args})
             claims.append({"id": key, "package_id": packages[alias], "expression_id": key, "basis": "source_interpretation",
@@ -450,7 +491,8 @@ def compile_rules(proposal, context, bindings, *, allow_pdf_layout, legacy, enum
         coverage.append({"source_id": alias, "disposition": "unresolved" if note else "represented" if claim_ids else "context_only",
                          "claim_ids": claim_ids, "axiom_ids": [], "note": note})
     overlay = {"description": "Source-local rules with quoted targets and qualifications.",
-               "terms": [t.model_dump() for t in rule_terms(nested=nested, logical=logical, boundary_logic=boundary_logic)],
+               "terms": [t.model_dump() for t in rule_terms(nested=nested, logical=logical,
+                                                            boundary_logic=boundary_logic, actions=actions)],
                "expressions": expressions, "claims": claims,
                "roles": [], "axioms": [], "paths": [], "claim_links": []} if claims else None
     return {"overlay": overlay, "coverage": coverage, "notes": proposal.notes}, findings, layout_matches, drafts, logic_findings
@@ -502,24 +544,28 @@ def inspect_rule(value):
                 break
     if "target" not in result:
         return None
+    if value["author"].startswith(ACTION_AUTHOR):
+        actions = [arg["value"] for arg in expr["arguments"] if arg["role"] == PROPOSED_ACTION]
+        if len(actions) == 1 and actions[0]["kind"] == "literal":
+            result["proposed_action"] = actions[0]["lexical"]
     if value["author"].startswith(ENUMERATION_AUTHOR):
         parent = result["target"]["passage"]
         item = next((q for q in result["subjects"] if q["passage"] != parent), None)
         if item is not None and numbered_pdf(record):
             result["enumeration"] = {"parent_passage": parent, "item_passage": item["passage"]}
     if result.get("scope") and value["author"].startswith((NESTED_ENUMERATION_AUTHOR, LOGIC_AUTHOR, SCOPED_LOGIC_AUTHOR,
-                                                           BOUNDARY_LOGIC_AUTHOR)):
+                                                           BOUNDARY_LOGIC_AUTHOR, ACTION_AUTHOR)):
         leads = sorted(result["scope"], key=lambda q: q["source_span"]["start"])
         lead_ids = [q["passage"] for q in leads]
         item_ids = {q["passage"] for q in result["subjects"] if q["passage"] not in lead_ids}
         if lead_ids[0] == result["target"]["passage"] and len(item_ids) == 1:
             item, = item_ids
             result["enumeration"] = {"parent_passage": lead_ids[0], "item_passage": item, "path": [*lead_ids, item]}
-    if value["author"].startswith((LOGIC_AUTHOR, SCOPED_LOGIC_AUTHOR, BOUNDARY_LOGIC_AUTHOR)):
+    if value["author"].startswith((LOGIC_AUTHOR, SCOPED_LOGIC_AUTHOR, BOUNDARY_LOGIC_AUTHOR, ACTION_AUTHOR)):
         logic = inspect_logic(expr, value, {node})
         if logic is not None:
             result["condition_logic"] = logic
-    if value["author"].startswith(BOUNDARY_LOGIC_AUTHOR):
+    if value["author"].startswith((BOUNDARY_LOGIC_AUTHOR, ACTION_AUTHOR)):
         diagnostics = {arg["role"]: arg["value"]["lexical"] for arg in expr["arguments"]
                        if arg["role"] in (REVIEW_CODE, REVIEW_REASON) and arg["value"]["kind"] == "literal"}
         if REVIEW_CODE in diagnostics and REVIEW_REASON in diagnostics:

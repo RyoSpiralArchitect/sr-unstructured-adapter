@@ -1,4 +1,4 @@
-"""Content-addressed, host-declared links between diagram arrows and v14 PDF rules.
+"""Content-addressed, host-declared links between diagram arrows and PDF rules.
 
 Bindings pin both sources. Scenario facts are caller inputs and are never
 written to the ontology. A successful walk is relative to this policy only.
@@ -11,8 +11,9 @@ from pathlib import Path
 import re
 import sqlite3
 
+from .approval_actions import resolve_actions
 from .diagram_traversal import guarded_diagram_route
-from .grounded_rules import BOUNDARY_LOGIC_AUTHOR
+from .grounded_rules import ACTION_AUTHOR, BOUNDARY_LOGIC_AUTHOR
 from .knowledge import sha256
 from .local_ontology import (
     MAX_BATCH_INSPECTIONS, _collection, _evaluate_inspection, _inspection_loader, _name, _reader,
@@ -27,6 +28,7 @@ from .tables import canonical_json
 
 _PROFILE = "ontology_route_policy/1"
 _TRANSITIONS = "ontology_route_policy/2"
+_SOURCE_ACTIONS = "ontology_route_policy/3"
 _SQL = ("CREATE TABLE sro_route_policies (policy_id TEXT PRIMARY KEY NOT NULL, "
         "collection TEXT NOT NULL, declaration BLOB NOT NULL)")
 _MAX_BYTES = 1024 * 1024
@@ -42,6 +44,16 @@ _STATE_GUIDANCE = (
     "effects change values, after a successful guard. Other values persist. Labels do not write facts. "
     "Only route is traversable. Witness steps are hypothetical diagnostics, never applied. A completion "
     "supplies hypothetical initial values only. Conflicts concern the rejected witness. No real authorization."
+)
+
+
+_ACTION_GUIDANCE = (
+    "In source_actions mode facts and top-level edges are initial. Follow the trace in order. The host "
+    "binds a variable. Verified source wording determines the simulated effect after the guard passes. "
+    "Permission never changes approval. Execution models an approval step. Deeming confers effective "
+    "approval without an approval act. Revocation clears it. No real events or authority are established. "
+    "Only route is traversable. A witness may project a successful prefix before a later block. "
+    "Inspect each source rule and arrow before citing it."
 )
 
 
@@ -62,7 +74,11 @@ def _validate_binding(binding, collection):
             raise ValueError("Effects must assign true or false to one or more scenario names")
         for name in effects:
             _name(name)
-    fields = binding.keys() - {"effects"}
+    if "action_fact" in binding:
+        _name(binding["action_fact"])
+        if "rule" not in binding or "effects" in binding:
+            raise ValueError("Bind an action to a source rule without manual effects")
+    fields = binding.keys() - {"effects", "action_fact"}
     if fields == {"edge_id", "unconditional"} and binding["unconditional"] is True:
         return
     if fields != {"edge_id", "rule", "facts"}:
@@ -95,6 +111,10 @@ def _declaration(scope, bindings):
     if len({item["edge_id"] for item in bindings}) != len(bindings):
         raise ValueError("Duplicate edge binding")
     profile = _TRANSITIONS if any("effects" in b for b in bindings) else _PROFILE
+    if any("action_fact" in b for b in bindings):
+        if profile == _TRANSITIONS:
+            raise ValueError("Source actions and manual effects require separate policies")
+        profile = _SOURCE_ACTIONS
     payload = canonical_json({"profile": profile, "graph": scope,
                               "bindings": sorted(bindings, key=lambda item: item["edge_id"])})
     if len(payload) > _MAX_BYTES:
@@ -103,14 +123,14 @@ def _declaration(scope, bindings):
 
 
 def _rule_inspection(connection, database, ref, loader):
-    # An arbitrary imported overlay can copy the v14 author prefix. Require
+    # An arbitrary imported overlay can copy a proposal author prefix. Require
     # the verified semantic proposal archive behind this exact snapshot.
     row = connection.execute(
         "SELECT min(archive_id) FROM sro_archives WHERE snapshot_id=? AND kind='semantic_proposal'",
         (ref["snapshot_id"],),
     ).fetchone()
     if row[0] is None:
-        raise ValueError("A route guard requires an archived v14 proposal")
+        raise ValueError("A route guard requires an archived v14 or v15 proposal")
     offset, = connection.execute(
         "SELECT count(*) FROM sro_archives WHERE snapshot_id=? AND archive_id<?", (ref["snapshot_id"], row[0]),
     ).fetchone()
@@ -118,9 +138,9 @@ def _rule_inspection(connection, database, ref, loader):
                                   _connect=lambda: connection, _load_semantics=loader)
     value = inspection["value"]
     archive = value["vocabulary_review"]["archives"][0]
-    if (not value["author"].startswith(BOUNDARY_LOGIC_AUTHOR) or "grounded_rule" not in value
+    if (not value["author"].startswith((BOUNDARY_LOGIC_AUTHOR, ACTION_AUTHOR)) or "grounded_rule" not in value
             or archive["archive_id"] != row[0] or archive.get("declaration_origin") != "adapter_fixed_rule_vocabulary"):
-        raise ValueError("Bind a source-grounded version 14 rule")
+        raise ValueError("Bind a source-grounded version 14 or 15 rule")
     return inspection
 
 
@@ -223,7 +243,10 @@ def _read_policy(connection, database, collection, policy_id):
         if "rule" not in item:
             continue
         index = indices[canonical_json(item["rule"])]
-        logic = rules[index]["value"]["grounded_rule"].get("condition_logic", {})
+        value = rules[index]["value"]
+        if "effects" in item and value["author"].startswith(ACTION_AUTHOR):
+            raise ValueError("Manual effects cannot override version 15 source rules")
+        logic = value["grounded_rule"].get("condition_logic", {})
         expected = {n["id"] for n in logic.get("nodes", ()) if n["operator"] == "fact"}
         if set(item["facts"]) != expected:
             raise ValueError("Map every fact ID of this exact rule once")
@@ -239,6 +262,9 @@ def _read_policy(connection, database, collection, policy_id):
               "rules": [{"reference": rule["reference"], "active_snapshot_id": rule["active_snapshot_id"],
                          "grounded_rule": rule["value"]["grounded_rule"],
                          "warnings": _permission_warnings(rule["value"])} for rule in rules]}
+    if declaration["profile"] == _SOURCE_ACTIONS:
+        result["source_actions"] = resolve_actions(bindings, linked, result["rules"], rules)
+        result["guidance"] = _ACTION_GUIDANCE
     return result, graph, rules, linked
 
 
@@ -286,15 +312,16 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
             index = linked[arrow["id"]]
             values = {key: facts.get(alias) for key, alias in binding["facts"].items()}
             assessment = _evaluate_inspection(rules[index], values)
-            state, reason = edge_state(policy["rules"][index], assessment)
-            edge = {**arrow, "state": state, "reason": reason, "rule_index": index,
+            action = policy.get("source_actions", {}).get(arrow["id"], {})
+            state, reason = edge_state(policy["rules"][index], assessment, action.get("action_kind"))
+            edge = {**arrow, **action, "state": state, "reason": reason, "rule_index": index,
                     "evaluation": {key: assessment[key] for key in (
                         "claim_status", "modality", "evaluation_performed", "applicability", "requires",
                         "excludes", "condition_result", "facts") if key in assessment}}
         edges.append(edge)
     evaluated = {**graph, "edges": edges}
     scope = {"source_id": source_id, "target_id": target_id, "max_hops": max_hops}
-    if policy["profile"] == _TRANSITIONS:
+    if policy["profile"] in (_TRANSITIONS, _SOURCE_ACTIONS):
         walk = transition_route(evaluated, **scope, policy=policy, facts=facts)
     else:
         walk = guarded_diagram_route(evaluated, **scope)

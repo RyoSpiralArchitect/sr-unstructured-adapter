@@ -13,12 +13,24 @@ MAX_STATES = 1024
 MAX_ARCS = 4096
 
 
-def edge_state(link, evaluation):
+def edge_state(link, evaluation, action_kind=None):
     rule = link["grounded_rule"]
     applies = evaluation["applicability"]
     if (link.get("warnings") or "condition_review" in rule
             or any(q["kind"] == "status" for q in rule.get("qualifiers", ()))):
         return "unavailable", "review_required"
+    if action_kind:
+        # This is an explicit simulation of an operative clause. Preserve the
+        # original claim modality, including descriptive deemed approvals.
+        if not evaluation["evaluation_performed"] and "condition_logic" not in rule:
+            return "open", "unqualified_action"
+        if applies == "unavailable":
+            return "unavailable", "rule_unavailable"
+        if evaluation["condition_result"] is True:
+            return "open", "permission_applies" if action_kind == "permission" else "action_applies"
+        if evaluation["condition_result"] is False:
+            return "blocked", "excluded" if evaluation["excludes"] else "requirement_not_met"
+        return "undetermined", "missing_facts"
     if evaluation["modality"] == "prohibited" and applies == "applies":
         return "blocked", "prohibition_applies"
     if evaluation["modality"] != "permitted":
@@ -45,7 +57,7 @@ def _visit(edge, binding, rules, initial, overrides):
     if prior.get("applicability") in (None, "applies", "does_not_apply", "undetermined"):
         evaluation["applicability"] = {True: "applies", False: "does_not_apply",
                                        None: "undetermined"}[evaluation["condition_result"]]
-    state, reason = edge_state(link, evaluation)
+    state, reason = edge_state(link, evaluation, edge.get("action_kind"))
     return {**edge, "evaluation": evaluation, "state": state, "reason": reason}
 
 
@@ -119,6 +131,9 @@ def _describe(graph, scope, edges, status, bindings, rules, initial):
         trace.append({"edge_id": edge["id"], "state": visit["state"], "reason": visit["reason"],
                       "before": before, "after": initial | overrides, "effects": effects,
                       "hypothetical": not confirmed, "applied": confirmed and bool(effects)})
+        if "action_kind" in visit:
+            trace[-1]["action_kind"] = visit["action_kind"]
+            trace[-1]["action_fact"] = visit["action_fact"]
         visits.append(visit)
     walk = _walk_result(_nodes(graph), visits, **scope)
     return {**scope, "route_state": status, "route": walk if confirmed else None,
@@ -133,6 +148,8 @@ def transition_route(graph, *, source_id, target_id, max_hops, policy, facts):
     if not structural["edges"]:
         return {**empty, "route_state": "not_found_within_limit"}
     bindings = {b["edge_id"]: b for b in policy["bindings"]}
+    for key, action in policy.get("source_actions", {}).items():
+        bindings[key] = {**bindings[key], **action}
     initial = {name: facts.get(name) for name in policy["fact_names"]}
     expanded = _expand(graph, scope, bindings, policy["rules"], initial)
     if expanded is None:

@@ -27,7 +27,7 @@ from .knowledge import sha256
 from .proposal_vocabulary import REGISTRY, STRICT, compile_vocabulary
 from . import grounded_rules
 from .grounded_rules import (
-    BOUNDARY_LOGIC_VERSION, ENUMERATION_VERSION, LOGIC_VERSION, NESTED_ENUMERATION_VERSION, RULE_VERSION,
+    ACTION_VERSION, BOUNDARY_LOGIC_VERSION, ENUMERATION_VERSION, LOGIC_VERSION, NESTED_ENUMERATION_VERSION, RULE_VERSION,
     RULE_VERSIONS, SCOPED_LOGIC_VERSION,
 )
 from .rule_passages import PDF_LAYOUT_POLICY, PDF_LINE_SPACE_POLICY
@@ -211,6 +211,8 @@ coverage.claim_ids. Preserve the enclosing claim's logical scope even when only 
 
 def proposal_instructions(version):
     _proposal_model(version)
+    if version == ACTION_VERSION:
+        return grounded_rules.ACTION_INSTRUCTIONS
     if version == BOUNDARY_LOGIC_VERSION:
         return grounded_rules.BOUNDARY_LOGIC_INSTRUCTIONS
     if version == SCOPED_LOGIC_VERSION:
@@ -315,6 +317,8 @@ class SemanticProposalV5(SemanticProposalV4):
 def _proposal_model(version):
     if type(version) is not int or version not in PROPOSAL_VERSIONS:
         raise ValueError("Unsupported semantic proposal version")
+    if version == ACTION_VERSION:
+        return grounded_rules.ActionRuleProposal
     if version == BOUNDARY_LOGIC_VERSION:
         return grounded_rules.BoundaryLogicalRuleProposal
     if version in (LOGIC_VERSION, SCOPED_LOGIC_VERSION):
@@ -331,7 +335,7 @@ def _proposal_model(version):
 
 
 class ProposalConfig(_Model):
-    version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    version: Literal[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     model: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
     max_output_tokens: int = Field(ge=1024, le=32000)
 
@@ -569,7 +573,7 @@ def resolve_proposal(dataset, response, *, version=VERSION, vocabulary_policy=ST
             enumerate_pdf=version >= ENUMERATION_VERSION, allow_line_space=line_space,
             nested=version >= NESTED_ENUMERATION_VERSION, apply_draft_scope=draft_scope,
             logical=version >= LOGIC_VERSION, scoped_logic=version >= SCOPED_LOGIC_VERSION,
-            boundary_logic=version == BOUNDARY_LOGIC_VERSION)
+            boundary_logic=version >= BOUNDARY_LOGIC_VERSION, actions=version == ACTION_VERSION)
         proposal = SemanticProposalV5.model_validate(expanded)
     expected = set(context["coverage_units"])
     entries = {item.source_id: item for item in proposal.coverage}

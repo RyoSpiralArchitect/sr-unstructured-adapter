@@ -82,6 +82,8 @@ def route_navigation(database, scenario, spec, *, connect):
             row["fact_aliases"] = aliases[edge["id"]]
         if edge["id"] in effects:
             row["effects"] = effects[edge["id"]]
+        if edge["id"] in result.get("source_actions", {}):
+            row.update(result["source_actions"][edge["id"]])
         edges.append(row)
     historical = (scope["snapshot_id"] != result["active_snapshot_id"] or any(
         rule["reference"]["snapshot_id"] != rule["active_snapshot_id"] for rule in result["rules"]
@@ -104,11 +106,14 @@ def route_navigation(database, scenario, spec, *, connect):
             if key in check:
                 check[field + "_edge_indices"] = [positions[identity] for identity in check.pop(key)]
         paths["consistency"] = check
+    mode = "declared_effects" if effects else "fixed_inputs"
+    if "source_actions" in result:
+        mode = "source_actions"
     return {
         **{key: result[key] for key in ("status", "collection", "policy_id", "source_id", "target_id",
                                          "max_hops", "facts", "route_state", "review_required")},
         **paths, "scenario": scenario, "historical": historical, "edges": edges,
-        "transition_mode": "declared_effects" if effects else "fixed_inputs",
+        "transition_mode": mode,
         "issue_lines": [issue["anchor"]["line"] for issue in result["issues"]],
         "route_guidance": result["guidance"], "evidence_included": False, "references": references,
         "inspect": [{"name": "inspect_ontology", "arguments": ref} for ref in references],
