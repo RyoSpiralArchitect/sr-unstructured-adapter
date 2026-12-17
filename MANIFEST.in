@@ -54,5 +54,6 @@ include examples/guarded-approval.md
 include examples/consistent-approval.md
 include examples/approval-transition.md
 include examples/approval-actions.md
+include examples/approval-history.md
 include scripts/demo_guarded_routes.py
 include docs/local-ontology.md

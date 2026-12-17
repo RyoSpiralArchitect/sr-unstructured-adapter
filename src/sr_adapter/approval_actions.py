@@ -4,7 +4,9 @@ These are rule effects in a simulation, never observations of a real decision.
 The proposed kind has no authority to select a state variable or supply a value.
 """
 import re
+from unicodedata import normalize
 
+from .grounded_rules import ACTION_AUTHOR
 from .rule_passages import numbered_pdf, passages, pdf_layout_fold
 
 # A positive decision and deemed approval have the same effective value but
@@ -21,6 +23,9 @@ _NOUN = r"[一-鿿々ァ-ヺーA-Za-z0-9０-９]{1,40}"
 _PARTICIPANTS = re.compile(rf"(?:{_NOUN}(?:は|が))?(?:(?:この|当該)?(?P<object>{_NOUN})(?:を|の))?")
 _NONOPERATIVE = re.compile(r"草案|試案|原案|素案|案文|記載例|文例|予定|検討中|未確定|仮定|[「」『』“”\"（(]案")
 _APPROVAL_CONDITIONS = frozenset(("承認済み", "承認済"))
+_TIMED_CONDITIONS = {"承認済み": "action_fact", "明示承認済み": "explicit_fact"}
+_EXPIRY = re.compile(r"承認の効力は承認時点から *([1-9][0-9]{0,3}|[１-９][０-９]{0,3}) *日後に失効する。")
+_DRAFT_HEADING = re.compile(r"案(?:[\s】」』）)]|$)|未承認|\bdraft\b", re.I)
 
 
 def _body_start(block):
@@ -32,14 +37,70 @@ def _body_start(block):
     return block.text.index(markers[0]) + len(markers[0])
 
 
-def _approval_condition(quote, records):
+def approval_validity(inspection):
+    """Derive both the duration and its citation from the saved provision."""
+    value = inspection["value"]
+    rule = value.get("grounded_rule")
+    if not value["author"].startswith(ACTION_AUTHOR) or not rule:
+        raise ValueError("Approval validity requires a grounded v15 rule")
+    claim = next((c for c in value["claims"] if c["id"] == rule["claim_id"]), None)
+    if (not claim or claim["status"] != "asserted"
+            or claim["basis"] != "source_interpretation" or claim["modality"] not in ("descriptive", "required")
+            or claim["valid_from"] is not None or claim["valid_until"] is not None
+            or rule["qualifiers"] or rule.get("scope")
+            or any(key in rule for key in ("condition_logic", "condition_review", "action", "proposed_action"))):
+        raise ValueError("Approval validity requires an unqualified asserted v15 rule")
+    target = rule["target"]
+    span = target["source_span"]
+    source = next((r for r in value["source_records"] if r["node_id"] == span["node_id"]), None)
+    if (not source or source["table"] != "evidence" or span["field"] != "text"
+            or source["record"]["package_id"] != span["source_package_id"]
+            or not numbered_pdf(source["record"])):
+        raise ValueError("Approval validity requires a numbered PDF provision")
+    record = source["record"]
+    blocks = passages(record, source["table"])
+    block = next((b for b in blocks if b.id == target["passage"]), None)
+    body = _body_start(block) if block else None
+    if not body or not block.location["markers"][0].startswith("第"):
+        raise ValueError("Approval validity requires a standalone numbered article")
+    # A clean sentence may still be a draft or the lead for a nested exception.
+    article = normalize("NFKC", block.location["markers"][0])
+    for other in blocks:
+        markers = other.location["markers"]
+        if not markers:
+            heading = pdf_layout_fold(other.text)
+            if _NONOPERATIVE.search(heading) or _DRAFT_HEADING.search(heading):
+                raise ValueError("Approval validity cannot be inferred from a draft")
+        if other.id != block.id and markers and normalize("NFKC", markers[0]) == article:
+            raise ValueError("Approval validity requires a unique article without subparagraphs")
+    match = _EXPIRY.fullmatch(pdf_layout_fold(block.text[body:].strip()))
+    if not match or int(match[1]) > 3650:
+        raise ValueError("Unsupported approval validity provision or day count")
+    left, right = target["start"], target["end"]
+    reading = record["text"]
+    if (not 0 <= left < right <= len(block.text) or block.text[left:right] != target["exact"]
+            or span["start"] != block.start + left or span["end"] != block.start + right
+            or span["exact"] != target["exact"]
+            or span["occurrence"] != block.select_span(reading, left, right)["occurrence"]
+            or (left and block.text[left - 1].isdigit() and block.text[left].isdigit())
+            or not pdf_layout_fold(target["exact"].strip()).removesuffix("。").endswith("失効する")):
+        raise ValueError("Approval validity target must cover the expiry predicate")
+    end = len(block.text.rstrip())
+    selector = block.select_span(reading, 0, end)
+    return int(match[1]), {**span, "exact": selector["exact"], "occurrence": selector["occurrence"],
+                           "start": block.start, "end": block.start + end}
+
+
+def _approval_condition(quote, records, *, timed):
     """Check both neighbours in the full original reading, not just the proposed guard.
 
     A substring of 特別承認済み or 他部門の承認済み must never become a
     consumer of ordinary approval, even if both fact and guard were cropped.
     """
-    if pdf_layout_fold(quote["exact"].strip()) not in _APPROVAL_CONDITIONS:
-        return False
+    atom = pdf_layout_fold(quote["exact"].strip())
+    role = _TIMED_CONDITIONS.get(atom) if timed else ("action_fact" if atom in _APPROVAL_CONDITIONS else None)
+    if role is None:
+        return None
     source = next(r for r in records if r["node_id"] == quote["node_id"])
     for block in passages(source["record"], source["table"]):
         start, end = quote["start"] - block.start, quote["end"] - block.start
@@ -47,15 +108,16 @@ def _approval_condition(quote, records):
             continue
         body = _body_start(block)
         if body is None or start < body or block.text[start:end] != quote["exact"]:
-            return False
+            return None
         left = pdf_layout_fold(block.text[body:start].strip())
         right = pdf_layout_fold(block.text[end:].strip())
         left = left.rstrip("（(").removesuffix("条件「")
         starts_atom = not left or left.endswith(("かつ", "または", "又は", "ただし", "ただし、"))
-        return starts_atom and right.startswith((
+        if starts_atom and right.startswith((
             "の場合", "である場合", "を条件", "かつ", "または", "又は", "」", "）", ")", "は対象外",
-        ))
-    return False
+        )):
+            return role
+    return None
 
 
 def _matches(block, rule, verb):
@@ -122,7 +184,8 @@ def inspect_action(rule, value):
 def resolve_actions(bindings, links, rules, inspections):
     """Derive writes afresh from pinned inspection. No value is supplied by the host."""
     actions = {}
-    approval_names, other_names = set(), set()
+    timed = any("explicit_fact" in item for item in bindings)
+    guard_roles = {}
     for item in bindings:
         if "rule" not in item:
             continue
@@ -132,8 +195,12 @@ def resolve_actions(bindings, links, rules, inspections):
         records = inspections[links[edge_id]]["value"]["source_records"]
         for node in rule.get("condition_logic", {}).get("nodes", ()):
             if node["operator"] == "fact":
-                names = approval_names if _approval_condition(node["quote"], records) else other_names
-                names.add(item["facts"][node["id"]])
+                role = _approval_condition(node["quote"], records, timed=timed)
+                # Never let a cropped or unsupported approval guard become
+                # an independent, caller-writable input alongside a valid one.
+                if timed and role is None and "承認済" in "".join(node["quote"]["exact"].split()):
+                    raise ValueError("Unsupported approval guard in a timed policy")
+                guard_roles.setdefault(item["facts"][node["id"]], set()).add(role)
         if "action_fact" not in item:
             continue
         action = rule.get("action", {})
@@ -142,8 +209,16 @@ def resolve_actions(bindings, links, rules, inspections):
         name, value = item["action_fact"], action["value"]
         actions[edge_id] = {"action_kind": action["kind"], "action_fact": name,
                             "effects": {} if value is None else {name: value}}
+        if timed:
+            explicit = item["explicit_fact"]
+            actions[edge_id]["explicit_fact"] = explicit
+            if value is not None:
+                actions[edge_id]["effects"][explicit] = action["kind"] == "execution"
     for action in actions.values():
-        name = action["action_fact"]
-        if name not in approval_names or name in other_names:
-            raise ValueError("Map an action only to a fact grounded exclusively in an approval condition")
+        for role in ("action_fact", "explicit_fact") if timed else ("action_fact",):
+            name = action[role]
+            if guard_roles.get(name) != {role}:
+                raise ValueError("Map an action only to a fact grounded exclusively in an approval condition")
+            if timed and any(other != name and role in roles for other, roles in guard_roles.items()):
+                raise ValueError("Each timed approval condition requires a single fact name")
     return actions

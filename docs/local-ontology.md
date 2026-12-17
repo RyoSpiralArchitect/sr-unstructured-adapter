@@ -538,6 +538,109 @@ The step to B succeeds and clears approval. Issuance is then blocked at C.
 The longer diagnostic trace shows that change as hypothetical. A failed
 guard never writes, and an unknown guard alone grants no passage.
 
+#### Replaying an approval history
+
+Use the [five-arrow diagram](../examples/approval-history.md) with a
+selectable-text PDF containing these synthetic provisions. Import the
+diagram and PDF as above, keeping proposal version 15.
+
+```text
+第１条 本人確認済みの場合に限り、申請を承認する。
+第２条 本人確認済みの場合に限り、申請を承認したものとみなす。
+第３条 取消指示済みの場合に限り、申請の承認を取り消す。
+第４条 承認済みの場合に限り、通常発行を許可する。
+第５条 明示承認済みの場合に限り、重要契約を許可する。
+第６条 承認の効力は承認時点から30日後に失効する。
+```
+
+Inspect the proposed claims before binding. For each arrow, map the
+local fact ID of the indicated article to the name in the last column.
+
+| Arrow | Article | Mapped name |
+|---|---|---|
+| A → B | 1, execution | `verified` |
+| D → B | 2, deemed | `verified` |
+| R → B | 3, revocation | `cancel_requested` |
+| B → C | 4, ordinary issuance | `approved` |
+| B → K | 5, important contract | `explicit` |
+
+On **all three** incoming action bindings, add the same fields below.
+Use the full pinned claim reference for article 6. Leave both outgoing
+bindings as permission guards.
+
+```json
+{
+  "action_fact": "approved",
+  "explicit_fact": "explicit",
+  "validity_rule": {"collection": "default", "name": "validity.pdf",
+                    "snapshot_id": "<snapshot>", "kind": "claim", "id": "<article 6>"}
+}
+```
+
+This selects `ontology_route_policy/4` for **one** approval. The host
+chooses the applicable articles. The adapter checks the distinct guard
+phrases `承認済み` and `明示承認済み`, then derives the duration from a
+standalone numbered provision of the form shown above (1–3650 days,
+ASCII or fullwidth digits). The target must cover `失効する`.
+Inspect `validity.source_span` for the whole article and
+`rules[validity.rule_index]` for its reference. Drafts, quoted examples,
+nested exceptions and business-day calculations are outside this format.
+The check is local to the saved source record. It cannot decide which
+provision governs across documents.
+
+After `bind-graph`, use the returned policy ID and the diagram's actual
+arrow IDs. For example, save these simulated events as `events.json`.
+
+```json
+[
+  {"at":"2026-01-01T00:00:00Z", "edge_id":"<D to B>", "facts":{"verified":true}},
+  {"at":"2026-01-11T00:00:00Z", "edge_id":"<R to B>", "facts":{"cancel_requested":true}},
+  {"at":"2026-01-21T00:00:00Z", "edge_id":"<A to B>", "facts":{"verified":true}}
+]
+```
+
+```sh
+sr-adapt knowledge ontology record-history --database actions.sqlite \
+  --policy-id "$POLICY" --events events.json
+# Set HISTORY to the returned history_id.
+for end in C K; do
+  echo '{}' | sr-adapt knowledge ontology guarded-route --database actions.sqlite \
+    --policy-id "$POLICY" --history-id "$HISTORY" --as-of 2026-01-01T00:00:00Z \
+    --source-id B --target-id "$end" --facts -
+done
+```
+
+| UTC query time | Ordinary issuance | Important contract | Explanation |
+|---|---|---|---|
+| Jan 1, 00:00 | Open | Blocked | Deemed approval only |
+| Jan 11, 00:00 | Blocked | Blocked | Revocation takes effect |
+| Jan 31, 00:00 | Open | Open | The new explicit approval has its own term |
+| Feb 20, 00:00 | Blocked | Blocked | Exactly 30 days since reapproval |
+
+`record_ontology_history` saves a complete host simulation of up to
+256 events (1 MiB). An explicitly empty list means no approval. Each event
+must pass its own guard. Its external facts apply to that event alone.
+Use strictly increasing timestamps with seconds, up to six fractional
+digits, and a known offset. Equivalent UTC instants produce the same
+history ID. A changed history gets another ID. A hash identifies the
+declaration and cannot prove that an event occurred.
+
+`evaluate_ontology_route` requires both `history_id` and `as_of` for this
+profile. Never supply either derived flag as an input, even as null. The
+whole declaration is revalidated on read. Only events at or before the
+query time appear in `approval_history.events`, each with its source
+`rule_index` and before/after values. The latest execution or deeming
+replaces any earlier grant. It lasts until revocation or the first
+instant at grant time plus N × 24 hours. Permission cannot extend it.
+Any additional simulated steps in the route occur at the query time
+and leave the stored history unchanged.
+
+Named scenarios accept the same two fields together. Only the host
+selects the time and the history. In `transition_mode: approval_history`,
+follow `validity.rule_inspect_index` and each event's `rule_inspect_index`
+into `inspect[]` to check the articles. Use `edge_index` to locate the
+corresponding arrow.
+
 #### Asking about named scenarios
 
 ```sh

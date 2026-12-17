@@ -134,6 +134,8 @@ def _describe(graph, scope, edges, status, bindings, rules, initial):
         if "action_kind" in visit:
             trace[-1]["action_kind"] = visit["action_kind"]
             trace[-1]["action_fact"] = visit["action_fact"]
+            if "explicit_fact" in visit:
+                trace[-1]["explicit_fact"] = visit["explicit_fact"]
         visits.append(visit)
     walk = _walk_result(_nodes(graph), visits, **scope)
     return {**scope, "route_state": status, "route": walk if confirmed else None,

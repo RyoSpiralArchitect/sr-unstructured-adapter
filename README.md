@@ -62,6 +62,9 @@ to model a step such as approval and inspect the values before and after each ho
 With [v15 source actions](docs/local-ontology.md#approval-actions-from-pdf-text),
 compare approval permission, an operative step, deemed approval and revocation
 using the cited Japanese provision to determine the simulated change.
+[Replay an approval history](docs/local-ontology.md#replaying-an-approval-history)
+to see when a grant expires, which routes require explicit approval, and
+what changed after revocation or reapproval.
 Use `guarded-route` locally or offer named scenarios to a model with
 `--graphs --scenarios`.
 
