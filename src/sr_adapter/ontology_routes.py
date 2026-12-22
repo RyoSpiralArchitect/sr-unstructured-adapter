@@ -11,7 +11,11 @@ from pathlib import Path
 import re
 import sqlite3
 
-from .approval_actions import approval_validity, resolve_actions
+from .approval_actions import action_constraints, approval_requirement, approval_validity, resolve_actions
+from .approval_authority import (
+    compile_authority, history_matches, project_authority, scope_key, validate_authority, validate_consumer,
+    validate_requirement, validate_signer,
+)
 from .approval_history import read_history, store_history
 from .diagram_traversal import guarded_diagram_route
 from .grounded_rules import ACTION_AUTHOR, BOUNDARY_LOGIC_AUTHOR
@@ -31,6 +35,7 @@ _PROFILE = "ontology_route_policy/1"
 _TRANSITIONS = "ontology_route_policy/2"
 _SOURCE_ACTIONS = "ontology_route_policy/3"
 _TIMED_ACTIONS = "ontology_route_policy/4"
+_SCOPED_ACTIONS = "ontology_route_policy/5"
 _SQL = ("CREATE TABLE sro_route_policies (policy_id TEXT PRIMARY KEY NOT NULL, "
         "collection TEXT NOT NULL, declaration BLOB NOT NULL)")
 _MAX_BYTES = 1024 * 1024
@@ -96,7 +101,12 @@ def _validate_binding(binding, collection):
         if binding["explicit_fact"] == binding["action_fact"]:
             raise ValueError("Effective and explicit approval require distinct names")
         _validate_ref(binding["validity_rule"], collection)
-    fields = binding.keys() - {"effects", "action_fact", "explicit_fact", "validity_rule"}
+    if "requirement_rule" in binding:
+        if "authorization" in binding:
+            raise ValueError("Cannot override a source co-approval requirement")
+        _validate_ref(binding["requirement_rule"], collection)
+    fields = binding.keys() - {"effects", "action_fact", "explicit_fact", "validity_rule",
+                               "authorization", "requirement_rule"}
     if fields == {"edge_id", "unconditional"} and binding["unconditional"] is True:
         return
     if fields != {"edge_id", "rule", "facts"}:
@@ -111,7 +121,7 @@ def _validate_binding(binding, collection):
         raise ValueError("Separate facts within one rule need distinct scenario names")
 
 
-def _declaration(scope, bindings):
+def _declaration(scope, bindings, authority=None):
     _collection(scope["collection"])
     _name(scope["name"])
     _snapshot(scope["snapshot_id"])
@@ -134,8 +144,18 @@ def _declaration(scope, bindings):
             if len(scopes) != 1:
                 raise ValueError("All actions must describe the same approval and validity rule")
             profile = _TIMED_ACTIONS
-    payload = canonical_json({"profile": profile, "graph": scope,
-                              "bindings": sorted(bindings, key=lambda item: item["edge_id"])})
+    declaration = {"profile": profile, "graph": scope, "bindings": sorted(bindings, key=lambda b: b["edge_id"])}
+    if authority is not None:
+        if profile != _TIMED_ACTIONS:
+            raise ValueError("Authority requires a timed approval policy")
+        validate_authority(authority, scope["collection"])
+        timed = next(b for b in bindings if "validity_rule" in b)
+        for item in bindings:
+            validate_consumer(item, {timed["action_fact"], timed["explicit_fact"]})
+        declaration.update(profile=_SCOPED_ACTIONS, authority=authority)
+    elif any("authorization" in item or "requirement_rule" in item for item in bindings):
+        raise ValueError("Approval consumers require a pinned authority graph")
+    payload = canonical_json(declaration)
     if len(payload) > _MAX_BYTES:
         raise ValueError("Route policy declaration exceeds 1 MiB")
     return payload
@@ -232,11 +252,11 @@ def _read_policy(connection, database, collection, policy_id):
     except RecursionError as error:
         raise ValueError("Invalid route policy declaration") from error
     if (type(declaration) is not dict or type(declaration.get("graph")) is not dict
-            or set(declaration) != {"profile", "graph", "bindings"}):
+            or set(declaration) - {"authority"} != {"profile", "graph", "bindings"}):
         raise ValueError("Invalid route policy declaration")
     scope, bindings = declaration["graph"], declaration["bindings"]
     if (set(scope) != {"collection", "name", "snapshot_id", "graph_id"} or scope["collection"] != collection
-            or _declaration(scope, bindings) != row[0]):
+            or _declaration(scope, bindings, declaration.get("authority")) != row[0]):
         raise ValueError("Invalid route policy scope")
     graph = inspect_ontology_graph(database, **scope, _connect=lambda: connection)
     edges = {edge["id"] for edge in graph["edges"]}
@@ -244,7 +264,7 @@ def _read_policy(connection, database, collection, policy_id):
     for item in bindings:
         if item["edge_id"] not in edges:
             raise ValueError("A bound arrow does not belong to this diagram")
-        for field in ("rule", "validity_rule"):
+        for field in ("rule", "validity_rule", "requirement_rule"):
             if field in item:
                 refs[canonical_json(item[field])] = item[field]
     if len(refs) > MAX_BATCH_INSPECTIONS:
@@ -264,6 +284,12 @@ def _read_policy(connection, database, collection, policy_id):
             continue
         index = indices[canonical_json(item["rule"])]
         value = rules[index]["value"]
+        scoped = declaration["profile"] == _SCOPED_ACTIONS
+        action = value["grounded_rule"].get("action", {})
+        if action.get("requires_authority") and not scoped:
+            raise ValueError("Delegated source actions require a scoped authority policy")
+        if scoped and action and "action_fact" not in item:
+            raise ValueError("Bind each scoped action explicitly, including permission-only actions")
         if "effects" in item and value["author"].startswith(ACTION_AUTHOR):
             raise ValueError("Manual effects cannot override version 15 source rules")
         logic = value["grounded_rule"].get("condition_logic", {})
@@ -282,11 +308,12 @@ def _read_policy(connection, database, collection, policy_id):
               "rules": [{"reference": rule["reference"], "active_snapshot_id": rule["active_snapshot_id"],
                          "grounded_rule": rule["value"]["grounded_rule"],
                          "warnings": _permission_warnings(rule["value"])} for rule in rules]}
-    if declaration["profile"] in (_SOURCE_ACTIONS, _TIMED_ACTIONS):
+    if declaration["profile"] in (_SOURCE_ACTIONS, _TIMED_ACTIONS, _SCOPED_ACTIONS):
         result["source_actions"] = resolve_actions(bindings, linked, result["rules"], rules)
-        mode = "approval_history" if declaration["profile"] == _TIMED_ACTIONS else "source_actions"
+        mode = {_SOURCE_ACTIONS: "source_actions", _TIMED_ACTIONS: "approval_history",
+                _SCOPED_ACTIONS: "scoped_approval"}[declaration["profile"]]
         result["guidance"] = _ACTION_GUIDANCE.format(mode=mode)
-    if declaration["profile"] == _TIMED_ACTIONS:
+    if declaration["profile"] in (_TIMED_ACTIONS, _SCOPED_ACTIONS):
         timed = next(b for b in bindings if "validity_rule" in b)
         index = indices[canonical_json(timed["validity_rule"])]
         days, span = approval_validity(rules[index])
@@ -298,13 +325,40 @@ def _read_policy(connection, database, collection, policy_id):
             "at grant + days x 24 hours. Only execution sets explicit approval. Inspect the validity "
             "rule and the cited event rules. Route actions at as_of do not update saved history."
         )
+    if declaration["profile"] == _SCOPED_ACTIONS:
+        if graph["issues"] or any("claim_id" not in edge for edge in graph["edges"]):
+            raise ValueError("Use a complete source-authored workflow with a scoped policy")
+        for edge_id, action in result["source_actions"].items():
+            constraints = action_constraints(rules[linked[edge_id]])
+            if constraints:
+                action["source_constraints"] = constraints
+        for item in bindings:
+            if "requirement_rule" not in item:
+                continue
+            edge_id = item["edge_id"]
+            index = indices[canonical_json(item["requirement_rule"])]
+            spec, span = approval_requirement(rules[index], rules[linked[edge_id]])
+            validate_requirement(spec)
+            result.setdefault("source_requirements", {})[edge_id] = {
+                "rule_index": index, "source_span": span, "authorization": spec,
+            }
+        config = declaration["authority"]
+        ledger = inspect_ontology_graph(database, **config["graph"], _connect=lambda: connection)
+        result["authority_graph"] = compile_authority(config, ledger)
+        result["guidance"] += (
+            " Each principal, object and operation has separate history. The actor uses the exact grant chain. "
+            "A continuous policy also checks it at query time, at_event only when acting. "
+            "An authority check alone never opens an arrow. Additional approvals use the same object. "
+            "Distinct actors compare the actual signers. Authority checks are additional gates, not route results. "
+            "Check each dependency, grant and withdrawal before citing. A missing signer disables new actions."
+        )
     return result, graph, rules, linked
 
 
-def bind_ontology_graph(database, *, collection="default", name, snapshot_id, graph_id, bindings):
+def bind_ontology_graph(database, *, collection="default", name, snapshot_id, graph_id, bindings, authority=None):
     """Store an immutable policy in an existing ontology. Reordered identical bindings are idempotent."""
     scope = {"collection": collection, "name": name, "snapshot_id": snapshot_id, "graph_id": graph_id}
-    payload = _declaration(scope, bindings)
+    payload = _declaration(scope, bindings, authority)
     policy_id = sha256(payload)
     uri = Path(database).resolve().as_uri() + "?mode=rw"
     with closing(sqlite3.connect(uri, uri=True, timeout=30)) as connection, connection:
@@ -335,19 +389,49 @@ def record_ontology_history(database, *, collection="default", policy_id, events
         return store_history(connection, policy, rules, events)
 
 
+def inspect_ontology_history(database, *, collection="default", policy_id, history_id, as_of, principal_id=None,
+                             object_id=None, operation_id=None, actor_id=None, grant_id=None):
+    """Find scoped events by actor, grant (including ancestors), principal, object or operation.
+
+    Host-only read. Do not expose broad history discovery to a question model.
+    """
+    with _reader(database) as connection:
+        policy, _, rules, _ = _read_policy(connection, database, collection, policy_id)
+        if policy["profile"] != _SCOPED_ACTIONS:
+            raise ValueError("History discovery requires a scoped approval policy")
+        header, _, histories = read_history(connection, policy, rules, history_id, as_of)
+        result = history_matches(policy, histories, header["as_of"], principal_id=principal_id, object_id=object_id,
+                                 operation_id=operation_id, actor_id=actor_id, grant_id=grant_id)
+    return {**_receipt(collection), **result, "policy_id": policy_id, "history_id": history_id,
+            "as_of": header["as_of"], "authority": policy["authority"], "validity": policy["validity"],
+            "validity_reference": policy["rules"][policy["validity"]["rule_index"]]["reference"],
+            "guidance": "Simulated events only. An active approval may still require other approvals for a route. "
+                        "Actor means actual signer. A grant filter matches any ancestor on the pinned chain."}
+
+
 def evaluate_ontology_route(database, *, collection="default", policy_id, source_id, target_id, facts,
-                            max_hops=8, history_id=None, as_of=None, _connect=None):
+                            max_hops=8, history_id=None, as_of=None, approval_scope=None, signer=None, _connect=None):
     """Read a pinned policy and evaluate walks from the supplied initial facts without persisting changes."""
     with _reader(database, _connect=_connect) as connection:
         policy, graph, rules, linked = _read_policy(connection, database, collection, policy_id)
-        if policy["profile"] == _TIMED_ACTIONS:
+        scoped = policy["profile"] == _SCOPED_ACTIONS
+        checks, post = {}, {}
+        if scoped:
+            scope_key(approval_scope)
+            if signer is not None:
+                validate_signer(signer)
+        elif approval_scope is not None or signer is not None:
+            raise ValueError("Only scoped policies accept approval_scope and signer")
+        if policy["profile"] in (_TIMED_ACTIONS, _SCOPED_ACTIONS):
             if history_id is None or as_of is None:
                 raise ValueError("A timed policy requires both history_id and as_of")
-            replay, derived = read_history(connection, policy, rules, history_id, as_of)
+            replay, derived, others = read_history(connection, policy, rules, history_id, as_of, approval_scope)
             if type(facts) is not dict or derived.keys() & facts.keys():
                 raise ValueError("A timed policy derives its approval facts exclusively from history")
             policy["approval_history"] = replay
             facts = facts | derived
+            if scoped:
+                checks, post = project_authority(policy, others, signer)
         elif history_id is not None or as_of is not None:
             raise ValueError("Only timed approval policies support history_id and as_of")
     if (type(facts) is not dict or facts.keys() - set(policy["fact_names"])
@@ -371,11 +455,16 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
                     "evaluation": {key: assessment[key] for key in (
                         "claim_status", "modality", "evaluation_performed", "applicability", "requires",
                         "excludes", "condition_result", "facts") if key in assessment}}
+        if arrow["id"] in checks:
+            check = checks[arrow["id"]]
+            edge["authority_check"] = check
+            if not check["allowed"]:
+                edge.update(state="blocked", reason=check["reason"])
         edges.append(edge)
     evaluated = {**graph, "edges": edges}
     scope = {"source_id": source_id, "target_id": target_id, "max_hops": max_hops}
-    if policy["profile"] in (_TRANSITIONS, _SOURCE_ACTIONS, _TIMED_ACTIONS):
-        walk = transition_route(evaluated, **scope, policy=policy, facts=facts)
+    if policy["profile"] in (_TRANSITIONS, _SOURCE_ACTIONS, _TIMED_ACTIONS, _SCOPED_ACTIONS):
+        walk = transition_route(evaluated, **scope, policy=policy, facts=facts, post_checks=post)
     else:
         walk = guarded_diagram_route(evaluated, **scope)
         walk = refine_route(evaluated, walk, policy=policy, facts=facts)
