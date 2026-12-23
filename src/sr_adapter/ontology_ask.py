@@ -23,6 +23,7 @@ from .tables import canonical_json
 
 MODEL = "gpt-6-luna"
 MAX_INSPECTIONS = 12
+MAX_TOOL_CALLS = 24
 MAX_WIRE_RESPONSE_BYTES = 8 * 1024 * 1024
 TOKEN_FIELDS = ("input_tokens", "output_tokens")
 
@@ -150,6 +151,7 @@ def ask_ontology(
     destination,
     execute=False,
     max_rounds=6,
+    max_inspections=MAX_INSPECTIONS,
     snapshot_mode="copy",
     include_graphs=False,
     route_scenarios=None,
@@ -161,6 +163,8 @@ def ask_ontology(
         raise ValueError("Use a nonempty question up to 8192 characters")
     if type(max_rounds) is not int or not 1 <= max_rounds <= 32:
         raise ValueError("Use one to 32 model rounds")
+    if type(max_inspections) is not int or not 1 <= max_inspections <= MAX_TOOL_CALLS:
+        raise ValueError(f"Use one to {MAX_TOOL_CALLS} inspections within the shared tool budget")
     if type(include_graphs) is not bool:
         raise ValueError("Use a boolean to enable diagram navigation")
     if snapshot_mode not in ("copy", "wal"):
@@ -169,12 +173,15 @@ def ask_ontology(
         route_scenarios, collections=(collection,), include_graphs=include_graphs
     )
     targets = tuple(targets)
-    if len(targets) > MAX_INSPECTIONS:
+    # Deeper proofs may need more claims from the same few documents.
+    # This does not widen the document scope or the total call budget.
+    target_limit = min(MAX_INSPECTIONS, max_inspections)
+    if len(targets) > target_limit:
         return {
             "status": "failed",
             "reason": "target_limit",
             "model_calls": 0,
-            "max_targets": MAX_INSPECTIONS,
+            "max_targets": target_limit,
         }
     if not execute:
         # A copy-mode preview only needs a short target lookup. For WAL, open the
@@ -201,6 +208,7 @@ def ask_ontology(
             "model": MODEL,
             "model_calls": 0,
             "max_model_calls": max_rounds,
+            **({"max_inspections": max_inspections} if max_inspections != MAX_INSPECTIONS else {}),
             "target_sources": scopes,
             **({"route_scenarios": sorted(route_scenarios)} if route_scenarios else {}),
             **({"include_graphs": True} if include_graphs else {}),
@@ -225,8 +233,8 @@ def ask_ontology(
             target_names=targets,
             destination=root,
             max_rounds=max_rounds,
-            max_tool_calls=24,
-            max_inspections=MAX_INSPECTIONS,
+            max_tool_calls=MAX_TOOL_CALLS,
+            max_inspections=max_inspections,
             snapshot_mode=snapshot_mode,
             include_graphs=include_graphs,
             route_scenarios=route_scenarios,

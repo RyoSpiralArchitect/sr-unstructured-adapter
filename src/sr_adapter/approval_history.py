@@ -7,8 +7,9 @@ from collections import defaultdict
 from datetime import timedelta
 import json
 
-from .approval_authority import check_signer, scope_key, validate_signer
+from .approval_authority import approval_order, check_signer, scope_key, validate_signer
 from .approval_time import instant, utc
+from .grant_approvals import GrantApprovals, decision_status
 from .knowledge import sha256
 from .local_ontology import _evaluate_inspection, _snapshot
 from .route_transitions import edge_state
@@ -73,34 +74,43 @@ def _replay(policy, rules, events, cutoff, selected=None):
         groups[scope_key(event["scope"]) if "scope" in event else None].append(event)
     key = scope_key(selected) if selected is not None else None
     groups.setdefault(key, [])
+    # Authorize the grant approvals first, including empty scopes. A later
+    # consumer can then inspect its prerequisites at any earlier instant.
+    approvals = None
+    order = []
+    if policy.get("authority", {}).get("grant_approvals"):
+        approvals = GrantApprovals(policy)
+        order = approval_order(approvals.grants)
     # Revalidate the entire declaration, including scopes not projected.
-    states = {k: _timeline(policy, rules, bindings, indices, group, cutoff) for k, group in groups.items()}
+    states = {}
+    for k in dict.fromkeys([*order, *groups]):
+        states[k], trail = _timeline(policy, rules, bindings, indices, groups[k], cutoff, approvals)
+        if approvals is not None:
+            approvals.register(k, trail)
     if cutoff is not None:
         replay, effective = states.pop(key)
-        return replay, effective, {k: v[0] for k, v in states.items() if v[0]["events"]}
+        return replay, effective, {k: v[0] for k, v in states.items() if v[0]["events"]}, approvals
 
 
-def _timeline(policy, rules, bindings, indices, events, cutoff):
+def _timeline(policy, rules, bindings, indices, events, cutoff, approvals):
     validity = policy["validity"]
     approved, explicit = validity["action_fact"], validity["explicit_fact"]
     grants = policy.get("authority_graph", {}).get("grants")
     trail = []
-    status, origin, deadline, latest = "empty", None, None, None
+    dependency = policy.get("authority", {}).get("dependency")
+    deadline, latest = None, None
 
     def state_at(at):
-        state = status
+        state, origin, current = "empty", None, None
         proof = {}
-        if latest is not None and grants is not None:
+        if latest is not None:
             event = trail[latest]
-            decision = policy["source_actions"][event["edge_id"]]
-            current = check_signer(grants, event["scope"], event["signer"], decision, at)
-            proof = {"decision_index": latest, "authority_at_query": current}
-            # A valid cancellation is final even when the canceller later
-            # loses authority. Only a positive decision can lapse.
-            if state == "active" and policy["authority"]["dependency"] == "continuous" and not current["allowed"]:
-                state = "authority_lapsed"
-        if deadline is not None and at >= deadline:
-            state = "expired"
+            if grants is not None:
+                decision = policy["source_actions"][event["edge_id"]]
+                current = check_signer(grants, event["scope"], event["signer"], decision, at, approvals)
+                proof = {"decision_index": latest, "authority_at_query": current}
+            state = decision_status(event, at, dependency, current)
+            origin = event["action_kind"]
         active = state == "active"
         facts = {approved: active, explicit: active and origin == "execution"}
         return {"status": state, "origin": origin if active else None,
@@ -132,7 +142,7 @@ def _timeline(policy, rules, bindings, indices, events, cutoff):
         if state != "open":
             raise ValueError(f"History action guard did not pass: {reason}")
         if grants is not None:
-            check = check_signer(grants, event["scope"], event["signer"], action, at)
+            check = check_signer(grants, event["scope"], event["signer"], action, at, approvals)
             if not check["allowed"]:
                 raise ValueError("History authority check failed: " + check["reason"])
             # Expose just the inputs used by this event's article. Current
@@ -141,21 +151,21 @@ def _timeline(policy, rules, bindings, indices, events, cutoff):
                      "derived": sorted(set(binding["facts"].values()) & before.keys())}
             event = {**event, "authority_at_event": check, "guard_at_event": guard}
         if kind in ("execution", "deemed"):
-            status, origin = "active", kind
             try:
                 deadline = at + timedelta(days=validity["days"])
             except OverflowError as exc:
                 raise ValueError("Approval expiry outside supported timestamp range") from exc
         elif kind == "revocation":
-            status, origin, deadline = "revoked", None, None
+            deadline = None
         # A permission never grants approval or renews an existing deadline.
         trail.append({**event, "rule_index": index, "action_kind": kind, "before": before,
                       "expires_at": utc(deadline) if deadline else None})
         if kind != "permission":
             latest = len(trail) - 1
         _, trail[-1]["after"] = state_at(at)
-    if cutoff is not None:
-        return prefix or snapshot()
+    if cutoff is not None and prefix is None:
+        prefix = snapshot()
+    return prefix, trail
 
 
 def store_history(connection, policy, rules, events):
@@ -195,7 +205,34 @@ def read_history(connection, policy, rules, history_id, as_of, selected=None):
         raise ValueError("Invalid approval history") from exc
     if type(declaration) is not dict or _declaration(policy, declaration.get("events")) != data:
         raise ValueError("Invalid approval history scope")
-    replay, effective, others = _replay(policy, rules, declaration["events"], cutoff, selected)
+    replay, effective, others, approvals = _replay(policy, rules, declaration["events"], cutoff, selected)
     if selected is not None:
         replay["scope"] = selected
-    return {"history_id": history_id, "as_of": utc(cutoff), **replay}, effective, others
+    return {"history_id": history_id, "as_of": utc(cutoff), **replay}, effective, others, approvals
+
+
+def without_revocation(policy, rules, histories, as_of, grant_id):
+    """Replay the verified prefix at the same instant, omitting one cancellation.
+
+    This is an in-memory counterfactual. Never edit the recorded history, reuse
+    recorded before/after values, or assume later events are still admissible.
+    """
+    grant = policy["authority_graph"]["grants"][grant_id]
+    at = instant(as_of)
+    if "approval_requirement" not in grant or at < instant(grant["starts_at"]):
+        raise ValueError("Select a conditional grant at or after its start")
+    subjects = {scope_key(t["scope"]) for t in grant["approval_requirement"]["terms"]}
+    omitted, events = [], []
+    for key, audit in histories.items():
+        for event in audit["events"]:
+            if key in subjects and event["at"] == as_of and event["action_kind"] == "revocation":
+                omitted.append(event)
+            else:
+                events.append({k: event[k] for k in ("at", "edge_id", "scope", "signer", "facts")})
+    if len(omitted) != 1:
+        raise ValueError("Select the exact time of one grant approval revocation")
+    try:
+        _, _, others, approvals = _replay(policy, rules, events, at)
+    except ValueError as exc:
+        raise ValueError("Removing this revocation invalidates another recorded event") from exc
+    return omitted[0], others, approvals

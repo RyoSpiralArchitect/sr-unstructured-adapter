@@ -805,6 +805,128 @@ expired or lapsed ones and permission-only steps. It exposes only the
 prefix through `as_of` after revalidating the whole declaration. These
 are simulations. No ID authenticates a person or proves a real approval.
 
+#### Approvals for grants
+
+An approval may authorize the **act of granting authority**. This
+[synthetic ledger](../examples/approval-grant-chain.md) has three such
+levels. H approves giving G authority. G approves R's delegation to D.
+D acts for R to approve A's delegation to B. B delegates to C and E.
+Finally C signs A's loan decision on X. A separate grant from A to U
+and the loan on Y provide controls.
+
+Run the example with the same extras as the scoped demo. The new
+directory includes the source documents, a portable SQLite file, twelve
+named scenarios, and before, cancellation and reapproval inspections.
+It reuses the synthetic v15 candidates and does not call a model.
+
+```sh
+python scripts/demo_grant_approvals.py --out grants
+POLICY=$(python -c 'import json; print(json.load(open("grants/scenarios.json"))["cancel"]["policy_id"])')
+HISTORY=$(python -c 'import json; print(json.load(open("grants/scenarios.json"))["cancel"]["history_id"])')
+sr-adapt knowledge ontology inspect-history --database grants/routes.sqlite \
+  --policy-id "$POLICY" --history-id "$HISTORY" --as-of 2026-01-10T00:00:00Z \
+  --depends-on-grant-id rd --compare-revocation
+```
+
+**Pin the conditions.** Add `"grant_approvals": true` to the authority
+configuration to select `ontology_route_policy/6`. A conditional grant or
+delegation appends a requirement to the same source line. Earlier
+policies reject these labels. Event shapes stay at
+`ontology_approval_history/2`, bound to the exact policy ID.
+
+```text
+Board -->|付与 go grant-rd review 承認,みなし,取消 2026-01-03T00:00:00Z 2026-04-01T00:00:00Z 要承認 継続 全て H:review:明示| G
+R -->|委任 rd rr grant-bx review 承認 2026-01-05T00:00:00Z 2026-04-01T00:00:00Z 要承認 継続 全て G:review:明示| D
+A -->|委任 bx ax X loan 承認,委任 2026-01-07T00:00:00Z 2026-04-01T00:00:00Z 要承認 継続 全て R:review:明示| B
+```
+
+These excerpts need the remaining grants in the linked ledger. In this
+profile the object prefix `grant-` is reserved. Each term identifies one
+principal and operation on that exact grant. For example, the decision
+about `rd` on Jan 4 uses the following event. The PDF supplies the
+action, guard and term. The diagram supplies the grant requirement.
+The host supplies the signer, time and external facts.
+
+```json
+{
+  "at": "2026-01-04T00:00:00Z", "edge_id": "<E to B>", "facts": {"verified": true},
+  "scope": {"principal_id": "G", "object_id": "grant-rd", "operation_id": "review"},
+  "signer": {"actor_id": "G", "grant_id": "go"}
+}
+```
+
+| Label field | Interpretation |
+|---|---|
+| `要承認` | Require the latest decision for each listed scope to qualify strictly before the grant starts. A cancellation at that instant already applies. A simultaneous approval is too late. |
+| `成立時` / `継続` | Check the condition at issuance only, or also require continued support from the original qualifying decisions. |
+| `全て` / `いずれか` | Require all listed terms, or accept any surviving term that already qualified at issuance. |
+| `R:review:明示,J:review:有効` | Up to eight distinct principal and operation pairs. Explicit requires execution. Effective also accepts deemed approval. |
+
+The grant requirement and the host's `authority.dependency` control
+different links. The latter determines whether a signed decision needs
+the signer's chain to remain usable after signing. For example,
+`at_event` preserves D's earlier decision after D loses authority, while
+D cannot issue a new decision through that grant. Grant dates, parent
+withdrawals and each approval's own expiry still apply. A valid
+cancellation stands even if its signer subsequently loses authority.
+
+The adapter validates all possible approval dependencies in a directed
+acyclic graph before replay, including unused alternatives and conditions
+on subdelegations. Each reserved scope must match a listed term and vice
+versa. Approval dependencies have a limit of eight levels in addition to
+the existing limit of eight grants per delegation chain. IDs including
+`grant-` must fit 64 characters. A missing or late decision leaves the
+grant unusable. A recorded action that attempts to use it rejects the
+entire history. Replaying a query checks the full history but shows only
+the prefix through the requested time. Later approvals and replacement
+grants cannot repair an old chain. In `reissued` a new chain becomes
+usable on Jan 17, and C signs again on Jan 18.
+
+**Follow the proof.** In `authority_graph.grants`, follow
+`approval_check.terms[].decision.authority_at_event.chain` to the
+approver's own grants. Each term records the status at issuance, current
+status of that original decision and whether it still satisfies the
+chosen mode. `changed_by` identifies its first cancellation or replacement.
+The check on one grant can pass while `chain_status` fails at a parent.
+The local check is neither a route verdict nor evidence of a real event.
+
+**Measure impact.** The host-only `inspect_ontology_history` accepts
+`depends_on_grant_id` to follow delegation and qualifying approval links.
+`dependency_paths` gives one shortest path per dependent grant. These
+paths include surviving alternatives and delegates who never acted.
+Use `grant_id` for the original signer-chain filter. When other filters
+are supplied, results are restricted to matching event chains.
+
+For a single approval cancellation affecting that grant at the exact
+`as_of` instant, set `compare_revocation=True` with no other filters.
+The adapter replays the verified prefix once more after omitting only
+that event in memory. All other events and timestamps are unchanged.
+Multiple matching cancellations, no matching cancellation or a now
+invalid prefix prevent comparison. `revocation_impact.grants` shows
+the actual and alternative chain statuses, including grants that would
+have first become available at that instant. Each entry in
+`revocation_impact.decisions` points to `hits[hit_index]`. A loss counts
+only if the grant or decision would otherwise have been active. A
+simultaneous independent expiry therefore contributes zero. The counts
+exclude the cancelled approval itself. They concern downstream grants
+and signed decisions. Evaluate the specific business route separately.
+
+| Jan 10 cancellation of G's approval for rd | Grants lost | Downstream decisions lost | X issuance |
+|---|---:|---:|---|
+| `cancel` under continuous checks | 4 | 2 | Blocked |
+| `lock-bx` checks B's prerequisite only at issuance | 1 | 1 | Open |
+| `event_only` checks each signer only when acting | 1 | 0 | Open |
+| `either` has an alternative that qualified in time | 1 | 1 | Open |
+| `late` has an alternative that arrived after issuance | 4 | 2 | Blocked |
+
+Named scenarios return `transition_mode: grant_approvals` with inspection
+actions for the recursive proof. The complete cancellation example needs
+14 distinct claims. For `ontology ask`, the host can pass
+`--max-inspections 14` (Python `max_inspections=14`). The default is 12.
+The ceiling remains 24 total tool calls including discovery, and at most
+12 target documents. The model can only select a named scenario. It
+cannot supply a new grant, change the budget or run the impact query.
+
 #### Asking about named scenarios
 
 ```sh

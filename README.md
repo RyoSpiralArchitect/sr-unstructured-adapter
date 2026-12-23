@@ -52,6 +52,12 @@ and which prior approvals and delegations a route needs. Try
 `ontology` and `evaluation` extras. Ten offline scenarios include
 a withdrawn parent grant and a PDF requiring distinct signers.
 
+[Approvals for grants](docs/local-ontology.md#approvals-for-grants)
+follow the decisions required to issue each delegation. Compare one
+cancellation with the same instant without it, including unaffected
+alternatives, expired approvals and a rebuilt chain. Try
+`python scripts/demo_grant_approvals.py --out grants` offline.
+
 The [cross-format probe](docs/cross-format-ontology-2026-11-03.md) covers conflicting
 synthetic PDF/DOCX/image sources, source-local unknown roles and lossless context
 packing. Raw ingestion defaults to source-agnostic proposal v5 with `gpt-6-luna`.
