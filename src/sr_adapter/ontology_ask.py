@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import hashlib
 import json
 import os
+import sqlite3
 from pathlib import Path
 import uuid
 
@@ -13,6 +14,7 @@ from .knowledge_store import atomic_json
 from .local_ontology import pin_ontology_targets
 from .ontology_question import (
     _question_snapshot,
+    _question_tools,
     _WalSnapshotUnavailable,
     answer_ontology_question,
     question_response,
@@ -186,20 +188,24 @@ def ask_ontology(
             "max_targets": target_limit,
         }
     if not execute:
-        # A copy-mode preview only needs a short target lookup. For WAL, open the
-        # same kind of read view as execution so an unavailable mode fails early.
+        # Named routes and targets must refer to the same pinned view.
         snapshot = (
-            _question_snapshot(database, "wal") if snapshot_mode == "wal"
-            else nullcontext((database, None))
+            _question_snapshot(Path(database).expanduser().resolve(), snapshot_mode)
+            if route_scenarios or snapshot_mode == "wal" else nullcontext((database, None))
         )
         try:
             with snapshot as (read_database, connect):
                 scopes = pin_ontology_targets(
                     read_database, collection=collection, names=targets, _connect=connect
                 )
+                if route_scenarios:
+                    try:
+                        _question_tools(read_database, connect, (collection,), include_graphs, route_scenarios)
+                    except ValueError:
+                        return {"status": "failed", "reason": "scenario_unavailable", "model_calls": 0}
         except _WalSnapshotUnavailable:
             return {"status": "failed", "reason": "wal_snapshot_unavailable", "model_calls": 0}
-        except ValueError:
+        except (ValueError, sqlite3.Error):
             return {
                 "status": "failed",
                 "reason": "target_unavailable",

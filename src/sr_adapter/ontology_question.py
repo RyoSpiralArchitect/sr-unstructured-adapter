@@ -77,6 +77,17 @@ def _question_snapshot(database, mode):
         yield copied, connect
 
 
+def _question_tools(database, connect, collections, include_graphs, scenarios):
+    tools = OntologyTools(
+        database, collections, max_results=10, max_response_bytes=1024 * 1024,
+        _pinned_cache=_PinnedSearchCache(), _connect=connect,
+        include_graphs=include_graphs, route_scenarios=scenarios,
+    )
+    if scenarios:
+        tools._prepare_routes()
+    return tools
+
+
 def answer_ontology_question(
     database,
     *,
@@ -182,16 +193,12 @@ def answer_ontology_question(
                     receipt.update(reason="target_unavailable")
                     raise
                 receipt["target_sources"] = target_sources
-            tools = OntologyTools(
-                read_database,
-                configured.collections,
-                max_results=10,
-                max_response_bytes=1024 * 1024,
-                _pinned_cache=_PinnedSearchCache(),
-                _connect=connect,
-                include_graphs=include_graphs,
-                route_scenarios=configured.route_scenarios,
-            )
+            try:
+                tools = _question_tools(read_database, connect, configured.collections, include_graphs,
+                                        configured.route_scenarios)
+            except ValueError:
+                receipt.update(reason="scenario_unavailable")
+                raise
             definitions = tools.definitions()
             route_guidance = ""
             if configured.route_scenarios and len(proofs.names) < len(configured.route_scenarios):

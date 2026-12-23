@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 
-from .approval_authority import consumer_specs, scope_key, validate_signer
+from .approval_authority import consumer_specs, guard_predecessors, scope_key, validate_signer
 from .approval_time import instant
 from .local_ontology import _name, _snapshot
 from .ontology_proof import validate_proof
@@ -99,8 +99,9 @@ def _support_indices(paths, edges):
                 indices[row[key]] = None
 
     def decision(event):
-        arrow(edges[event["edge_index"]])
-        authority(event["authority_at_event"])
+        for item in (event, *event.get("guard_support", ())):
+            arrow(edges[item["edge_index"]])
+            authority(item["authority_at_event"])
 
     for step in paths.get("trace", ()):
         arrow(edges[step["edge_index"]])
@@ -113,6 +114,8 @@ def _support_indices(paths, edges):
     history = paths["approval_history"]
     if "decision_index" in history:
         decision(history["events"][history["decision_index"]])
+        for prior in guard_predecessors(history["events"], history["decision_index"]):
+            decision(prior)
     indices[paths["validity"]["rule_inspect_index"]] = None
     return list(indices)
 
@@ -133,6 +136,8 @@ def _scoped_navigation(result, paths, positions, references):
         item = dict(event)
         item["edge_index"] = positions[item.pop("edge_id")]
         item["rule_inspect_index"] = item.pop("rule_index")
+        if "guard_support" in item:
+            item["guard_support"] = [decision(e) for e in item["guard_support"]]
         return item
 
     grants = {}
@@ -180,6 +185,8 @@ def route_navigation(database, scenario, spec, *, connect):
         if "claim_id" in edge:
             row["arrow_inspect_index"] = len(references)
             references.append({**scope, "kind": "claim", "id": edge["claim_id"]})
+        else:
+            row["arrow_evidence"] = "no_citable_claim"
         if "rule_index" in edge:
             row["rule_inspect_index"] = edge["rule_index"]
             row["warnings"] = result["rules"][edge["rule_index"]]["warnings"]
@@ -249,6 +256,7 @@ def route_navigation(database, scenario, spec, *, connect):
                                          "max_hops", "facts", "route_state", "review_required")},
         **paths, "scenario": scenario, "historical": historical, "edges": edges,
         "transition_mode": mode,
+        "graph": result["graph"],
         "issue_lines": [issue["anchor"]["line"] for issue in result["issues"]],
         "route_guidance": result["guidance"], "evidence_included": False, "references": references,
         "inspect": [{"name": "inspect_ontology", "arguments": ref} for ref in references],

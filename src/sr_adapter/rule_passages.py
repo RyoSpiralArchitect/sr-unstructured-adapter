@@ -49,6 +49,12 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def pdf_marker_end(text):
+    """Skip only a printed marker at the start of a numbered block."""
+    marker = _MARKER_V2.match(text)
+    return marker.end() if marker else 0
+
+
 def pdf_layout_fold(text):
     return _LAYOUT_GAP.sub("", text)
 

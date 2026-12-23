@@ -585,9 +585,73 @@ def test_past_guards_explain_only_their_own_inputs_and_separate_derived_state(bo
     assert first["guard_at_event"] == {"reason": "action_applies", "facts": {"verified": True}, "derived": []}
     assert last["guard_at_event"] == {"reason": "action_applies", "facts": {"explicit": True}, "derived": ["explicit"]}
     assert not last["after"]["explicit"]
+    tools = OntologyTools(db, ("default",), include_graphs=True, route_scenarios={"cancel": case})
+    view = tools.call("evaluate_ontology_route", {"collection": "default", "scenario": "cancel"})
+    support = view["support_inspect_indices"]
+    issued = view["edges"][view["approval_history"]["events"][0]["edge_index"]]
+    assert {issued["arrow_inspect_index"], issued["rule_inspect_index"]} <= set(support)
+    assert all(view["authority"]["grants"][key]["source"]["arrow_inspect_index"] in support
+               for key in ("bx", "cx"))
     lookup = inspect_ontology_history(db, policy_id=case["policy_id"], history_id=case["history_id"],
                                       as_of=case["as_of"], actor_id="A")
     assert lookup["hits"][0]["guard_at_event"] == last["guard_at_event"]
     assert "guard_at_event" not in initial
     with pytest.raises(ValueError):
         _record(db, case["policy_id"], [dict(initial, guard_at_event={})])
+
+
+
+@pytest.mark.parametrize(("prefix", "suffix", "kind"), [
+    ("", "", None), ("草案", "", "execution"), ("", "（１）ただし、申請Xは対象外。", "execution"),
+])
+def test_omitted_proxy_classification_and_nonoperative_provisions_cannot_bypass_scope(book, tmp_path, prefix, suffix, kind):
+    from guarded_graph_fixture import _write_pdf
+    from sr_adapter.local_ontology import inspect_ontology, search_ontology
+    from sr_adapter.ontology_ingest import ingest_ontology_source
+    from test_grounded_rules import quote, rule, units
+    from test_pdf_condition_logic import guard, stated
+
+    db, spec = book
+    doc = tmp_path / "delegate.pdf"
+    condition = "本人確認済みの場合に限り"
+    verb = "承認する" if kind else "承認できる"
+    sentence = f"第１条 {condition}、担当者CはAに代わり、申請Xのloanを{verb}。"
+    _write_pdf(doc, list(filter(None, (prefix, sentence, suffix))))
+    passage = "b2" if prefix else "b1"
+    proposed = rule(quote(passage, verb), stated("condition", passage, condition))
+    proposed.update(action=kind, modality="required" if kind else "permitted", logic=[guard(0, "本人確認済み")])
+    saved = ingest_ontology_source(doc, db, proposal_version=15, execute=True, adapter_id="missing-proxy",
+                                   complete=lambda wire: units(wire, lambda _: [proposed]))
+    assert saved["status"] == "complete"
+    hit, = search_ontology(db, name=doc.name, kind="claim")["hits"]
+    ref = hit["reference"]
+    grounded = inspect_ontology(db, **ref)["value"]["grounded_rule"]
+    fact, = (n for n in grounded["condition_logic"]["nodes"] if n["operator"] == "fact")
+    binding = spec["bindings"][0]
+    if kind:
+        assert grounded["action"]["status"] == "withheld"
+    else:
+        assert "action" not in grounded
+        for key in ("action_fact", "explicit_fact", "validity_rule"):
+            del binding[key]
+    binding.update(rule=ref, facts={fact["id"]: "verified"})
+    with pytest.raises(ValueError, match="delegated"):
+        bind_ontology_graph(db, **spec)
+
+
+@pytest.mark.parametrize("book", ["明示承認済み"], indirect=True)
+def test_related_cancellation_traces_the_guard_to_its_prior_signer_but_skips_permission(book):
+    db, spec = book
+    officer = {"actor_id": "R", "grant_id": "rx"}
+    events = [
+        _event(spec), _event(spec, RISK, {"actor_id": "C", "grant_id": "cr"}),
+        _event(spec, RISK, officer, "2026-01-04T00:00:00Z", 5),
+        dict(_event(spec, RISK, officer, "2026-01-05T00:00:00Z", 2), facts={}),
+    ]
+    case = _scenario(db, spec, events, target_id="K", as_of="2026-01-06T00:00:00Z")
+    tools = OntologyTools(db, ("default",), include_graphs=True, route_scenarios={"cancel": case})
+    view = tools.call("evaluate_ontology_route", {"collection": "default", "scenario": "cancel"})
+    prior, = view["related_approvals"][0]["decision"]["guard_support"]
+    assert prior["signer"] == events[1]["signer"]
+    assert view["authority"]["grants"]["cr"]["source"]["arrow_inspect_index"] in view["support_inspect_indices"]
+    assert view["edges"][5]["arrow_inspect_index"] not in view["support_inspect_indices"]

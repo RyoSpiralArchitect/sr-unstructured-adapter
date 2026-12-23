@@ -6,7 +6,7 @@ A proof describes the simulation. Its references are not inspected citations.
 """
 
 from .approval_authority import (
-    _identifier, consumer_specs, history_matches, scope_key, with_revocation_impact,
+    _identifier, consumer_specs, scope_key, with_revocation_impact,
 )
 from .approval_history import without_revocation
 from .knowledge import sha256
@@ -28,13 +28,9 @@ def compare_replay(policy, rules, replay, root):
     def histories(view):
         return {**view[2], scope_key(selected): view[0]}
 
-    def matches(view):
-        return history_matches(policy, histories(view), at, actor_id=None, grant_id=None,
-                               depends_on_grant_id=root, approvals=view[3])
-
-    observed = matches(replay)
-    omitted, control = without_revocation(policy, rules, histories(replay), at, root, selected=selected)
-    impact = with_revocation_impact(policy, at, root, observed, replay[3], omitted, matches(control))
+    observed = histories(replay)
+    omitted, control = without_revocation(policy, rules, observed, at, root, selected=selected)
+    impact = with_revocation_impact(policy, at, root, observed, replay[3], omitted, histories(control), control[3])
     return control, impact
 
 

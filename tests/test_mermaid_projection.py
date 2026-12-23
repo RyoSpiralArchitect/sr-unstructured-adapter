@@ -124,3 +124,32 @@ def test_long_chain_does_not_expand_unbounded_or_leave_a_prefix(ontology):
     graph, = mermaid_diagrams(source)
     assert graph["nodes"] == graph["edges"] == []
     assert graph["issues"] == [{"code": "projection_too_large", "anchor": graph["header"]}]
+
+
+
+@pytest.mark.parametrize(("opening", "closing"), [
+    ('A -->|"test|foo', 'bar -->|test"| B'),
+    ("A -- wait...", "--> B"),
+    ("A -. wait...", ".-> B"),
+    ("A == wait...", "==> B"),
+])
+def test_edge_label_continuations_never_assert_an_embedded_arrow(ontology, opening, closing):
+    text = f"```mermaid\ngraph LR\nP --> Q\n{opening}\nX --> Y\n{closing}\n```"
+    source, _ = source_and_ids(ontology, {"chart.md": text})
+    graph, = mermaid_diagrams(source)
+    assert graph["issues"][0]["code"] == "unsupported_multiline"
+    assert graph["nodes"] == graph["edges"] == []
+    assert not markdown_forms(source)
+
+
+@pytest.mark.parametrize("closed", [
+    'X -.-> Y["a | b"]', 'click A "https://example.invalid/a--b"', 'X -- wait... --> Y',
+    'X -. wait... .-> Y', 'X == wait... ==> Y', 'X -.-> Y["( ]"]',
+])
+def test_closed_literals_on_unsupported_lines_do_not_swallow_other_edges(ontology, closed):
+    text = f"```mermaid\ngraph LR\nA --> B\n{closed}\n```"
+    source, _ = source_and_ids(ontology, {"chart.md": text})
+    graph, = mermaid_diagrams(source)
+    assert [issue["code"] for issue in graph["issues"]] == ["unsupported_statement"]
+    assert [(edge["source_id"], edge["target_id"]) for edge in graph["edges"]] == [("A", "B")]
+    assert len(markdown_forms(source)) == 1
