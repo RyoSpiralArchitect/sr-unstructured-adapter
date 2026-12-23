@@ -7,6 +7,7 @@ import pytest
 
 from guarded_graph_fixture import make_rules
 from sr_adapter.ontology_answer import read_ontology_answer
+from sr_adapter.ontology_ask import ask_ontology
 from sr_adapter.ontology_context import unpack_ontology_context
 from sr_adapter.ontology_question import answer_ontology_question
 from sr_adapter.ontology_routes import bind_ontology_graph
@@ -135,6 +136,7 @@ def test_distinct_inspection_indices_for_parallel_edges_and_repeated_rule_ids(tm
     assert result["historical"] is True and result["route"]["edge_indices"] == [1]
     for edge, binding in zip(result["edges"], [b1, b2], strict=True):
         assert result["inspect"][edge["rule_inspect_index"]]["arguments"] == binding["rule"]
+        assert edge["fact_aliases"] == binding["facts"]
         assert result["inspect"][edge["arrow_inspect_index"]]["arguments"]["id"] == binding["edge_id"]
 
 
@@ -169,3 +171,52 @@ def test_concurrent_rule_replacement_stays_outside_the_question_snapshot(configu
                                       route_scenarios=scenarios, complete=respond, destination=tmp_path / "answer",
                                       target_names=[EXAMPLE.name, "rules.pdf"], snapshot_mode=mode)
     assert result["status"] == "complete" and result["inspection_count"] == 6
+
+
+
+@pytest.mark.parametrize("override", [
+    {"policy_id": "0" * 64}, {"source_id": "ghost"}, {"target_id": "ghost"}, {"facts": {"typo": True}},
+])
+def test_unresolvable_host_scenario_prevents_preview_and_provider_calls(configured, tmp_path, override):
+    db, scenarios = configured
+    scenarios["特例"].update(override)
+    args = dict(collection="default", targets=[EXAMPLE.name], include_graphs=True, question="承認？",
+                destination=tmp_path / "ask", route_scenarios=scenarios)
+    preview = ask_ontology(str(db), **args)
+    assert preview == {"status": "failed", "reason": "scenario_unavailable", "model_calls": 0}
+    assert not args["destination"].exists()
+    result = answer_ontology_question(db, collections=("default",), question="承認？",
+                                      target_names=[EXAMPLE.name], include_graphs=True, route_scenarios=scenarios,
+                                      complete=lambda _: pytest.fail("invalid host scenario reached the model"),
+                                      destination=args["destination"])
+    assert result["status"] == "failed" and result["reason"] == "scenario_unavailable"
+    assert result["model_calls"] == result["tool_calls"] == 0
+
+
+def test_host_preflight_reuses_only_pinned_results_and_does_not_disclose_them(configured, tmp_path, monkeypatch):
+    from sr_adapter import ontology_route_tools
+
+    db, scenarios = configured
+    original = ontology_route_tools.evaluate_ontology_route
+    verified = []
+
+    def evaluate(database, **kwargs):
+        verified.append(kwargs["facts"])
+        return original(database, **kwargs)
+
+    monkeypatch.setattr(ontology_route_tools, "evaluate_ontology_route", evaluate)
+
+    def respond(request):
+        assert len(verified) == len(scenarios)
+        if not request["history"]:
+            assert not request["response_contract"]["citation_catalog"]
+            assert scenarios["特例"]["policy_id"] not in str(request)
+            return {"actions": [{"name": TOOL, "arguments": ARGS}] * 2, "answer": None}
+        first, second = request["history"]
+        assert first == second and first["result"]["route_state"] == "undetermined"
+        return {"actions": [], "answer": {"text": "原文未確認", "citations": []}}
+
+    result = answer_ontology_question(db, collections=("default",), question="承認？", include_graphs=True,
+                                      route_scenarios=scenarios, complete=respond, destination=tmp_path / "cached")
+    assert result["tool_calls"] == 2 and result["model_calls"] == 2 and result["inspection_count"] == 0
+    assert len(verified) == len(scenarios)

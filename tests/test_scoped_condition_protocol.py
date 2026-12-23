@@ -206,3 +206,68 @@ def test_boundary_logic_requires_full_secondary_clauses_and_preserves_raw_wraps(
     holiday, = (n["id"] for n in rule_view["condition_logic"]["nodes"] if n["operator"] == "fact")
     evaluated = evaluate_ontology_claim(db, **ref, facts={holiday: True})
     assert evaluated["modality"] == "prohibited" and evaluated["applicability"] == "applies"
+
+
+def test_scoped_readback_keeps_clause_prefixes_and_connectives_across_line_wraps(tmp_path):
+    buffer = BytesIO()
+    pdf = Canvas(buffer)
+    pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3"))
+    lines = pdf.beginText(40, 760)
+    lines.setFont("HeiseiMin-W3", 12)
+    for line in (
+        "第１条 未承認の場合に限り、撮影を許可する。",
+        "第２条 甲の場合に限るとは言えません。撮影を許可する。",
+        "第３条 条件「甲または乙か", "つ丙」を満たす場合に限り、撮影を許可する。",
+        "第４条 条件「（甲または乙）か", "つ丙」を満たす場合に限り、撮影を許可する。",
+        "第５条 （甲または乙）の一方のみとは限らない。二人そろうときも撮影を許可する。",
+        "第６条 責任者の承認を得ることを条件とする。撮影を許可する。",
+    ):
+        lines.textLine(line)
+    pdf.drawText(lines)
+    pdf.save()
+    inputs = _source_bundle(buffer.getvalue(), "written.pdf", tmp_path)
+
+    def case(block, condition, formula):
+        return dict(rule(quote(block, "撮影を許可する"), stated("condition", block, condition)), logic=[formula])
+
+    grouped = guard(0, "甲", "乙", "丙")
+    grouped["root"] = "all"
+    grouped["formulas"] = [{"id": "either", "operator": "or", "operands": ["f1", "f2"]},
+                           {"id": "all", "operator": "and", "operands": ["either", "f3"]}]
+    for version in (SCOPED_LOGIC_VERSION, BOUNDARY_LOGIC_VERSION):
+        request = proposal_request(inputs, model="fixture", version=version)
+        proposed = [
+            case("b1", "承認", guard(0, "承認")),
+            case("b1", "承認の場合に限り", guard(0, "承認")),
+            case("b1", "未承認", guard(0, "未承認")),
+            case("b2", "甲", guard(0, "甲")),
+            case("b3", "甲または乙か\nつ丙", guard(0, "甲", "乙か\nつ丙", operator="or")),
+            case("b4", "（甲または乙）か\nつ丙", grouped),
+        ]
+        if version == BOUNDARY_LOGIC_VERSION:
+            proposed.extend([
+                case("b5", "（甲または乙）の一方のみ", guard(0, "甲", "乙", operator="xor")),
+                case("b6", "責任者の承認を得ることを条件とする。", guard(0, "責任者の承認を得る")),
+            ])
+        response = units(request, lambda _: proposed)
+        manifest, files = render_semantic_proposal(inputs, model="fixture", response=response, version=version)
+        folder, db = tmp_path / f"v{version}", tmp_path / f"v{version}.sqlite"
+        _save_snapshot(folder, files, manifest)
+        assert verify_semantic_proposal(folder) == (manifest, files)
+        run = import_ontology(folder, db)
+        claims = sorted(lookup(db, run, ""), key=lambda item: item["reference"]["id"])
+        assert len(claims) == len(proposed)
+        for index, item in enumerate(claims):
+            view = item["value"]["grounded_rule"]
+            ref = {k: v for k, v in item["reference"].items() if k != "kind"}
+            if index in (2, 5, 7):
+                nodes = view["condition_logic"]["nodes"]
+                facts = {node["id"]: True for node in nodes if node["operator"] == "fact"}
+                assert evaluate_ontology_claim(db, **ref, facts=facts)["applicability"] == "applies"
+                if index == 5:
+                    assert "（甲または乙）か\nつ丙" in {n["quote"]["exact"] for n in nodes if "quote" in n}
+            else:
+                assert "condition_logic" not in view, index
+                assert evaluate_ontology_claim(db, **ref, facts={})["applicability"] == "unavailable"
+                if version == BOUNDARY_LOGIC_VERSION:
+                    assert view["condition_review"]["status"] == "withheld"
