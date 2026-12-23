@@ -20,7 +20,11 @@ _FORMS = {
 # Deliberately small grammar for direct provisions. Keep unknown modifiers
 # out of the verb, even if the proposal selected just a plausible suffix.
 _NOUN = r"[一-鿿々ァ-ヺーA-Za-z0-9０-９]{1,40}"
-_PARTICIPANTS = re.compile(rf"(?:{_NOUN}(?:は|が))?(?:(?:この|当該)?(?P<object>{_NOUN})(?:を|の))?")
+_PARTICIPANTS = re.compile(rf"(?:(?P<subject>{_NOUN})(?:は|が))?(?:(?:この|当該)?(?P<object>{_NOUN})(?:を|の))?")
+# A topic marked with は can name a circumstance, e.g. 緊急時は. Only
+# recognize literal actor IDs and titles, never discard an unknown modifier.
+_ACTOR = re.compile(r"(?:[A-Za-z][A-Za-z0-9]*|[甲乙丙丁]|[\wー]*(?:者|長|員|役|部|課|室|委員会|担当)[A-Za-z0-9０-９]*)")
+_APPROVAL_WORD = re.compile(r"(?:明\s*示\s*)?承\s*認\s*済(?:\s*み)?")
 _NONOPERATIVE = re.compile(r"草案|試案|原案|素案|案文|記載例|文例|予定|検討中|未確定|仮定|[「」『』“”\"（(]案")
 _APPROVAL_CONDITIONS = frozenset(("承認済み", "承認済"))
 _TIMED_CONDITIONS = {"承認済み": "action_fact", "明示承認済み": "explicit_fact"}
@@ -35,6 +39,50 @@ def _body_start(block):
     if len(markers) != 1 or not block.text.lstrip().startswith(markers[0]):
         return None
     return block.text.index(markers[0]) + len(markers[0])
+
+
+def _article_number(text):
+    """Compare common positional and multiplicative printed article numbers."""
+    digits = text.translate(str.maketrans("〇零一二三四五六七八九", "00123456789"))
+    if digits.isdecimal():
+        return digits.lstrip("0") or "0"
+    units = {"万": 10000, "千": 1000, "百": 100, "十": 10}
+    total, previous, factor = 0, 100000, None
+    for char in digits:
+        if char in units and units[char] < previous:
+            previous = units[char]
+            total += (factor or 1) * previous
+            factor = None
+        elif char in "123456789" and factor is None:
+            factor = int(char)
+        else:
+            raise ValueError("Ambiguous approval article number")
+    return str(total + (factor or 0))
+
+
+def _article_key(marker):
+    text = normalize("NFKC", marker)
+    if not text.startswith("第"):
+        return None
+    main, _, suffix = text[1:].partition("条")
+    return _article_number(main), _article_number(suffix[1:]) if suffix else None
+
+
+def _article_body(block, blocks):
+    body = _body_start(block) if block else None
+    if not body or not block.location["markers"][0].startswith("第"):
+        raise ValueError("Use a standalone numbered article")
+    # A clean sentence may still be a draft or the lead for a nested exception.
+    article = _article_key(block.location["markers"][0])
+    for other in blocks:
+        markers = other.location["markers"]
+        if not markers:
+            heading = pdf_layout_fold(other.text)
+            if _NONOPERATIVE.search(heading) or _DRAFT_HEADING.search(heading):
+                raise ValueError("Cannot use a draft as an approval provision")
+        if other.id != block.id and markers and _article_key(markers[0]) == article:
+            raise ValueError("Use a unique approval article without subparagraphs")
+    return body
 
 
 def approval_validity(inspection):
@@ -60,19 +108,7 @@ def approval_validity(inspection):
     record = source["record"]
     blocks = passages(record, source["table"])
     block = next((b for b in blocks if b.id == target["passage"]), None)
-    body = _body_start(block) if block else None
-    if not body or not block.location["markers"][0].startswith("第"):
-        raise ValueError("Approval validity requires a standalone numbered article")
-    # A clean sentence may still be a draft or the lead for a nested exception.
-    article = normalize("NFKC", block.location["markers"][0])
-    for other in blocks:
-        markers = other.location["markers"]
-        if not markers:
-            heading = pdf_layout_fold(other.text)
-            if _NONOPERATIVE.search(heading) or _DRAFT_HEADING.search(heading):
-                raise ValueError("Approval validity cannot be inferred from a draft")
-        if other.id != block.id and markers and normalize("NFKC", markers[0]) == article:
-            raise ValueError("Approval validity requires a unique article without subparagraphs")
+    body = _article_body(block, blocks)
     match = _EXPIRY.fullmatch(pdf_layout_fold(block.text[body:].strip()))
     if not match or int(match[1]) > 3650:
         raise ValueError("Unsupported approval validity provision or day count")
@@ -153,7 +189,8 @@ def _matches(block, rule, verb):
     prefix = statement[cursor:left].strip("、，, \t　\n\r")
     phrase = pdf_layout_fold(prefix + target_text.removesuffix(verb))
     match = _PARTICIPANTS.fullmatch(phrase)
-    return match is not None and "承認" not in (match["object"] or "")
+    return (match is not None and "承認" not in (match["object"] or "")
+            and (not match["subject"] or _ACTOR.fullmatch(match["subject"]) is not None))
 
 
 def inspect_action(rule, value):
@@ -173,12 +210,23 @@ def inspect_action(rule, value):
     if (not numbered_pdf(record) or "condition_review" in rule or rule.get("scope")
             or (rule["qualifiers"] and "condition_logic" not in rule)):
         return {**held, "reason": "unverified_scope"}
-    block = next(b for b in passages(record, source["table"]) if b.id == target["passage"])
+    blocks = passages(record, source["table"])
+    block = next(b for b in blocks if b.id == target["passage"])
+    try:
+        _article_body(block, blocks)
+    except ValueError:
+        return {**held, "reason": "unverified_scope"}
     verb, effective = _FORMS[kind]
     if not _matches(block, rule, verb):
         return {**held, "reason": "source_mismatch"}
     return {"status": "verified", "kind": kind, "value": effective, "passage": block.id,
             "source_span": target["source_span"]}
+
+
+def _overlaps_approval(quote, records):
+    record = next(r["record"] for r in records if r["node_id"] == quote["node_id"])
+    return any(match.start() < quote["end"] and quote["start"] < match.end()
+               for match in _APPROVAL_WORD.finditer(record["text"]))
 
 
 def resolve_actions(bindings, links, rules, inspections):
@@ -198,7 +246,7 @@ def resolve_actions(bindings, links, rules, inspections):
                 role = _approval_condition(node["quote"], records, timed=timed)
                 # Never let a cropped or unsupported approval guard become
                 # an independent, caller-writable input alongside a valid one.
-                if timed and role is None and "承認済" in "".join(node["quote"]["exact"].split()):
+                if timed and role is None and _overlaps_approval(node["quote"], records):
                     raise ValueError("Unsupported approval guard in a timed policy")
                 guard_roles.setdefault(item["facts"][node["id"]], set()).add(role)
         if "action_fact" not in item:

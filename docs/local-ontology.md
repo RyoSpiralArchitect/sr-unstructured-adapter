@@ -520,7 +520,11 @@ Inspect `grounded_rule.proposed_action`, `grounded_rule.action.status`, and
 the exact target `source_span`. A null proposal produces no action. Verification
 is limited to direct Japanese forms in one PDF passage or supported OCR
 reading, with simple participants, a clear ending and covered conditions.
-It checks the whole passage, including text outside the proposed target.
+It checks the entire numbered article in the source record, including
+draft headings, nested exceptions and duplicate article numbers. Decimal,
+full-width and common kanji numbers are compared by value. A topic ending
+in は or が must identify a supported role or actor ID. Unrecognized
+circumstances such as 緊急時は must stay under review.
 Ambiguous forms, unsupported scopes, drafts, modal mismatches and missing
 guard formulas can leave a proposal `withheld`. A verified step models
 the rule when traversed. It cannot establish an actual event or obligation.
