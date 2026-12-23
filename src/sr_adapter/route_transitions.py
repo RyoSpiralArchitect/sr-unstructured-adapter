@@ -57,7 +57,7 @@ def _advance(overrides, stopped, state, effects):
     return overrides | effects, False
 
 
-def _expand(graph, scope, bindings, rules, initial):
+def _expand(graph, scope, bindings, rules, initial, *, optimistic, remaining_states, remaining_arcs):
     """Intern equal (vertex, overrides) pairs in BFS order, keeping distinct incoming constraints."""
     outgoing, reverse = defaultdict(list), defaultdict(list)
     for edge in graph["edges"]:
@@ -65,6 +65,8 @@ def _expand(graph, scope, bindings, rules, initial):
         reverse[edge["target_id"]].append(edge["source_id"])
     target = scope["target_id"]
     remaining = _distances(reverse, target)
+    if remaining_states < 1:
+        return None
     states = {(scope["source_id"], (), False): "start"}
     queue = deque([(scope["source_id"], {}, False, "start", 0)])
     arcs, originals, pending = [], {}, []
@@ -77,7 +79,7 @@ def _expand(graph, scope, bindings, rules, initial):
                 continue
             # Charge blocked visits too: a large fan-out must not bypass the bound.
             examined += 1
-            if examined > MAX_ARCS:
+            if examined > remaining_arcs:
                 return None
             binding = bindings.get(edge["id"], {})
             visit = _visit(edge, binding, rules, initial, overrides)
@@ -86,10 +88,14 @@ def _expand(graph, scope, bindings, rules, initial):
             # The terminal has no outgoing edges, even if target == source.
             dest = "end"
             if end != target:
-                updated, frozen = _advance(overrides, stopped, visit["state"], binding.get("effects", {}))
+                # The second pass tests only whether an opaque detour can
+                # defeat a contradiction. Its arc stays unavailable, so this
+                # hypothetical write can never turn into a confirmed route.
+                state = "open" if optimistic and visit["state"] == "unavailable" else visit["state"]
+                updated, frozen = _advance(overrides, stopped, state, binding.get("effects", {}))
                 key = (end, tuple(sorted(updated.items())), frozen)
                 if key not in states:
-                    if len(states) >= MAX_STATES:
+                    if len(states) >= remaining_states:
                         return None
                     states[key] = str(len(states))
                     queue.append((end, updated, frozen, states[key], depth + 1))
@@ -102,7 +108,7 @@ def _expand(graph, scope, bindings, rules, initial):
             arcs.append(arc)
             originals[identity] = edge
     nodes = [{"id": i} for i in (*states.values(), "end")]
-    return {"nodes": nodes, "edges": arcs}, originals, pending
+    return {"nodes": nodes, "edges": arcs}, originals, pending, len(states), examined
 
 
 def _describe(graph, scope, edges, status, bindings, rules, initial):
@@ -134,14 +140,21 @@ def transition_route(graph, *, source_id, target_id, max_hops, policy, facts):
         return {**empty, "route_state": "not_found_within_limit"}
     bindings = {b["edge_id"]: b for b in policy["bindings"]}
     initial = {name: facts.get(name) for name in policy["fact_names"]}
-    expanded = _expand(graph, scope, bindings, policy["rules"], initial)
-    if expanded is None:
-        return {**empty, "route_state": "undetermined", "consistency": {
-            "status": "limit_exceeded", "reason": "state_expansion",
-            "max_states": MAX_STATES, "max_arcs": MAX_ARCS}}
-    product, originals, pending = expanded
-    walk = guarded_diagram_route(product, source_id="start", target_id="end", max_hops=max_hops)
-    walk = refine_route(product, walk, policy={"bindings": pending, "rules": policy["rules"]}, facts=initial)
+    remaining_states, remaining_arcs = MAX_STATES, MAX_ARCS
+    for optimistic in (False, True):
+        expanded = _expand(graph, scope, bindings, policy["rules"], initial, optimistic=optimistic,
+                           remaining_states=remaining_states, remaining_arcs=remaining_arcs)
+        if expanded is None:
+            return {**empty, "route_state": "undetermined", "consistency": {
+                "status": "limit_exceeded", "reason": "state_expansion",
+                "max_states": MAX_STATES, "max_arcs": MAX_ARCS}}
+        product, originals, pending, states, examined = expanded
+        walk = guarded_diagram_route(product, source_id="start", target_id="end", max_hops=max_hops)
+        walk = refine_route(product, walk, policy={"bindings": pending, "rules": policy["rules"]}, facts=initial)
+        if walk["route_state"] != "contradictory" or not any(e["state"] == "unavailable" for e in product["edges"]):
+            break
+        remaining_states -= states
+        remaining_arcs -= examined
     selected = walk["route"] or walk["witness"]
     if selected is None:
         # The structural walk exists but every candidate hits a known block.

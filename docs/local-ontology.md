@@ -448,6 +448,10 @@ With a known false initial approval it is `blocked`.
   A witness is hypothetical throughout. It can show a projected change
   after a pending check, with `applied: false`. A blocked or unavailable
   guard freezes all subsequent updates on that diagnostic walk.
+  Before declaring a contradiction, the search also checks whether
+  allowing those unavailable steps and their declared effects could make
+  a detour feasible. This check shares the expansion budget, can withhold
+  a contradiction, and never writes to the diagnostic trace.
   A completion fills initial unknowns only.
 - The search keeps separate visits to a node with different assignments.
   A return to the start still requires a real arrow. Beyond 1,024 search

@@ -310,4 +310,5 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
     return {**policy, **walk, "header": graph["header"], "source": graph["source"],
             "facts": {name: facts.get(name) for name in policy["fact_names"]}, "edges": edges,
             "review_required": limited or bool(policy["issues"] or missing_claim) or walk["route_state"] == "unavailable"
-            or any(e["state"] == "unavailable" for e in edges)}
+            or any(e["state"] == "unavailable" for e in edges)
+            or any(step["state"] == "unavailable" for step in walk.get("trace", ()))}
