@@ -168,13 +168,10 @@ def _mermaid_forms(lines, forms):
             if text.startswith("%%{") and not text.endswith("}%%"):
                 return  # A multiline configuration directive can contain apparent edges.
             continue
+        if _could_continue(text):
+            return
         statement = _statement(text)
         if statement is None:
-            # An unsupported multiline label, description or directive could
-            # contain arrow-looking lines. Leave this fence entirely as source.
-            if (text.count('"') % 2 or any(text.count(left) != text.count(right)
-                                            for left, right in (("[", "]"), ("{", "}"), ("(", ")")))):
-                return
             uncertain.update(_uncertain_labels(text))
             continue
         nodes, labels = statement
@@ -289,13 +286,41 @@ _CONTROL_WORDS = frozenset("""
 
 
 def _could_continue(text):
-    if (text.count('"') % 2 or text.count("|") % 2 or text.count("`") % 2
-            or any(text.count(left) != text.count(right)
-                   for left, right in (("[", "]"), ("{", "}"), ("(", ")")))):
+    """Check delimiters before accepting even an apparently complete arrow."""
+    closers = {"[": "]", "{": "}", "(": ")"}
+    stack, outside = [], []
+    quote = None
+    for char in text:
+        if quote:
+            if char == quote:
+                quote = None
+        elif char in '"`':
+            quote = char
+            outside.append(" ")
+        elif stack and char == stack[-1]:
+            stack.pop()
+        elif stack and stack[-1] == "|":
+            continue
+        elif char in closers or (char == "|" and not stack):
+            stack.append(closers.get(char, "|"))
+            outside.append(" ")
+        elif char in "])}":
+            return True
+        elif not stack:
+            outside.append(char)
+    if quote or stack:
         return True
-    # Edge text can also start without quotes, e.g. "A -- label ... --> B".
-    markers = re.findall(r"[-.=]{2,}>?", text)
-    return bool(markers) and markers[-1] in {"--", "==", "-."}
+
+    # Only an actual end marker can close unquoted edge text. Punctuation
+    # such as the ellipsis in "A -- wait..." does not finish the label.
+    ends = {"--": "-->", "==": "==>", "-.": ".->"}
+    pending = None
+    for marker in re.findall(r"-\.+->?|-{2,}>?|={2,}>?|-\.|\.->", "".join(outside)):
+        if pending is None:
+            pending = ends.get(marker)
+        elif marker == pending:
+            pending = None
+    return pending is not None
 
 
 def _diagram_rows(lines, graph):
@@ -318,12 +343,10 @@ def _diagram_rows(lines, graph):
             if text.startswith("%%{") and not text.endswith("}%%"):
                 return {"code": "unsupported_multiline", "anchor": anchor}
             continue
+        if _could_continue(text):
+            return {"code": "unsupported_multiline", "anchor": anchor}
         statement = _statement(text)
         if statement is None or any(name in _CONTROL_WORDS for name, _ in statement[0]):
-            # An apparent arrow on the next line can be inside a label or
-            # description. Withhold the entire diagram, including any prefix.
-            if _could_continue(text):
-                return {"code": "unsupported_multiline", "anchor": anchor}
             uncertain.update(_uncertain_labels(text))
             append("issues", {"code": "unsupported_statement", "anchor": anchor})
             continue
