@@ -29,7 +29,10 @@ def _distances(adjacent, start):
 def _candidates(graph, source_id, target_id, max_hops):
     # Disconnected branches and detours beyond the bound should cost no variables.
     forward, reverse = defaultdict(list), defaultdict(list)
-    edges = [e for e in graph["edges"] if e["state"] != "blocked"]
+    # A walk stops on its first arrival. When source == target, its first
+    # departure is still necessary to find a nonempty cycle.
+    edges = [e for e in graph["edges"] if e["state"] != "blocked"
+             and (source_id == target_id or e["source_id"] != target_id)]
     for edge in edges:
         a, b = edge["source_id"], edge["target_id"]
         forward[a].append(b)
@@ -119,6 +122,9 @@ def _search(graph, edges, masks, universe, scope):
                 layers.clear()
         if feasible == universe:
             break
+        # For source == target, a suffix beginning at the target already
+        # returned once. Do not extend that cycle past its first arrival.
+        current.pop(scope["target_id"], None)
         prior = current
     return feasible, selected
 

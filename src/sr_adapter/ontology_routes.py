@@ -200,6 +200,11 @@ def _permission_warnings(value):
         target, *rule["subjects"], *rule["details"], *rule["qualifiers"], *rule.get("scope", [])
     )}
     warnings = set()
+    if _CONTRARY.search(pdf_layout_fold(target["exact"])):
+        warnings.add("contrary_wording")
+    if any(q["passage"] == target["passage"] and q["kind"] in ("condition", "exception")
+           and q["start"] < target["end"] and target["start"] < q["end"] for q in rule["qualifiers"]):
+        warnings.add("overlapping_target")
     for passage in passages(source["record"], source["table"]):
         if passage.id not in selected:
             continue
@@ -379,8 +384,11 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
     else:
         walk = guarded_diagram_route(evaluated, **scope)
         walk = refine_route(evaluated, walk, policy=policy, facts=facts)
+    selected = walk["route"] or walk["witness"]
+    missing_claim = selected and any("claim_id" not in edge for edge in selected["edges"])
     limited = walk.get("consistency", {}).get("status") == "limit_exceeded"
     return {**policy, **walk, "header": graph["header"], "source": graph["source"],
             "facts": {name: facts.get(name) for name in policy["fact_names"]}, "edges": edges,
-            "review_required": limited or bool(policy["issues"]) or walk["route_state"] == "unavailable"
-            or any(e["state"] == "unavailable" for e in edges)}
+            "review_required": limited or bool(policy["issues"] or missing_claim) or walk["route_state"] == "unavailable"
+            or any(e["state"] == "unavailable" for e in edges)
+            or any(step["state"] == "unavailable" for step in walk.get("trace", ()))}

@@ -448,6 +448,10 @@ With a known false initial approval it is `blocked`.
   A witness is hypothetical throughout. It can show a projected change
   after a pending check, with `applied: false`. A blocked or unavailable
   guard freezes all subsequent updates on that diagnostic walk.
+  Before declaring a contradiction, the search also checks whether
+  allowing those unavailable steps and their declared effects could make
+  a detour feasible. This check shares the expansion budget, can withhold
+  a contradiction, and never writes to the diagnostic trace.
   A completion fills initial unknowns only.
 - The search keeps separate visits to a node with different assignments.
   A return to the start still requires a real arrow. Beyond 1,024 search
@@ -655,6 +659,14 @@ The host supplies 1–12 named scenarios (up to 64 KiB) via `--scenarios` or
 `route_scenarios=` with `include_graphs=True` in Python. Each name maps to
 `collection`, `policy_id`, `source_id`, `target_id`, `facts` and optional
 `max_hops`. The model can select only a configured name and collection.
+Preview and execution each verify the configured scenarios against their own
+pinned SQLite view. An unknown policy, endpoint or input returns
+`scenario_unavailable` before any model call. The host reuses the checked
+results within one session. The model still spends one action per requested
+scenario, and only requested results enter its context.
+The tool returns the pinned `graph` and an edge-local `fact_aliases` mapping.
+A historical diagram without arrow claims retains its written topology.
+A selected arrow marked `no_citable_claim` requires review.
 The tool's zero-based `edge_indices` select entries in `edges`. The
 `arrow_inspect_index` and `rule_inspect_index` select actions in `inspect`
 even when a local claim ID occurs in multiple documents. `fact_aliases`
