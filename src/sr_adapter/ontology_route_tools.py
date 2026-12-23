@@ -56,6 +56,7 @@ def route_navigation(database, scenario, spec, *, connect):
     scope = {key: result["graph"][key] for key in ("collection", "name", "snapshot_id")}
     # Each index points into inspect[], including for repeated local IDs across rulebooks.
     references = [rule["reference"] for rule in result["rules"]]
+    aliases = {b["edge_id"]: b["facts"] for b in result["bindings"] if "facts" in b}
     edges = []
     positions = {}
     for edge in result["edges"]:
@@ -65,10 +66,13 @@ def route_navigation(database, scenario, spec, *, connect):
         if "claim_id" in edge:
             row["arrow_inspect_index"] = len(references)
             references.append({**scope, "kind": "claim", "id": edge["claim_id"]})
+        else:
+            row["arrow_evidence"] = "no_citable_claim"
         if "rule_index" in edge:
             row["rule_inspect_index"] = edge["rule_index"]
             row["warnings"] = result["rules"][edge["rule_index"]]["warnings"]
             row["evaluation"] = edge["evaluation"]
+            row["fact_aliases"] = aliases[edge["id"]]
         edges.append(row)
     historical = (scope["snapshot_id"] != result["active_snapshot_id"] or any(
         rule["reference"]["snapshot_id"] != rule["active_snapshot_id"] for rule in result["rules"]
@@ -84,6 +88,7 @@ def route_navigation(database, scenario, spec, *, connect):
         **{key: result[key] for key in ("status", "collection", "policy_id", "source_id", "target_id",
                                          "max_hops", "facts", "route_state", "review_required")},
         **paths, "scenario": scenario, "historical": historical, "edges": edges,
+        "graph": result["graph"],
         "issue_lines": [issue["anchor"]["line"] for issue in result["issues"]],
         "route_guidance": result["guidance"], "evidence_included": False, "references": references,
         "inspect": [{"name": "inspect_ontology", "arguments": ref} for ref in references],

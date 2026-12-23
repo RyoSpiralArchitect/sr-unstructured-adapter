@@ -78,11 +78,11 @@ def make_rules(tmp_path, db, *, name="rules.pdf", collection="default", expected
     return receipt, references, facts
 
 
-def make_review_rule(tmp_path, db, outcome, *, condition="承認済み"):
+def make_review_rule(tmp_path, db, outcome, *, condition="承認済み", target=None):
     """A proposed permission quotes the first action, ignoring polarity and later restrictions."""
     path = tmp_path / "candidate.pdf"
     _write_pdf(path, ["第１条 " + condition + "の場合に限り、" + outcome])
-    target = outcome.split("。", 1)[0]
+    target = target or outcome.split("。", 1)[0]
     proposed = rule(quote("b1", target), stated("condition", "b1", condition + "の場合に限り"))
     proposed.update(summary="撮影を許可する", logic=[guard(0, condition)])
     receipt = ingest_ontology_source(

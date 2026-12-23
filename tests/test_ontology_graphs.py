@@ -171,6 +171,17 @@ def test_proposal_without_diagram_claims_still_archives_the_written_graph(tmp_pa
     route = find_ontology_route(db, **ref, source_id="B", target_id="C")
     assert route["storage"] == "sqlite" and route["edges"][0]["label"] == "reports"
     assert not any(item.get("claim_id") for item in route["nodes"] + route["edges"])
+    from sr_adapter.ontology_routes import bind_ontology_graph
+    from sr_adapter.ontology_tools import OntologyTools
+
+    policy = bind_ontology_graph(db, **ref, bindings=[{"edge_id": route["edges"][0]["id"], "unconditional": True}])
+    scenarios = {"legacy": {"collection": "default", "policy_id": policy["policy_id"],
+                            "source_id": "B", "target_id": "C", "facts": {}}}
+    tools = OntologyTools(db, ("default",), include_graphs=True, route_scenarios=scenarios)
+    result = tools.call("evaluate_ontology_route", {"collection": "default", "scenario": "legacy"})
+    assert result["route_state"] == "reachable" and result["review_required"]
+    assert result["graph"] == ref and result["inspect"] == []
+    assert result["edges"][0]["arrow_evidence"] == "no_citable_claim"
     with pytest.raises(ValueError):  # A appears only in the Markdown table.
         find_ontology_route(db, **ref, source_id="A", target_id="C")
     local = ingest_ontology_graphs(document, db, name="local")

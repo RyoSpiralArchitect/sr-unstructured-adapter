@@ -331,6 +331,14 @@ The host supplies 1–12 named scenarios (up to 64 KiB) via `--scenarios` or
 `route_scenarios=` with `include_graphs=True` in Python. Each name maps to
 `collection`, `policy_id`, `source_id`, `target_id`, `facts` and optional
 `max_hops`. The model can select only a configured name and collection.
+Preview and execution each verify the configured scenarios against their own
+pinned SQLite view. An unknown policy, endpoint or input returns
+`scenario_unavailable` before any model call. The host reuses the checked
+results within one session. The model still spends one action per requested
+scenario, and only requested results enter its context.
+The tool returns the pinned `graph` and an edge-local `fact_aliases` mapping.
+A historical diagram without arrow claims retains its written topology.
+A selected arrow marked `no_citable_claim` requires review.
 The tool's zero-based `edge_indices` select entries in `edges`. The
 `arrow_inspect_index` and `rule_inspect_index` select actions in `inspect`
 even when a local claim ID occurs in multiple documents. Only inspecting
