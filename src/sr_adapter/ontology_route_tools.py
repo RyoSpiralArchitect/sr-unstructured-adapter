@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 
-from .approval_authority import consumer_specs, scope_key, validate_signer
+from .approval_authority import consumer_specs, guard_predecessors, scope_key, validate_signer
 from .approval_time import instant
 from .local_ontology import _name, _snapshot
 from .ontology_routes import evaluate_ontology_route
@@ -86,8 +86,9 @@ def _support_indices(paths, edges):
                 indices[row[key]] = None
 
     def decision(event):
-        arrow(edges[event["edge_index"]])
-        authority(event["authority_at_event"])
+        for item in (event, *event.get("guard_support", ())):
+            arrow(edges[item["edge_index"]])
+            authority(item["authority_at_event"])
 
     for step in paths.get("trace", ()):
         arrow(edges[step["edge_index"]])
@@ -100,6 +101,8 @@ def _support_indices(paths, edges):
     history = paths["approval_history"]
     if "decision_index" in history:
         decision(history["events"][history["decision_index"]])
+        for prior in guard_predecessors(history["events"], history["decision_index"]):
+            decision(prior)
     indices[paths["validity"]["rule_inspect_index"]] = None
     return list(indices)
 
@@ -116,6 +119,14 @@ def _scoped_navigation(result, paths, positions, references):
                           {"kind": "claim", "id": source["claim_id"]})
         return {"line": source["line"], "arrow_inspect_index": index}
 
+    def decision(event):
+        item = dict(event)
+        item["edge_index"] = positions[item.pop("edge_id")]
+        item["rule_inspect_index"] = item.pop("rule_index")
+        if "guard_support" in item:
+            item["guard_support"] = [decision(e) for e in item["guard_support"]]
+        return item
+
     grants = {}
     for key, grant in authority["grants"].items():
         grants[key] = {**grant, "source": pointer(grant["source"])}
@@ -130,10 +141,7 @@ def _scoped_navigation(result, paths, positions, references):
     related = []
     for row in result["related_approvals"]:
         if "decision" in row:
-            event = dict(row["decision"])
-            event["edge_index"] = positions[event.pop("edge_id")]
-            event["rule_inspect_index"] = event.pop("rule_index")
-            row = {**row, "decision": event}
+            row = {**row, "decision": decision(row["decision"])}
         related.append(row)
     paths["related_approvals"] = related
     return graph["snapshot_id"] != authority["active_snapshot_id"]

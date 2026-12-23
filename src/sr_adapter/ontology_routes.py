@@ -11,7 +11,9 @@ from pathlib import Path
 import re
 import sqlite3
 
-from .approval_actions import action_constraints, approval_requirement, approval_validity, resolve_actions
+from .approval_actions import (
+    action_constraints, approval_requirement, approval_validity, delegated_provision, resolve_actions,
+)
 from .approval_authority import (
     compile_authority, history_matches, project_authority, scope_key, validate_authority, validate_consumer,
     validate_requirement, validate_signer,
@@ -291,6 +293,8 @@ def _read_policy(connection, database, collection, policy_id):
         value = rules[index]["value"]
         scoped = declaration["profile"] == _SCOPED_ACTIONS
         action = value["grounded_rule"].get("action", {})
+        if not action.get("requires_authority") and delegated_provision(value):
+            raise ValueError("A delegated approval provision requires a verified scoped action")
         if action.get("requires_authority") and not scoped:
             raise ValueError("Delegated source actions require a scoped authority policy")
         if scoped and action and "action_fact" not in item:

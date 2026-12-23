@@ -220,14 +220,29 @@ def check_signer(grants, scope, signer, action, at):
     return {**check, "allowed": True, "reason": "authority_active"}
 
 
+def guard_predecessors(events, index):
+    """Follow only the same-scope decisions whose state an event guard actually read."""
+    while index > 0 and events[index]["guard_at_event"]["derived"]:
+        index -= 1
+        while events[index]["action_kind"] == "permission":
+            if index == 0:
+                return
+            index -= 1
+        yield events[index]
+
+
 def _related(scope, history):
     """An effective decision or a reason for absence, never an unrelated history."""
     result = {"scope": scope, "status": history.get("status", "empty"),
               "origin": history.get("origin"), "expires_at": history.get("expires_at")}
     if "decision_index" in history:
         event = history["events"][history["decision_index"]]
-        result["decision"] = {k: event[k] for k in ("at", "signer", "action_kind", "rule_index", "edge_id",
-                                                  "authority_at_event", "guard_at_event")}
+        fields = ("at", "signer", "action_kind", "rule_index", "edge_id", "authority_at_event", "guard_at_event")
+        result["decision"] = {k: event[k] for k in fields}
+        prior = [{k: item[k] for k in fields}
+                 for item in guard_predecessors(history["events"], history["decision_index"])]
+        if prior:
+            result["decision"]["guard_support"] = prior
         result["authority_at_query"] = history["authority_at_query"]
     return result
 
@@ -318,6 +333,8 @@ def project_authority(policy, histories, signer):
     for row in policy["related_approvals"]:
         if "decision" in row:
             used.update(row["authority_at_query"]["chain"])
+            for event in row["decision"].get("guard_support", ()):
+                used.update(event["authority_at_event"]["chain"])
     graph["grants"] = _visible_grants(grants, used, at)
     return checks, post
 

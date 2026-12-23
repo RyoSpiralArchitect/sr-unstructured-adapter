@@ -832,7 +832,10 @@ a configured name and collection. In `scoped_approval` mode, follow
 `support_inspect_indices` to inspect the relevant decisions, ledger arrows
 and rules. `authorization_origin` distinguishes a host declaration from
 a source rule with its own `requirement_rule_inspect_index`. Review the
-inspection budget when comparing several paths.
+inspection budget when comparing several paths. An event guard that reads
+history-derived facts also links the preceding decision in the same scope,
+skipping permissions. This includes the prior actor's authority chain when
+a different signer cancels the decision.
 
 Preview and execution each verify the configured scenarios against their own
 pinned SQLite view. An unknown policy, endpoint or input returns

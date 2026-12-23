@@ -262,6 +262,15 @@ def _matches(block, rule, verb, *, delegated=False):
             and (not match["subject"] or _ACTOR.fullmatch(match["subject"]) is not None))
 
 
+def delegated_provision(value):
+    """A missing or misclassified action must not bypass an explicit proxy clause."""
+    target = value["grounded_rule"]["target"]
+    source = next(r for r in value["source_records"] if r["node_id"] == target["source_span"]["node_id"])
+    block = next(b for b in passages(source["record"], source["table"]) if b.id == target["passage"])
+    text = "".join(block.text.split())
+    return "承認" in text and any(phrase in text for phrase in ("に代わり", "に代わって", "を代理し"))
+
+
 def inspect_action(rule, value):
     """Return a verified effect or an explicit hold with the original candidate."""
     kind = rule["proposed_action"]
@@ -358,7 +367,9 @@ def action_constraints(inspection):
     rule = value["grounded_rule"]
     target = rule["target"]
     source = next(r for r in value["source_records"] if r["node_id"] == target["source_span"]["node_id"])
-    block = next(b for b in passages(source["record"], source["table"]) if b.id == target["passage"])
+    blocks = passages(source["record"], source["table"])
+    block = next(b for b in blocks if b.id == target["passage"])
+    _article_body(block, blocks)
     start = max((q["end"] for q in rule["qualifiers"] if q["kind"] == "condition"), default=_body_start(block))
     raw = block.text[start:target["end"]]
     clause = raw.lstrip("、，, \t　\n\r")
