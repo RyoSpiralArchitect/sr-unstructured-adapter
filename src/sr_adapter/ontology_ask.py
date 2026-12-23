@@ -17,6 +17,7 @@ from .ontology_question import (
     answer_ontology_question,
     question_response,
 )
+from .ontology_proof_labels import expand_labels, provider_labels
 from .ontology_route_tools import validate_route_scenarios
 from .semantic_proposal_runtime import RESPONSES_URL
 from .tables import canonical_json
@@ -51,6 +52,7 @@ def _provider_usage(raw):
 
 def _call_openai(request, client, secret, root, calls):
     prefix = root / f"wire-{len(calls):02d}"
+    labels = provider_labels(request)
     wire = {
         "model": MODEL,
         "store": False,
@@ -131,7 +133,7 @@ def _call_openai(request, client, secret, root, calls):
         if raw.get("status") == "incomplete":
             event["reason"] = "provider_incomplete"
             raise ValueError("Provider response is incomplete")
-        return question_response(raw)
+        return expand_labels(question_response(raw), labels, event)
     except httpx.RequestError:
         event["reason"] = "provider_connection_failed"
         raise
@@ -254,6 +256,10 @@ def ask_ontology(
             (root / "inspections.json").read_bytes()
         ).hexdigest(),
     )
+    if calls and calls[-1].get("unlinked_inline_labels") and "answer" in receipt:
+        receipt.update(status="needs_review", evidence_status="unlinked")
+        receipt["citation_issues"].extend({"code": "unlinked_inline_label", "citation": label}
+                                           for label in calls[-1]["unlinked_inline_labels"])
     if calls and calls[-1].get("reason"):
         receipt["reason"] = calls[-1]["reason"]
         if calls[-1].get("request_id"):

@@ -5,6 +5,7 @@ from copy import deepcopy
 from .approval_authority import consumer_specs, scope_key, validate_signer
 from .approval_time import instant
 from .local_ontology import _name, _snapshot
+from .ontology_proof import validate_proof
 from .ontology_routes import evaluate_ontology_route
 from .tables import canonical_json
 
@@ -36,7 +37,7 @@ def validate_route_scenarios(scenarios, *, collections, include_graphs):
     scoped = timed | {"approval_scope"}
     for name, spec in scenarios.items():
         _name(name)
-        if (type(spec) is not dict or set(spec) - {"max_hops"} not in (required, timed, scoped, scoped | {"signer"})
+        if (type(spec) is not dict or set(spec) - {"max_hops", "proof"} not in (required, timed, scoped, scoped | {"signer"})
                 or spec["collection"] not in collections):
             raise ValueError("Specify a route in an allowed collection")
         _snapshot(spec["policy_id"])
@@ -45,6 +46,10 @@ def validate_route_scenarios(scenarios, *, collections, include_graphs):
             instant(spec["as_of"])
         if "approval_scope" in spec:
             scope_key(spec["approval_scope"])
+        if "proof" in spec:
+            if "approval_scope" not in spec:
+                raise ValueError("Proofs require a scoped approval scenario")
+            validate_proof(spec["proof"])
         if "signer" in spec:
             validate_signer(spec["signer"])
         _name(spec["source_id"])
@@ -158,6 +163,8 @@ def _scoped_navigation(result, paths, positions, references):
 def route_navigation(database, scenario, spec, *, connect):
     """Keep the selected parallel arrows identifiable and leave quotations behind inspection."""
     result = evaluate_ontology_route(database, **spec, _connect=connect)
+    if "proof" in spec:
+        return {**result, "scenario": scenario}
     scope = {key: result["graph"][key] for key in ("collection", "name", "snapshot_id")}
     # Each index points into inspect[], including for repeated local IDs across rulebooks.
     references = [rule["reference"] for rule in result["rules"]]

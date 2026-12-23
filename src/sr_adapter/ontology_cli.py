@@ -64,6 +64,9 @@ def add_parser(commands):
                 command.add_argument("--compare-revocation", action="store_true",
                                      help="Compare without the approval cancellation at --as-of for --depends-on-grant-id")
         if action == "guarded-route":
+            command.add_argument("--proof", action="store_true", help="Assemble a scoped approval proof in SQLite")
+            command.add_argument("--compare-revocation-of", metavar="GRANT_ID",
+                                 help="Include the same route without one approval cancellation at --as-of (implies --proof)")
             command.add_argument("--facts", type=Path, required=True,
                                  help="JSON map of policy fact names to true, false or null, up to 64 KiB (use - for stdin)")
         if action == "neighbors":
@@ -237,10 +240,13 @@ def handle(args):
         from .ontology_routes import evaluate_ontology_route
         approval = {"principal_id": args.principal_id, "object_id": args.object_id, "operation_id": args.operation_id}
         signer = {"actor_id": args.actor_id, "grant_id": args.grant_id}
+        proof = {} if args.proof else None
+        if args.compare_revocation_of is not None:
+            proof = {"compare_revocation_of": args.compare_revocation_of}
         return evaluate_ontology_route(args.database, collection=args.collection, policy_id=args.policy_id,
                                        source_id=args.source_id, target_id=args.target_id, max_hops=args.max_hops,
                                        facts=_read_json(args.facts, dict), history_id=args.history_id,
-                                       as_of=args.as_of,
+                                       as_of=args.as_of, proof=proof,
                                        approval_scope=approval if any(v is not None for v in approval.values()) else None,
                                        signer=signer if any(v is not None for v in signer.values()) else None)
     if command in _GRAPH_COMMANDS:

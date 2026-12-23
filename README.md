@@ -58,6 +58,12 @@ cancellation with the same instant without it, including unaffected
 alternatives, expired approvals and a rebuilt chain. Try
 `python scripts/demo_grant_approvals.py --out grants` offline.
 
+[SQLite route proofs](docs/local-ontology.md#sqlite-route-proofs) assemble a
+selected decision's dependencies and let the model open individual original
+lines and rules. Run `python scripts/demo_route_proofs.py --out proof-demo`
+for eight levels of approval and three cases where identical loss counts
+give different issuance outcomes.
+
 The [cross-format probe](docs/cross-format-ontology-2026-11-03.md) covers conflicting
 synthetic PDF/DOCX/image sources, source-local unknown roles and lossless context
 packing. Raw ingestion defaults to source-agnostic proposal v5 with `gpt-6-luna`.

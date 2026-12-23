@@ -60,6 +60,7 @@ include examples/approval-dependencies.md
 include examples/approval-independence.md
 include examples/approval-grant-chain.md
 include scripts/demo_grant_approvals.py
+include scripts/demo_route_proofs.py
 include scripts/demo_approval_authority.py
 include scripts/demo_guarded_routes.py
 include docs/local-ontology.md

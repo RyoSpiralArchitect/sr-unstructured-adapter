@@ -927,6 +927,123 @@ The ceiling remains 24 total tool calls including discovery, and at most
 12 target documents. The model can only select a named scenario. It
 cannot supply a new grant, change the budget or run the impact query.
 
+#### SQLite route proofs
+
+`proof` is opt-in for scoped policies (v5 and v6). Omit it to keep the
+original route result. A proof describes decisions in a host simulation.
+A signed historical event, an effective approval now and permission for a
+new act are separate questions. The proof is a reproducible derivation
+from the pinned inputs. It does not authenticate those inputs.
+
+**Run the eight-level example offline** with the `ontology` and `evaluation`
+extras. The script generates a synthetic PDF, three grant diagrams, a workflow,
+four simulated histories and a database. It uses fixed rule candidates and
+a scripted question callback. No provider or external document is required.
+
+```sh
+python scripts/demo_route_proofs.py --out proof-demo
+sr-adapt knowledge ontology show-answer proof-demo/offline --citation 1
+sr-adapt knowledge ontology ask --database proof-demo/routes.sqlite \
+  --graphs --scenarios proof-demo/eight.json --max-inspections 23 \
+  --target 0-chain.md --target approval-dependencies.md --target validity.pdf \
+  'In eight, whose approval was cancelled, for what? Trace all eight conditions and compare issuance without this cancellation.'
+```
+
+The last command previews the targets. Add `--execute` only to send a question
+and retrieved evidence to the provider. The budget covers **24 tool calls**
+per answer, including discovery, repeated opens and errors. At most eight
+actions fit a turn. The scripted example needs one evaluation and 17 reads.
+It opens all eight conditional clauses, two signer endpoints, three workflow
+arrows and four articles. The other 62 references remain uninspected.
+A model may choose differently.
+
+```python
+from pathlib import Path
+import json
+from sr_adapter.ontology_routes import evaluate_ontology_route
+
+root = Path("proof-demo")
+scenarios = json.loads((root / "scenarios.json").read_bytes())
+case = scenarios["eight"]
+proof = evaluate_ontology_route(root / "routes.sqlite", **case)
+print(proof["impact"]["cancellation"])
+print(proof["route_state"], proof["impact"]["without_revocation"]["route_state"])
+print(proof["gates"]["g7r0"], proof["sources"]["grant:g7r0"])
+```
+
+Set `"proof": {}` in a named scenario or use `guarded-route --proof`
+for the selected decision, route and relevant prerequisites. In v6 only,
+`"proof": {"compare_revocation_of": "g7r0"}` or
+`--compare-revocation-of g7r0` additionally authorizes disclosure of the
+specified grant's downstream dependencies, including unused grants and
+decisions outside the selected application. The model cannot introduce
+a new grant ID or change the time. The host must choose an exact instant
+with a unique, matching approval cancellation.
+
+The reader verifies the policy, source snapshots and full history. It
+evaluates the visible prefix and, for a comparison, independently replays
+the same prefix with just that cancellation removed. Both walks use the
+same external facts, scope, signer and hop bound. Each derives its own
+approval facts, checks and trace. A recursive SQLite query follows parent
+grants and signers of prerequisite decisions and changes. It deduplicates
+shared dependencies on the same read transaction, without a schema change
+or a stored alternative history.
+
+| Scenario | Dependent grants | Newly lost grants | Newly lost decisions | Without cancellation | Observed |
+|---|---:|---:|---:|---|---|
+| `eight` | 64 | 64 | 8 | Reachable | Blocked |
+| `alpha` | 32 | 32 | 4 | Reachable | Blocked |
+| `beta` | 64 | 32 | 4 | Reachable | Reachable |
+| `gamma` | 64 | 32 | 4 | Blocked | Blocked |
+
+In `eight` the actor P8D7 acts for P8 to cancel the approval concerning
+`grant-g7r0`. The grant `g7r0` authorizes P7 to review a *different*
+object, `grant-g6r0`. The ledger has no direct withdrawal of `g7r0`.
+In `beta` one condition is checked only at issuance. In `gamma` J's
+earlier cancellation already blocked the lower half. The comparison
+keeps that earlier cancellation. Both outcomes illustrate why counts
+alone cannot determine the business result.
+
+**Follow the proof.** In `ontology_route_proof/1`, `approval` identifies
+the last decision for the selected scope. `trace` describes each visit.
+Only `traversable` indicates a confirmed walk. Keep `review_required`,
+`historical` and any consistency limits visible. Each grant has a parent
+link and each condition in `gates` points to scoped `events`. `impact`
+groups same-instant statuses and records one structural predecessor per
+dependent. A link may survive a cancellation. A decision may also remain
+effective when a new act would fail. The model receives a compact version
+with grant rows keyed by ID and a shared details table. `approval_links`
+supplements ordinary parent links. The full, hashed proof remains in
+`route-proofs.json` beside the answer.
+
+**Open the original selectively.** The question loop offers
+`inspect_route_evidence` only for proof-enabled scenarios. For example,
+after evaluating `eight`, send the following action.
+
+```json
+{"name":"inspect_route_evidence","arguments":{"scenario":"eight","source":"grant:g7r0"}}
+```
+
+An address must have been returned in an earlier turn of the same session.
+Grant and withdrawal codes identify separate ledger lines. Arrow and rule
+codes identify the workflow and grounded articles. `next_inspections`
+suggests unopened sources, sharing an exact reference across scenarios and
+keeping different snapshots separate. Outside a question loop, call
+`inspect_ontology` with the full `sources[code]` reference. Every selected
+claim still passes ordinary source verification. A focused read returns the
+bound line or the rule's text blocks including its conditions and exceptions.
+It does not open the surrounding document. Use ordinary discovery and
+inspection to investigate additional context or counterevidence.
+
+Proof IDs and addresses confer no citation rights. Only inspected evidence
+enters the citation catalog. In provider requests short labels are assigned
+in first-open order and translated back to full references. Exact unknown
+labels remain unresolved. If a final response puts only its citation arrays
+one level too high, the provider adapter records that normalization. It
+rejects conflicting copies. Wire files preserve the original response.
+`show-answer` verifies saved proof identities and displays cited passages
+offline. A linked citation still requires human review for semantic support.
+
 #### Asking about named scenarios
 
 ```sh
@@ -942,7 +1059,8 @@ The host supplies 1–12 named scenarios (up to 64 KiB) via `--scenarios` or
 `collection`, `policy_id`, `source_id`, `target_id`, `facts` and optional
 `max_hops`. Timed profiles add `history_id` and `as_of`. Scoped profiles also
 include `approval_scope` and an optional `signer`. The model can select only
-a configured name and collection. In `scoped_approval` mode, follow
+a configured name and collection. Add the optional [proof](#sqlite-route-proofs)
+field for scoped evidence discovery instead of the full inspection list. In `scoped_approval` mode, follow
 `support_inspect_indices` to inspect the relevant decisions, ledger arrows
 and rules. `authorization_origin` distinguishes a host declaration from
 a source rule with its own `requirement_rule_inspect_index`. Review the

@@ -48,6 +48,11 @@ The original file can be opened to check the reading against the page.
 Readable answers with incomplete citations stay available with
 `needs_review`. They return a nonzero exit code, as do failed runs.
 
+For simulated approvals, [SQLite route proofs](local-ontology.md#sqlite-route-proofs)
+let a host pin one scope and optionally one cancellation. The question loop
+can then open selected ledger lines and rules using the same tool and
+inspection budgets. Only the opened claims enter the citation catalog.
+
 ## Call the question loop from Python
 
 `answer_ontology_question` in `sr_adapter.ontology_question` accepts a trusted
