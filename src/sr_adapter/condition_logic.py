@@ -9,7 +9,7 @@ from pydantic import Field
 
 from .condition_scope import EXCLUSIVE_QUALIFIER, EXPLICIT_AND, EXPLICIT_NEGATION, EXPLICIT_OR, EXPLICIT_XOR, verify_explicit_scope
 from .relation_semantics import Name, Term, XSD, _Model, resolve_text_selector
-from .rule_passages import pdf_layout_fold, pdf_layout_offsets
+from .rule_passages import pdf_layout_fold, pdf_layout_offsets, pdf_marker_end
 
 
 LOGIC_VERSION = 12
@@ -39,7 +39,8 @@ _EXCLUSION = re.compile(
 _CLAUSE_BOUNDARY = re.compile(r"[。．.！？!?、，；;]")
 _CONDITIONAL_TARGET = re.compile(r"場合|とき|を(?:得|受け)て|条件と|前提と")
 _SINGLE_SUFFIX = re.compile(r"(?:に限(?:る|り|ります)|は対象外(?:とする)?|は適用外(?:とする)?|は除外する|を除く)[。.]?$")
-_NEGATED_LIMIT = re.compile(r"場合に限(?:りません|らない|らず|る(?:とは限(?:らない|りません)|ものでは(?:ない|ありません)))")
+_DENIED = r"(?:と(?:まで)?は(?:言え(?:ない|ません)|限(?:らない|りません))|(?:もの|わけ)では(?:ない|ありません))"
+_NEGATED_LIMIT = re.compile(rf"場合に限(?:りません|らない|らず|る{_DENIED})")
 _LIMIT_END = rf"(?!{_NEGATED_LIMIT.pattern})場合に限(?:ります|り|る)(?!ます|ません)"
 _QUOTED_REQUIREMENT = re.compile(rf"(?:条件\s*)?「\s*(?P<core>[^「」。！？]{{1,2048}}?)\s*」\s*を満たす\s*{_LIMIT_END}")
 _CASE_LIMIT = re.compile(rf"(?:の\s*|を満たす\s*|が成立する\s*)?{_LIMIT_END}")
@@ -51,7 +52,7 @@ _ADDITIONAL_EXCLUSION = re.compile(r"(?:対象に含め|適用し)(?:ない|ま�
 _BOUNDARY_EXCEPTION_END = re.compile(r"は(?:(?:対象外|適用外)(?:とする|とします|です)?|(?:対象に含め|適用し)(?:ない|ません))$")
 _EXCEPTION_INTRODUCTION = re.compile(r"\s*ただし[、，,]?\s*")
 _CHOICE_CONTINUATION = re.compile(
-    r"のみならず|だけでなく|(?:のみ|だけ)(?:と(?:まで)?は言え(?:ない|ません)|にとどまら(?:ない|ず)|に限定され(?:ない|ません))"
+    rf"のみならず|だけでなく|(?:のみ|だけ)(?:{_DENIED}|にとどまら(?:ない|ず)|に限定され(?:ない|ません))"
 )
 _UNDELIMITED_ALTERNATIVE = re.compile(r"(?:いずれ|どちら)か")
 Alias = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")]
@@ -135,6 +136,11 @@ def condition_review_arguments(arguments, *, code, reason, reading, passages, so
     return result
 
 
+def _clause_start(text, left):
+    boundary = max((m.end() for m in _CLAUSE_BOUNDARY.finditer(text, 0, left)), default=0)
+    return _SPACE.match(text, max(boundary, pdf_marker_end(text))).end()
+
+
 def extend_condition_quote(reading, passage, selector):
     """Include a written condition boundary when the full expression was cited."""
     span = resolve_text_selector(reading, selector)
@@ -144,7 +150,7 @@ def extend_condition_quote(reading, passage, selector):
         if wrapper.start() <= left <= core_left < core_right <= right <= wrapper.end():
             return passage.select_span(reading, wrapper.start(), wrapper.end())
     suffix = _CASE_LIMIT.match(passage.text, _SPACE.match(passage.text, right).end())
-    if suffix is not None:
+    if suffix is not None and _clause_start(passage.text, left) == left:
         return passage.select_span(reading, left, suffix.end())
     return selector
 
@@ -177,20 +183,35 @@ def _scoped_intervals(quote, qualifier_kind, facts, formulas, root, operators, *
             right = len(text[:right].rstrip())
             checked_syntax = True
     core = text[left:right]
-    mixed = _SCOPED_ALTERNATIVE.search(core) and _SCOPED_CONJUNCTION.search(core)
+    folded = pdf_layout_fold(core)
+    mixed = _SCOPED_ALTERNATIVE.search(folded) and _SCOPED_CONJUNCTION.search(folded)
     extended = any(not legacy.fullmatch(cue[0]) for pattern, legacy in ((EXPLICIT_AND, _CONJUNCTION), (EXPLICIT_OR, _ALTERNATIVE))
-                   for cue in pattern.finditer(core))
-    explicit = (checked_syntax or mixed or extended or EXPLICIT_NEGATION.search(core)
+                   for cue in pattern.finditer(folded))
+    explicit = (checked_syntax or mixed or extended or EXPLICIT_NEGATION.search(folded)
                 or "not" in operators or re.search(r"[()（）]", core))
-    exclusive = boundary_logic and (EXPLICIT_XOR.search(core) or EXCLUSIVE_QUALIFIER.search(core) or "xor" in operators)
-    explicit = explicit or exclusive
+    exclusive = boundary_logic and (EXPLICIT_XOR.search(folded) or EXCLUSIVE_QUALIFIER.search(folded) or "xor" in operators)
+    explicit = explicit or exclusive or (core != folded and any(p.search(folded) for p, _ in _SCOPED_CONNECTIVES))
     if not explicit:
         _verify_partition(quote, operators, facts.values())
         return None
     offset = quote["start"] + left
     spans = {id: (first - offset, last - offset) for id, (first, last) in facts.items()}
     try:
-        verified = verify_explicit_scope(core, spans, formulas, root, boundary_logic=boundary_logic)
+        if folded != core:
+            # Parse through PDF line wraps, but store all evidence in raw coordinates.
+            normalized = {}
+            for identity, (first, last) in spans.items():
+                if not 0 <= first < last <= len(core):
+                    raise ValueError("Fact is outside the condition")
+                left = len(pdf_layout_fold(core[:first + 1])) - 1
+                right = len(pdf_layout_fold(core[:last]))
+                if pdf_layout_offsets(core, left, right) != (first, last):
+                    raise ValueError("Fact crosses a layout gap")
+                normalized[identity] = left, right
+            scope = verify_explicit_scope(folded, normalized, formulas, root, boundary_logic=boundary_logic)
+            verified = {key: pdf_layout_offsets(core, *value) for key, value in scope.items()}
+        else:
+            verified = verify_explicit_scope(core, spans, formulas, root, boundary_logic=boundary_logic)
     except ValueError as error:
         if not boundary_logic:
             raise
@@ -234,9 +255,17 @@ def _verify_operands(text, spans, connectors, label):
         raise ValueError(f"A {label} after a connective is missing")
 
 
+def _source_cues(pattern, text, *, folded):
+    """Scan the same reading used for parsing, returning raw source intervals."""
+    for match in pattern.finditer(pdf_layout_fold(text) if folded else text):
+        group = match.lastgroup if pattern is _EXCLUSION else None
+        span = match.span(group or 0)
+        left, right = pdf_layout_offsets(text, *span) if folded else span
+        yield match, left, right
+
+
 def _verify_boundary_scope(span, target, guards, exclusive_spans, *, operative_exclusion):
     text, offset = span["exact"], span["start"]
-    folded = pdf_layout_fold(text)
     all_guards = guards["condition"] + guards["exception"]
     checks = (
         (_NEGATED_LIMIT, (), "negative_limit", "An explicitly negated limit requires review"),
@@ -252,8 +281,7 @@ def _verify_boundary_scope(span, target, guards, exclusive_spans, *, operative_e
         (EXPLICIT_NEGATION, all_guards, "unbound_negation", "A written negation is outside its guard"),
     )
     for pattern, allowed, code, reason in checks:
-        for match in pattern.finditer(folded):
-            left, right = pdf_layout_offsets(text, *match.span(match.lastgroup or 0))
+        for match, left, right in _source_cues(pattern, text, folded=True):
             start, end = offset + left, offset + right
             if pattern is _LIMIT and match[0] == "のみ" and any(first <= start < end <= last for first, last in exclusive_spans):
                 continue
@@ -263,8 +291,7 @@ def _verify_boundary_scope(span, target, guards, exclusive_spans, *, operative_e
                 continue
             clause_start = start
             if code in ("missing_requirement", "missing_exclusion"):
-                clause = max((m.end() for m in _CLAUSE_BOUNDARY.finditer(text, 0, left)), default=0)
-                clause_start = offset + _SPACE.match(text, clause).end()
+                clause_start = offset + _clause_start(text, left)
             checked_start = clause_start if pattern in (_ADDITIONAL_REQUIREMENT, _ADDITIONAL_EXCLUSION) else start
             if any(first <= checked_start < end <= last for first, last in allowed):
                 continue
@@ -274,7 +301,7 @@ def _verify_boundary_scope(span, target, guards, exclusive_spans, *, operative_e
 def _verify_scope(span, target, connectives, guards, *, operative_exclusion, lead=False, scoped_logic=False,
                   boundary_logic=False, exclusive_spans=()):
     text, offset = span["exact"], span["start"]
-    if scoped_logic and _NEGATED_LIMIT.search(text):
+    if scoped_logic and _NEGATED_LIMIT.search(pdf_layout_fold(text)):
         raise ValueError("An explicitly negated limit requires review")
     if scoped_logic and not boundary_logic and _UNSUPPORTED_OPERATOR.search(text):
         raise ValueError("An unsupported source connective requires review")
@@ -283,8 +310,7 @@ def _verify_scope(span, target, connectives, guards, *, operative_exclusion, lea
         (_LIMIT, "condition", "An explicit scope limit is missing from the formula"),
         (_EXCLUSION, "exception", "An explicit item or provision exclusion is missing from the formula"),
     ):
-        for cue in pattern.finditer(text):
-            left, right = cue.span(cue.lastgroup or 0)
+        for cue, left, right in _source_cues(pattern, text, folded=scoped_logic):
             start, end = offset + left, offset + right
             if pattern is _LIMIT and cue[0] == "のみ" and any(first <= start < end <= last for first, last in exclusive_spans):
                 continue
@@ -302,8 +328,8 @@ def _verify_scope(span, target, connectives, guards, *, operative_exclusion, lea
     if scoped_logic:
         for pattern, accepted in ((_QUOTED_REQUIREMENT, guards["condition"]),
                                   (EXPLICIT_NEGATION, guards["condition"] + guards["exception"])):
-            for match in pattern.finditer(text):
-                start, end = offset + match.start(), offset + match.end()
+            for _, left, right in _source_cues(pattern, text, folded=True):
+                start, end = offset + left, offset + right
                 if not any(first <= start < end <= last for first, last in accepted):
                     raise ValueError("An explicit condition or negation is outside its guard")
     # A lead can name multiple actions. Keep the stricter connective check for
@@ -311,8 +337,8 @@ def _verify_scope(span, target, connectives, guards, *, operative_exclusion, lea
     action_only = lead and not (_CLAUSE_BOUNDARY.search(target["exact"]) or _CONDITIONAL_TARGET.search(target["exact"]))
     patterns = _BOUNDARY_CONNECTIVES if boundary_logic else _SCOPED_CONNECTIVES if scoped_logic else _CONNECTIVES
     for pattern, operator in patterns:
-        for cue in pattern.finditer(text):
-            start, end = offset + cue.start(), offset + cue.end()
+        for _, left, right in _source_cues(pattern, text, folded=scoped_logic):
+            start, end = offset + left, offset + right
             if (start, end, operator) in connectives:
                 continue
             if (action_only and target["start"] <= start < end <= target["end"]
@@ -344,6 +370,12 @@ def compile_logic(rule, *, id, package, source_id, record, by_id, chain, argumen
         if scoped_logic and any(first < quote["end"] and quote["start"] < last
                                 for spans in spans_by_kind.values() for first, last in spans):
             raise ValueError("Source-scoped guards cannot overlap")
+        if scoped_logic and qualifier.kind == "condition" and _CASE_LIMIT.search(pdf_layout_fold(quote["exact"])):
+            raw_start = quote["start"] - passage.start
+            start = _clause_start(passage.text, raw_start)
+            if start < raw_start:
+                raise ConditionBoundaryError("missing_requirement", "A condition starts inside its written clause",
+                                             passage.start + start, quote["end"])
         spans_by_kind[qualifier.kind].append((quote["start"], quote["end"]))
         identifier = f"{id}-q{i + 1}"
         ids, ancestry, fact_spans = {}, {}, {}
@@ -406,8 +438,8 @@ def compile_logic(rule, *, id, package, source_id, record, by_id, chain, argumen
         patterns = _BOUNDARY_CONNECTIVES if boundary_logic else _SCOPED_CONNECTIVES if scoped_logic else _CONNECTIVES
         for pattern, operator in patterns:
             if operator in operators or (boundary_logic and intervals is not None):
-                recognized_connectives.update((quote["start"] + m.start(), quote["start"] + m.end(), operator)
-                                              for m in pattern.finditer(quote["exact"]))
+                recognized_connectives.update((quote["start"] + left, quote["start"] + right, operator)
+                                              for _, left, right in _source_cues(pattern, quote["exact"], folded=scoped_logic))
         expressions.append(_atom(identifier, package, GUARD, [_source(QUOTE, quoted), _ref(FORMULA, ids[guard.root])]))
         groups[qualifier.kind].append(identifier)
     # Check the accepted introducing statements and selected item. Text before
