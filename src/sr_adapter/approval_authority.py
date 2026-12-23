@@ -296,18 +296,22 @@ def guard_predecessors(events, index):
         yield events[index]
 
 
+def decision_excerpt(events, index, fields):
+    """Keep the nearest prerequisite decisions without copying unrelated history."""
+    result = {k: events[index][k] for k in fields}
+    prior = [{k: event[k] for k in fields} for event in guard_predecessors(events, index)]
+    if prior:
+        result["guard_support"] = prior
+    return result
+
+
 def _related(scope, history):
     """An effective decision or a reason for absence, never an unrelated history."""
     result = {"scope": scope, "status": history.get("status", "empty"),
               "origin": history.get("origin"), "expires_at": history.get("expires_at")}
     if "decision_index" in history:
-        event = history["events"][history["decision_index"]]
         fields = ("at", "signer", "action_kind", "rule_index", "edge_id", "authority_at_event", "guard_at_event")
-        result["decision"] = {k: event[k] for k in fields}
-        prior = [{k: item[k] for k in fields}
-                 for item in guard_predecessors(history["events"], history["decision_index"])]
-        if prior:
-            result["decision"]["guard_support"] = prior
+        result["decision"] = decision_excerpt(history["events"], history["decision_index"], fields)
         result["authority_at_query"] = history["authority_at_query"]
     return result
 
@@ -423,7 +427,8 @@ def _visible_grants(grants, used, at, approvals):
             for term in check["terms"]:
                 for field in ("decision", "changed_by"):
                     if field in term:
-                        pending.update(term[field]["authority_at_event"]["chain"])
+                        for event in (term[field], *term[field].get("guard_support", ())):
+                            pending.update(event["authority_at_event"]["chain"])
         if "withdrawal" in grant and instant(grant["withdrawal"]["at"]) > at:
             del visible[key]["withdrawal"]
     return dict(sorted(visible.items()))
@@ -465,10 +470,15 @@ def history_matches(policy, histories, as_of, *, actor_id, grant_id, approvals=N
             _identifier(value)
     at = instant(as_of)
     grants = policy["authority_graph"]["grants"]
-    used, hits = set(), []
     paths = None
     if depends_on_grant_id is not None:
         paths = _dependency_paths(grants, depends_on_grant_id, at, approvals)
+    return _matched_decisions(policy, histories, at, approvals, paths, paths, actor_id, grant_id, filters)
+
+
+def _matched_decisions(policy, histories, at, approvals, paths, selected, actor_id, grant_id, filters):
+    grants = policy["authority_graph"]["grants"]
+    used, hits = set(), []
     arrow = {k: policy["graph"][k] for k in ("collection", "name", "snapshot_id")}
     for audit in histories.values():
         for index, event in enumerate(audit["events"]):
@@ -479,7 +489,7 @@ def history_matches(policy, histories, as_of, *, actor_id, grant_id, approvals=N
             chain = event["authority_at_event"]["chain"]
             if grant_id is not None and grant_id not in chain:
                 continue
-            if paths is not None and event["signer"]["grant_id"] not in paths:
+            if selected is not None and event["signer"]["grant_id"] not in selected:
                 continue
             used.update(chain)
             action = policy["source_actions"][event["edge_id"]]
@@ -495,9 +505,10 @@ def history_matches(policy, histories, as_of, *, actor_id, grant_id, approvals=N
     if paths is not None:
         if any(v is not None for v in (actor_id, grant_id, *filters.values())):
             paths = {k: path for k, path in paths.items() if k in used}
-        for path in paths.values():
-            for key in path:
-                used.update(grants[key]["chain"])
+            selected = {key for path in paths.values() for key in path}
+        # Comparisons can include grants reachable only in the other view.
+        for key in selected:
+            used.update(grants[key]["chain"])
         result["dependency_paths"] = paths
     if approvals is not None:
         result["rule_references"] = [rule["reference"] for rule in policy["rules"]]
@@ -505,15 +516,19 @@ def history_matches(policy, histories, as_of, *, actor_id, grant_id, approvals=N
     return {**result, "grants": _visible_grants(grants, used, at, approvals)}
 
 
-def with_revocation_impact(policy, as_of, root, observed, approvals, omitted, alternative):
-    """Separate structural reach from changes attributable to this cancellation."""
-    paths = {**alternative["dependency_paths"], **observed["dependency_paths"]}
-    # A child starting exactly at the cancellation might only have been
-    # issued in the comparison. Evaluate its actual chain too.
-    grants = policy["authority_graph"]["grants"]
+def with_revocation_impact(policy, as_of, root, histories, approvals, omitted, others, control):
+    """Compare the same set of signers on both sides, while retaining each side's paths."""
+    grants, at = policy["authority_graph"]["grants"], instant(as_of)
+    actual = _dependency_paths(grants, root, at, approvals)
+    potential = _dependency_paths(grants, root, at, control)
+    paths = {**potential, **actual}
+    observed = _matched_decisions(policy, histories, at, approvals, actual, paths, None, None, {})
+    alternative = _matched_decisions(policy, others, at, control, potential, paths, None, None, {})
+    # Include the original signer even if the cancellation coincides with
+    # issuance and the observed gate now names only the cancellation.
     used = set(alternative["grants"])
     used.update(omitted["authority_at_event"]["chain"])
-    current = observed["grants"] | _visible_grants(grants, used, instant(as_of), approvals)
+    current = observed["grants"] | _visible_grants(grants, used, at, approvals)
     changes = []
     for key, path in sorted(paths.items(), key=lambda item: (len(item[1]), item[0])):
         before = alternative["grants"][key]["chain_status"]

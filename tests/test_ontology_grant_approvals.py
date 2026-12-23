@@ -29,8 +29,8 @@ U = {"actor_id": "U", "grant_id": "ux"}
 
 
 @pytest.fixture
-def workflow(tmp_path, monkeypatch):
-    db, _, bindings, graph = make_history_book(tmp_path, monkeypatch)
+def workflow(tmp_path, monkeypatch, request):
+    db, _, bindings, graph = make_history_book(tmp_path, monkeypatch, getattr(request, "param", "取消指示済み"))
     for item in bindings[3:5]:
         item["authorization"] = {"principal_id": "A", "operation_id": "loan"}
 
@@ -425,3 +425,78 @@ def test_local_demo_and_opt_in_deep_citation_budget(tmp_path, monkeypatch, capsy
     assert result["tool_calls"] == 15 and result["budgets"]["tool_calls"] == 24
     saved = read_ontology_answer(options["destination"])
     assert len(saved["citations"]) == 14 and not saved["citation_issues"]
+
+
+
+def _alternative_ledger():
+    text = LEDGER.replace("全て R:review:明示", "いずれか R:review:明示,J:review:明示")
+    return text.rstrip().removesuffix("```") + (
+        "Board -->|付与 jr grant-bx review 承認 2026-01-01T00:00:00Z 2026-04-01T00:00:00Z| J\n```\n")
+
+
+def test_same_instant_independent_approval_retains_signed_decisions_in_the_comparison(workflow):
+    db, policy, event, scenario, events = workflow
+    # bx starts on Jan 7. R's branch drops out just then. J already approved.
+    history = events[:3] + [
+        event(6, "J", "grant-bx", "J", "jr"), event(7, "G", "grant-rd", "G", "go", 2),
+        event(7, "A", "X", "B", "bx"), event(7, "A", "Y", "A", "ay"),
+    ]
+    case = scenario(policy(_alternative_ledger()), history, as_of="2026-01-07T00:00:00Z")
+    before = db.read_bytes()
+    observed = _lookup(db, case, "rd")
+    assert observed["total"] == 1 and "bx" not in observed["dependency_paths"]
+    result = _lookup(db, case, "rd", compare_revocation=True)
+    assert result["dependency_paths"] == observed["dependency_paths"]
+    assert result["total"] == 2 and result["active"] == 1
+    impact = result["revocation_impact"]
+    assert [(g["grant_id"], g["lost"]) for g in impact["grants"]] == [("rd", True), ("bx", False)]
+    assert (impact["lost_grants"], impact["lost_decisions"]) == (1, 1)
+    lost, survived = impact["decisions"]
+    assert lost["lost"] and result["hits"][lost["hit_index"]]["scope"]["object_id"] == "grant-bx"
+    assert survived == {"hit_index": 1, "without_revocation": "active", "observed": "active", "lost": False}
+    assert result["hits"][survived["hit_index"]]["scope"] == LOAN
+    assert db.read_bytes() == before
+
+
+@pytest.mark.parametrize("mode", ["継続", "成立時"])
+def test_failed_qualification_keeps_original_status_and_tracks_first_cancellation(workflow, mode):
+    db, policy, event, scenario, events = workflow
+    ledger = (_alternative_ledger().replace("grant-bx review 承認,取消,委任", "grant-bx review 承認,みなし,取消,委任")
+              .replace("grant-bx review 承認 2026-01-05", "grant-bx review 承認,みなし 2026-01-05")
+              .replace("継続 いずれか R:", f"{mode} いずれか R:"))
+    history = events[:2] + [
+        event(6, "R", "grant-bx", "D", "rd", 1), event(6, "J", "grant-bx", "J", "jr"),
+        event(8, "R", "grant-bx", "R", "rr", 2), event(9, "R", "grant-bx", "R", "rr"),
+    ]
+    case = scenario(policy(ledger), history)
+    for day, expected in ((7, "active"), (8, "revoked"), (9, "revoked")):
+        result = _attempt(db, case, signer={"actor_id": "B", "grant_id": "bx"},
+                          as_of=f"2026-01-{day:02d}T00:00:00Z")
+        check = result["authority_graph"]["grants"]["bx"]["approval_check"]
+        assert check["met_at_issue"] and check["allowed"]
+        rejected, qualified = check["terms"]
+        assert qualified["satisfied"]
+        assert not rejected["satisfied_at_issue"] and not rejected["satisfied"]
+        assert rejected["status_at_issue"] == "not_explicit" and rejected["status"] == expected
+        if day == 7:
+            assert "changed_by" not in rejected
+        else:
+            assert rejected["changed_by"]["at"] == history[4]["at"]
+            assert rejected["changed_by"]["action_kind"] == "revocation"
+
+
+
+@pytest.mark.parametrize("workflow", ["明示承認済み"], indirect=True)
+def test_conditional_revocation_at_issue_keeps_the_prerequisite_signers(workflow):
+    db, policy, event, scenario, events = workflow
+    history = events[:3] + [dict(event(7, "R", "grant-bx", "R", "rr", 2), facts={})]
+    case = scenario(policy(), history, as_of=history[-1]["at"])
+    comparison = _lookup(db, case, "bx", compare_revocation=True)
+    term, = comparison["grants"]["bx"]["approval_check"]["terms"]
+    revocation = term["decision"]
+    prior, = revocation["guard_support"]
+    assert revocation["signer"]["grant_id"] == "rr" and prior["signer"]["grant_id"] == "rd"
+    assert {"rd", "rr", "go", "seal"} <= comparison["grants"].keys()
+    check = _attempt(db, case, signer={"actor_id": "B", "grant_id": "bx"})
+    assert check["route_state"] == "blocked"
+    assert {"rd", "rr", "go", "seal"} <= check["authority_graph"]["grants"].keys()

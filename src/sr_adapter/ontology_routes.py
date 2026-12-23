@@ -430,13 +430,12 @@ def inspect_ontology_history(database, *, collection="default", policy_id, histo
             raise ValueError("History discovery requires a scoped approval policy")
         header, _, histories, approvals = read_history(connection, policy, rules, history_id, as_of)
         at = header["as_of"]
-        result = history_matches(policy, histories, at, **filters, depends_on_grant_id=depends_on_grant_id,
-                                 approvals=approvals)
         if compare_revocation:
             omitted, others, control = without_revocation(policy, rules, histories, at, depends_on_grant_id)
-            alternative = history_matches(policy, others, at, **filters, depends_on_grant_id=depends_on_grant_id,
-                                          approvals=control)
-            result = with_revocation_impact(policy, at, depends_on_grant_id, result, approvals, omitted, alternative)
+            result = with_revocation_impact(policy, at, depends_on_grant_id, histories, approvals, omitted, others, control)
+        else:
+            result = history_matches(policy, histories, at, **filters, depends_on_grant_id=depends_on_grant_id,
+                                     approvals=approvals)
     guidance = ("Simulated events only. An active approval may still require other approvals for a route. "
                 "Actor means actual signer. A grant filter matches any ancestor on the pinned chain.")
     if depends_on_grant_id is not None:

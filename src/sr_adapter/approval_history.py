@@ -217,6 +217,8 @@ def without_revocation(policy, rules, histories, as_of, grant_id):
     This is an in-memory counterfactual. Never edit the recorded history, reuse
     recorded before/after values, or assume later events are still admissible.
     """
+    if type(grant_id) is not str or grant_id not in policy["authority_graph"]["grants"]:
+        raise ValueError("Select an existing grant in a grant approval policy")
     grant = policy["authority_graph"]["grants"][grant_id]
     at = instant(as_of)
     if "approval_requirement" not in grant or at < instant(grant["starts_at"]):

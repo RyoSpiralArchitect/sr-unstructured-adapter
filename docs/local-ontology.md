@@ -894,7 +894,9 @@ usable on Jan 17, and C signs again on Jan 18.
 `approval_check.terms[].decision.authority_at_event.chain` to the
 approver's own grants. Each term records the status at issuance, current
 status of that original decision and whether it still satisfies the
-chosen mode. `changed_by` identifies its first cancellation or replacement.
+chosen mode. `changed_by` identifies its first cancellation or replacement,
+including when a decision failed the original qualification. Its current
+status can be active while `satisfied_at_issue` and `satisfied` stay false.
 The check on one grant can pass while `chain_status` fails at a parent.
 The local check is neither a route verdict nor evidence of a real event.
 
@@ -914,7 +916,10 @@ invalid prefix prevent comparison. `revocation_impact.grants` shows
 the actual and alternative chain statuses, including grants that would
 have first become available at that instant. Each entry in
 `revocation_impact.decisions` points to `hits[hit_index]`. A loss counts
-only if the grant or decision would otherwise have been active. A
+only if the grant or decision would otherwise have been active. Comparisons
+select decisions from the union of both sets of dependent grants. This
+retains decisions that another signer kept active at the cancellation time.
+The top-level `dependency_paths` still describes the observed view. A
 simultaneous independent expiry therefore contributes zero. The counts
 exclude the cancelled approval itself. They concern downstream grants
 and signed decisions. Evaluate the specific business route separately.

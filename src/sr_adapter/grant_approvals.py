@@ -6,7 +6,7 @@ tree. The memo belongs to a single verified declaration and database read.
 """
 from bisect import bisect_right
 
-from .approval_authority import check_signer, scope_key
+from .approval_authority import check_signer, decision_excerpt, scope_key
 from .approval_time import instant
 
 
@@ -21,9 +21,9 @@ def decision_status(event, at, dependency, authority):
     return "active"
 
 
-def _excerpt(event):
-    return {k: event[k] for k in ("at", "signer", "action_kind", "edge_id", "rule_index",
-                                  "guard_at_event", "authority_at_event", "expires_at")}
+def _excerpt(events, index):
+    return decision_excerpt(events, index, ("at", "signer", "action_kind", "edge_id", "rule_index",
+                                           "guard_at_event", "authority_at_event", "expires_at"))
 
 
 class GrantApprovals:
@@ -49,7 +49,7 @@ class GrantApprovals:
         if index < 0:
             return {**result, "status_at_issue": "empty", "status": "empty"}
         event = events[index]
-        result["decision"] = _excerpt(event)
+        result["decision"] = _excerpt(events, index)
         auth = self._authority(event, start)
         result["authority_at_issue"] = auth
         status = decision_status(event, start, self.dependency, auth)
@@ -59,21 +59,20 @@ class GrantApprovals:
             status = "not_prior"
         if status == "active" and term["level"] == "explicit" and event["action_kind"] != "execution":
             status = "not_explicit"
-        result.update(status_at_issue=status, status=status)
-        if status != "active":
-            return result
-        result["satisfied_at_issue"] = True
+        # Qualification is immutable. A decision which never qualified can
+        # still expire, lose authority or be explicitly cancelled later.
+        result.update(status_at_issue=status, satisfied_at_issue=status == "active")
         # Preserve the first cancellation or replacement even after a later
         # reapproval. No future event is part of an earlier inspection.
         if index + 1 < len(times) and times[index + 1] <= at:
             change = events[index + 1]
-            result["changed_by"] = _excerpt(change)
+            result["changed_by"] = _excerpt(events, index + 1)
             result["status"] = "revoked" if change["action_kind"] == "revocation" else "superseded"
         else:
             auth = self._authority(event, at)
             result["authority_at_query"] = auth
             result["status"] = decision_status(event, at, self.dependency, auth)
-        result["satisfied"] = not continuous or result["status"] == "active"
+        result["satisfied"] = result["satisfied_at_issue"] and (not continuous or result["status"] == "active")
         return result
 
     def check(self, key, at):
