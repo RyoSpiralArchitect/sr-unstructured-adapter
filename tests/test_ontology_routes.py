@@ -295,3 +295,17 @@ def test_prohibition_word_inside_a_fact_does_not_change_the_action(tmp_path, act
     result = _route(db, saved["policy_id"], outside=True)
     assert result["route_state"] == state
     assert result["rules"][0]["warnings"] == ([] if action == "許可" else ["contrary_wording"])
+
+
+
+def test_target_hidden_inside_a_fact_cannot_grant_permission(tmp_path):
+    db = tmp_path / "overlap.sqlite"
+    ref, fact = make_review_rule(tmp_path, db, "入口に掲示する。", condition="撮影を禁止する", target="撮影を禁止する")
+    scope, arrows = _graph(db, EXAMPLE)
+    saved = bind_ontology_graph(db, **scope, bindings=[
+        {"edge_id": arrows[0]["id"], "unconditional": True},
+        {"edge_id": arrows[1]["id"], "rule": ref, "facts": {fact: "posted"}},
+    ])
+    result = _route(db, saved["policy_id"], posted=True)
+    assert result["route_state"] == "unavailable" and result["route"] is None
+    assert set(result["rules"][0]["warnings"]) == {"contrary_wording", "overlapping_target"}

@@ -71,7 +71,7 @@ def test_invalid_durations_modifiers_and_target_fragments_are_held(provisions):
 
 @pytest.mark.parametrize("prefix,suffix", [
     ("規約（案）", ""), ("", "（１）休日の場合は延長する。"), ("", "第６条 " + _expiry(60)),
-    ("", "第6条 " + _expiry(60)),
+    ("", "第6条 " + _expiry(60)), ("", "第六条 " + _expiry(1)), ("", "第06条 " + _expiry(1)),
 ])
 def test_draft_headings_and_non_standalone_articles_are_held(tmp_path, prefix, suffix):
     articles = list(filter(None, (prefix, "第６条 " + _expiry(30), suffix)))
@@ -153,8 +153,40 @@ def test_effects_write_both_distinct_approval_roles():
     [_ORDINARY, _EXPLICIT, ("other", "明示承認済み", "承認済み")],
     [_ORDINARY, _EXPLICIT, ("other", "承認済", "承認済")],
     [_ORDINARY, _EXPLICIT, ("other", "明示承認済", "明示承認済")],
+    [_ORDINARY, _EXPLICIT, ("other", "明示承認済み", "済み")],
+    [_ORDINARY, _EXPLICIT, ("other", "承\n認済み", "認済み")],
+    [_ORDINARY, _EXPLICIT, ("other", "明示承認済み", "明示")],
     [_ORDINARY, _EXPLICIT, ("explicit", "本人確認済み", "本人確認済み")],
 ])
 def test_partial_misbound_and_colliding_approval_roles_are_rejected(guards):
     with pytest.raises(ValueError):
         _timed_actions(guards)
+
+
+
+@pytest.mark.parametrize("prefix,body,suffix,expected", [
+    ("", "緊急時は、", "", "withheld"), ("", "休日は", "", "withheld"),
+    ("", "受付後は", "", "withheld"), ("", "特別な場合は、", "", "withheld"),
+    ("規約（案）", "", "", "withheld"), ("草案", "", "", "withheld"),
+    ("", "", "（１）ただし、未成年者は対象外とする。", "withheld"),
+    ("", "", "第01条 緊急時は承認できない。", "withheld"),
+    ("", "承認者は、", "", "verified"), ("", "担当者Cは、", "", "verified"),
+    ("", "", "第１条の２ 追加の記録を保存する。", "verified"),
+])
+def test_approval_must_come_from_a_complete_standalone_provision(tmp_path, prefix, body, suffix, expected):
+    articles = list(filter(None, (prefix, f"第１条 {body}申請を承認する。", suffix, "第６条 " + _expiry(30))))
+    passage = "b2" if prefix else "b1"
+    proposal = dict(rule(quote(passage, "申請を承認する")), action="execution", logic=None, modality="required")
+    expiry = f"b{len(articles)}"
+    deadline = dict(rule(quote(expiry, "失効する")), action=None, logic=None, modality="descriptive")
+    inspections = _read(tmp_path, articles, [proposal, deadline])
+    assert inspections[passage]["value"]["grounded_rule"]["action"]["status"] == expected
+    if not prefix:
+        assert approval_validity(inspections[expiry])[0] == 30
+
+
+def test_equivalent_kanji_and_decimal_articles_are_ambiguous(tmp_path):
+    proposal = dict(rule(quote("b1", "失効する")), action=None, logic=None, modality="descriptive")
+    inspection = _read(tmp_path, ["第百二十三条 " + _expiry(30), "第０１２３条 " + _expiry(3)], [proposal])["b1"]
+    with pytest.raises(ValueError, match="unique"):
+        approval_validity(inspection)

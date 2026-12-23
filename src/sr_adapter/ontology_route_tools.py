@@ -157,6 +157,8 @@ def route_navigation(database, scenario, spec, *, connect):
         if "claim_id" in edge:
             row["arrow_inspect_index"] = len(references)
             references.append({**scope, "kind": "claim", "id": edge["claim_id"]})
+        else:
+            row["arrow_evidence"] = "no_citable_claim"
         if "rule_index" in edge:
             row["rule_inspect_index"] = edge["rule_index"]
             row["warnings"] = result["rules"][edge["rule_index"]]["warnings"]
@@ -226,6 +228,7 @@ def route_navigation(database, scenario, spec, *, connect):
                                          "max_hops", "facts", "route_state", "review_required")},
         **paths, "scenario": scenario, "historical": historical, "edges": edges,
         "transition_mode": mode,
+        "graph": result["graph"],
         "issue_lines": [issue["anchor"]["line"] for issue in result["issues"]],
         "route_guidance": result["guidance"], "evidence_included": False, "references": references,
         "inspect": [{"name": "inspect_ontology", "arguments": ref} for ref in references],
