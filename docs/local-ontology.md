@@ -1023,7 +1023,11 @@ Only `traversable` indicates a confirmed walk. Keep `review_required`,
 `historical` and any consistency limits visible. Each grant has a parent
 link and each condition in `gates` points to scoped `events`. `impact`
 groups same-instant statuses and records one structural predecessor per
-dependent. A link may survive a cancellation. A decision may also remain
+dependent. Both walks contribute the grants needed to verify their signers.
+If a guard read a prior decision, follow `guard_decision` in the same scope.
+A permission alone never replaces a state change. For a compound rule, the
+arrow's `fact_aliases` maps each condition or exception ID to its input name.
+A link may survive a cancellation. A decision may also remain
 effective when a new act would fail. The model receives a compact version
 with grant rows keyed by ID and a shared details table. `approval_links`
 supplements ordinary parent links. The full, hashed proof remains in
@@ -1050,12 +1054,15 @@ inspection to investigate additional context or counterevidence.
 
 Proof IDs and addresses confer no citation rights. Only inspected evidence
 enters the citation catalog. In provider requests short labels are assigned
-in first-open order and translated back to full references. Exact unknown
+in first-open order and translated back to full references. Inline labels
+must match a complete bracketed token such as `[cite_001]` and appear in
+the citation list. Grant IDs like `grant:cite_001` remain unchanged. Unknown
 labels remain unresolved. If a final response puts only its citation arrays
 one level too high, the provider adapter records that normalization. It
 rejects conflicting copies. Wire files preserve the original response.
-`show-answer` verifies saved proof identities and displays cited passages
-offline. A linked citation still requires human review for semantic support.
+`show-answer` verifies saved proof identities and the hash of the original
+inspections (including the selected line or article) for both provider and
+offline answers. It displays the cited passages offline. A linked citation still requires human review for semantic support.
 
 #### Asking about named scenarios
 

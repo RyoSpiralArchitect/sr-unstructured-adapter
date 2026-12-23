@@ -9,7 +9,7 @@ import pytest
 from sr_adapter.cli import main
 from sr_adapter.knowledge import sha256
 from sr_adapter.ontology_answer import read_ontology_answer
-from sr_adapter.ontology_proof import _support
+from sr_adapter.ontology_proof import _Proof, _support
 from sr_adapter.ontology_question import answer_ontology_question
 from sr_adapter.ontology_routes import evaluate_ontology_route
 from sr_adapter.ontology_tools import OntologyTools
@@ -42,6 +42,15 @@ def _run(db, destination, scenarios, callback, **opts):
 
 def _read(path):
     return json.loads(path.read_bytes())
+
+
+def test_proof_keeps_condition_and_exception_inputs_apart_on_parallel_arrows():
+    bindings = [{"edge_id": "a", "facts": {"condition": "x", "exception": "y"}},
+                {"edge_id": "b", "facts": {"condition": "y", "exception": "x"}}]
+    proof = _Proof(dict(bindings=bindings, rules=[{"reference": {}, "warnings": []}], source_actions={},
+                        edges=[dict(id=i, source_id="B", target_id="C", rule_index=0) for i in "ab"]), [])
+    for binding in bindings:
+        assert proof.arrows[proof.arrow(binding["edge_id"])]["fact_aliases"] == binding["facts"]
 
 
 def test_recurrence_handles_shared_inputs_and_independent_grants():
@@ -247,6 +256,15 @@ def test_reuse_shared_rules_keep_same_named_grants_separate_and_replay_citations
     answer = read_ontology_answer(run, citation=3, database=db, source_out=output)
     assert output.read_bytes() == (tmp_path / "history.pdf").read_bytes()
     assert answer["citations"][0]["passages"][0]["location"]["markers"] == ["第4条"]
+    path = run / "inspections.json"
+    original = path.read_bytes()
+    assert sha256(original) == receipt["inspections_sha256"]
+    inspections = _read(path)
+    inspections[-1].pop("route_focus")
+    path.write_bytes(canonical_json(inspections))
+    with pytest.raises(ValueError, match="inspections have changed"):
+        read_ontology_answer(run, citation=3)
+    path.write_bytes(original)
     saved = _read(run / "route-proofs.json")
     saved["cancel"]["route_state"] = "reachable"
     (run / "route-proofs.json").write_bytes(canonical_json(saved))
@@ -334,6 +352,10 @@ def test_provider_proof_labels_bind_in_first_open_order_and_preserve_failed_refe
                     reply["citations"].append("cite_001b")
                 elif mode == "inline":
                     reply["answer"]["text"] += " [cite_999]"
+                elif mode == "suffix":
+                    reply["answer"]["text"] += " [cite_001-extra]"
+                elif mode == "identifier":
+                    reply["answer"]["text"] += " grant:cite_001 の承認"
                 elif mode == "conflict":
                     reply["answer"]["citations"] = ["cite_002"]
         raw.append(reply)
@@ -341,7 +363,7 @@ def test_provider_proof_labels_bind_in_first_open_order_and_preserve_failed_refe
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": json.dumps(reply)}]}
         ]})
 
-    for mode in ("clean", "typo", "inline", "conflict"):
+    for mode in ("clean", "typo", "inline", "suffix", "identifier", "conflict"):
         dest = tmp_path / mode
         result = ask_ontology(out / "routes.sqlite", collection="default", targets=[filename], question="Approval?",
                               destination=dest, route_scenarios={"cancel": case}, include_graphs=True,
@@ -354,9 +376,54 @@ def test_provider_proof_labels_bind_in_first_open_order_and_preserve_failed_refe
         assert len(result["linked_citations"]) == len(result["supplemental_citations"]) == 1
         assert len(read_ontology_answer(dest)["citations"]) == 2
         assert result["answer"]["text"].startswith("Source [ref_")
-        if mode == "clean":
+        if mode == "identifier":
+            assert result["status"] == "complete" and result["answer"]["text"].endswith("grant:cite_001 の承認")
+        elif mode == "suffix":
+            assert result["status"] == "needs_review" and result["answer"]["text"].endswith("[cite_001-extra]")
+            assert result["citation_issues"][0] == {"code": "unlinked_inline_label", "citation": "cite_001-extra"}
+        elif mode == "clean":
             assert result["status"] == "complete"
         elif mode == "typo":
             assert result["status"] == "needs_review" and result["unlinked_citations"] == ["cite_001b"]
         else:
             assert result["status"] == "needs_review" and result["citation_issues"][0]["code"] == "unlinked_inline_label"
+
+
+
+@pytest.mark.parametrize("workflow", ["取消指示済み", "明示承認済み"], indirect=True)
+def test_control_signer_at_issue_has_a_complete_chain_and_inspectable_sources(workflow, tmp_path):
+    db, policy, event, scenario, events = workflow
+    cancel = event(7, "R", "grant-bx", "R", "rr", 2)
+    derived = "explicit" in cancel["facts"]
+    if derived:
+        cancel["facts"] = {}
+    case = scenario(policy(), [*events[:3], cancel], as_of=cancel["at"], proof={"compare_revocation_of": "bx"})
+    before = sha256(db.read_bytes())
+    proof = evaluate_ontology_route(db, **case)
+    change = proof["impact"]
+    revoked = proof["events"][change["revocation"]]
+    original = change["gate_without_revocation"]["terms"][0]["decision"]
+    assert revoked["signer"]["grant_id"] == "rr" and proof["events"][original]["signer"]["grant_id"] == "rd"
+    assert revoked.get("guard_decision") == (original if derived else None)
+    assert set(proof["grants"]) == {"ax", "bx", "rr", "rd", "go", "seal"}
+    assert set(proof["gates"]) == {"bx", "rd", "go"}
+    assert {"grant:" + e["signer"]["grant_id"] for e in proof["events"].values()} <= proof["sources"].keys()
+    for row in proof["events"].values():
+        assert row["arrow"] in proof["sources"]
+        assert proof["arrows"][row["arrow"]]["rule"] in proof["sources"]
+    assert "grant:ay" not in proof["sources"]
+
+    def respond(request):
+        if not request["history"]:
+            return _turn(_route())
+        if len(request["history"]) == 1:
+            return _turn(*(_open("grant:" + key) for key in ("rd", "go", "seal")))
+        for step, key in zip(request["history"][1:], ("rd", "go", "seal"), strict=True):
+            assert f" {key} " in step["result"]["passages"][0]["text"]
+        return {"actions": [], "answer": {"text": "D → G → H", "citations": list(request["response_contract"]["citation_catalog"])}}
+
+    run = tmp_path / "control"
+    receipt = _run(db, run, {"cancel": case}, respond)
+    assert receipt["status"] == "complete" and receipt["tool_calls"] == 4
+    assert len(read_ontology_answer(run)["citations"]) == 3
+    assert sha256(db.read_bytes()) == before

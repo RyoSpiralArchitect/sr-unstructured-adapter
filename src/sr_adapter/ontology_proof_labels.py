@@ -10,7 +10,7 @@ import re
 from .ontology_proof_tools import EVIDENCE_TOOL
 from .ontology_response import citation_catalog
 
-_INLINE = re.compile(r"(?<![a-zA-Z0-9_])cite_[a-zA-Z0-9_]+")
+_INLINE = re.compile(r"\[(cite_[^\[\]\r\n]*)\]")
 
 
 def provider_labels(request):
@@ -64,11 +64,11 @@ def expand_labels(response, labels, event):
             answer[field] = [labels.get(v, v) if type(v) is str else v for v in answer[field]]
     if type(answer.get("text")) is str:
         def expand(match):
-            label = match[0]
+            label = match[1]
             if label not in labels or label not in listed:
                 event.setdefault("unlinked_inline_labels", []).append(label)
-                return label
-            return labels[label]
+                return match[0]
+            return f"[{labels[label]}]"
 
         answer["text"] = _INLINE.sub(expand, answer["text"])
     return response

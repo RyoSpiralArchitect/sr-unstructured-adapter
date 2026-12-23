@@ -488,7 +488,7 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
         if "compare_revocation_of" in proof:
             alternative, impact = compare_replay(policy, rules, replay, proof["compare_revocation_of"])
             control = walk(alternative)
-        return build_route_proof(connection, result, facts, signer, control, impact)
+        return build_route_proof(connection, result, facts, signer, control, impact, policy=policy, replay=replay)
 
 
 def _walk(policy, graph, rules, linked, source_id, target_id, facts, max_hops, replay, signer):

@@ -1,7 +1,6 @@
 """Run a source-scoped question through the explicit OpenAI CLI path."""
 
 from contextlib import nullcontext
-import hashlib
 import json
 import os
 import sqlite3
@@ -258,9 +257,6 @@ def ask_ontology(
         known_usage=known,
         calls_with_unknown_usage=unknown,
         usage=known if calls and not unknown else None,
-        inspections_sha256=hashlib.sha256(
-            (root / "inspections.json").read_bytes()
-        ).hexdigest(),
     )
     if calls and calls[-1].get("unlinked_inline_labels") and "answer" in receipt:
         receipt.update(status="needs_review", evidence_status="unlinked")

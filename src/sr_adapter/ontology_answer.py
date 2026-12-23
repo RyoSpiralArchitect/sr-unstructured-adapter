@@ -193,10 +193,10 @@ def read_ontology_answer(run, *, citation=None, database=None, source_out=None):
         if type(citation) is not int or not 1 <= citation <= len(entries):
             raise ValueError("Citation number is outside this answer")
         entries = [entries[citation - 1]]
-    if entries:
+    if entries or "route_proofs" in receipt:
         data = (root / "inspections.json").read_bytes()
         expected = receipt.get("inspections_sha256")
-        if expected is not None and hashlib.sha256(data).hexdigest() != expected:
+        if (expected is not None or "route_proofs" in receipt) and hashlib.sha256(data).hexdigest() != expected:
             raise ValueError("Saved citation inspections have changed")
         inspections = {canonical_json(v["reference"]): v for v in json.loads(data)}
         for entry in entries:

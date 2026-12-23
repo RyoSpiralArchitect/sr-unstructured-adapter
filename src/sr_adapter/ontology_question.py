@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
+from .knowledge import sha256
 from .knowledge_store import atomic_json
 from .local_ontology import _PinnedSearchCache, _inspection_loader, _reader, pin_ontology_targets
 from .ontology_context import pack_ontology_context
@@ -383,6 +384,7 @@ def answer_ontology_question(
     atomic_json(root / "history.json", history)
     atomic_json(root / "inspections.json", list(inspections.values()))
     receipt["inspection_count"] = len(inspections)
+    receipt["inspections_sha256"] = sha256((root / "inspections.json").read_bytes())
     atomic_json(root / "receipt.json", receipt)
     return receipt
 

@@ -6,9 +6,10 @@ A proof describes the simulation. Its references are not inspected citations.
 """
 
 from .approval_authority import (
-    _identifier, consumer_specs, scope_key, with_revocation_impact,
+    _identifier, _visible_grants, consumer_specs, scope_key, with_revocation_impact,
 )
 from .approval_history import without_revocation
+from .approval_time import instant
 from .knowledge import sha256
 from .tables import canonical_json
 
@@ -50,7 +51,8 @@ def _support(connection, grants, seeds):
         for term in grant.get("approval_check", {}).get("terms", ()):
             for field in ("decision", "changed_by"):
                 if field in term:
-                    links.add((key, term[field]["signer"]["grant_id"]))
+                    for event in (term[field], *term[field].get("guard_support", ())):
+                        links.add((key, event["signer"]["grant_id"]))
     values = sorted(seeds | {key for link in links for key in link})
     if not set(values) <= grants.keys():
         raise ValueError("Incomplete grant projection for route proof")
@@ -83,10 +85,23 @@ def _ref(graph, claim_id):
 class _Proof:
     """Deduplicate scoped events and claim references across the two walks."""
 
-    def __init__(self, result):
+    def __init__(self, result, histories):
         self.result = result
+        # Each dated guard reads only the last state change in its own
+        # scope. Permission-only records never become decision predecessors.
+        self.previous = {}
+        for audit in histories:
+            previous = None
+            for event in audit["events"]:
+                if previous and event["guard_at_event"]["derived"]:
+                    self.previous[scope_key(event["scope"]), event["at"]] = previous
+                if event["action_kind"] != "permission":
+                    previous = event
         self.edges = {edge["id"]: (f"arrow:{i}", edge) for i, edge in enumerate(result["edges"])}
         self.consumers = consumer_specs(result)
+        # Compound rules can bind conditions and exceptions to different
+        # scenario names even when all input values happen to be identical.
+        self.compound_facts = {b["edge_id"]: b["facts"] for b in result["bindings"] if len(b.get("facts", {})) > 1}
         self.arrows = {}
         self.events = {}
         self.identities = {}
@@ -111,6 +126,8 @@ class _Proof:
         if "rule_index" in edge:
             row["rule"] = self.rule(edge["rule_index"])
             row["warnings"] = self.result["rules"][edge["rule_index"]]["warnings"]
+        if identity in self.compound_facts:
+            row["fact_aliases"] = self.compound_facts[identity]
         if identity in self.result["source_actions"]:
             action = self.result["source_actions"][identity]
             if "source_constraints" in action:
@@ -145,6 +162,8 @@ class _Proof:
                 self.events[name]["revokes"] = "approval"
             if "expires_at" in value:
                 self.events[name]["expires_at"] = value["expires_at"]
+            if key in self.previous:
+                self.events[name]["guard_decision"] = self.event(self.previous[key], scope, seed=seed)
         return self.identities[key]
 
     def approval(self, audit):
@@ -184,13 +203,13 @@ class _Proof:
             view["consistency"] = info
         return view
 
-    def gate(self, check):
+    def gate(self, check, *, seed=False):
         terms = []
         for item in check["terms"]:
             term = dict(item)
             for field in ("decision", "changed_by"):
                 if field in item:
-                    term[field] = self.event(item[field], item["scope"], seed=False)
+                    term[field] = self.event(item[field], item["scope"], seed=seed)
             for field in ("authority_at_issue", "authority_at_query"):
                 if field in item:
                     term[field] = _check(item[field])
@@ -226,7 +245,9 @@ class _Proof:
             "comparison": impact["comparison"], "grant_id": root, "revocation": revocation,
             "cancellation": cancellation,
             "without_revocation": self.walk(control),
-            "gate_without_revocation": self.gate(impact["approval_without_revocation"]),
+            # At issuance the observed gate may only name the canceller.
+            # Seed the distinct signer and their ancestors in the control.
+            "gate_without_revocation": self.gate(impact["approval_without_revocation"], seed=True),
             "dependent_grants": len(impact["grants"]),
             "predecessors": {g["grant_id"]: g["path"][-2] for g in impact["grants"] if len(g["path"]) > 1},
             "grants": [{"without_revocation": a, "observed": b, "ids": ids} for (a, b), ids in groups.items()],
@@ -268,9 +289,9 @@ class _Proof:
         return rows, gates
 
 
-def build_route_proof(connection, result, inputs, signer, control, impact):
+def build_route_proof(connection, result, inputs, signer, control, impact, *, policy, replay):
     """Construct a content-addressed certificate without writing to the database."""
-    proof = _Proof(result)
+    proof = _Proof(result, (replay[0], *replay[2].values()))
     authority, history = result["authority"], result["approval_history"]
     validity = result["validity"]
     rule = proof.rule(validity["rule_index"])
@@ -291,7 +312,18 @@ def build_route_proof(connection, result, inputs, signer, control, impact):
     if impact is not None:
         body["impact"] = proof.impact(impact, control)
         grants = grants | impact["grants"]
+    # A downstream decision may itself read a prior decision signed by
+    # someone outside the impact set. Project only genuinely needed chains.
+    missing = proof.seeds - grants.keys()
+    if missing:
+        ledger = policy["authority_graph"]["grants"]
+        needed = {parent for key in missing for parent in ledger[key]["chain"]}
+        grants = grants | _visible_grants(ledger, needed, instant(history["as_of"]), replay[3])
     rows, gates = proof.ledger(connection, grants)
+    for event in proof.events.values():
+        if (event["signer"]["grant_id"] not in rows or event["arrow"] not in proof.sources
+                or proof.arrows[event["arrow"]].get("rule") not in proof.sources):
+            raise ValueError("Incomplete authority or source coverage for a proof event")
     focus = proof.focus
     for step in body["trace"]:
         focus[step["arrow"]] = None
