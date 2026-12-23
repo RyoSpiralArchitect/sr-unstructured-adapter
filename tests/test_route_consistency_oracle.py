@@ -203,3 +203,16 @@ def test_unreachable_blocked_and_over_bound_arrows_cannot_exhaust_unknown_limit(
     result = refine_route(graph, walk, policy=policy, facts=facts)
     assert result["route_state"] == "contradictory"
     assert result["consistency"]["status"] == "unsatisfiable"
+
+
+
+def test_post_arrival_loops_do_not_consume_unknowns():
+    graph, policy = _fixture([("A", "B", "x"), ("B", "D", "!x")] + [("D", "D", "y")] * 16)
+    for binding in policy["bindings"]:
+        if "y" in binding["facts"].values():
+            binding["facts"] = dict.fromkeys(binding["facts"], binding["edge_id"])
+    walk = guarded_diagram_route(graph, source_id="A", target_id="D", max_hops=3)
+    result = refine_route(graph, walk, policy=policy, facts={})
+    assert result["route_state"] == "contradictory"
+    assert result["consistency"]["unknowns"] == ["x"]
+    assert _check([("A", "B", "x"), ("B", "A", "!x")], target="A", hops=3) == "contradictory"

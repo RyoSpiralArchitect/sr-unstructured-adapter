@@ -171,6 +171,17 @@ def test_proposal_without_diagram_claims_still_archives_the_written_graph(tmp_pa
     route = find_ontology_route(db, **ref, source_id="B", target_id="C")
     assert route["storage"] == "sqlite" and route["edges"][0]["label"] == "reports"
     assert not any(item.get("claim_id") for item in route["nodes"] + route["edges"])
+    from sr_adapter.ontology_routes import bind_ontology_graph
+    from sr_adapter.ontology_tools import OntologyTools
+
+    policy = bind_ontology_graph(db, **ref, bindings=[{"edge_id": route["edges"][0]["id"], "unconditional": True}])
+    scenarios = {"legacy": {"collection": "default", "policy_id": policy["policy_id"],
+                            "source_id": "B", "target_id": "C", "facts": {}}}
+    tools = OntologyTools(db, ("default",), include_graphs=True, route_scenarios=scenarios)
+    result = tools.call("evaluate_ontology_route", {"collection": "default", "scenario": "legacy"})
+    assert result["route_state"] == "reachable" and result["review_required"]
+    assert result["graph"] == ref and result["inspect"] == []
+    assert result["edges"][0]["arrow_evidence"] == "no_citable_claim"
     with pytest.raises(ValueError):  # A appears only in the Markdown table.
         find_ontology_route(db, **ref, source_id="A", target_id="C")
     local = ingest_ontology_graphs(document, db, name="local")
@@ -276,3 +287,27 @@ def test_repeated_proposal_rechecks_graph_before_reusing_receipt(tmp_path):
         connection.execute(f'UPDATE "{table}" SET target_id=?', ("B",))
     with pytest.raises(ValueError):
         ingest_ontology_source(document, db, complete=no_retry, **options)
+
+
+
+def test_sqlite_cannot_promote_multiline_label_contents_to_an_arrow(tmp_path):
+    source, db = tmp_path / "label.md", tmp_path / "label.sqlite"
+    source.write_text("""```mermaid
+graph LR
+A -->|"test|foo
+X --> Y
+bar -->|test"| B
+```
+```mermaid
+graph LR
+A --> B
+click A "https://example.invalid/a--b"
+```""", encoding="utf-8")
+    ingest_ontology_graphs(source, db)
+    listing = list_ontology_graphs(db, name=source.name)
+    held, independent = listing["graphs"]
+    graph = inspect_ontology_graph(db, **listing["reference"], graph_id=held["graph_id"])
+    assert not graph["nodes"] and not graph["edges"]
+    assert graph["issues"][0]["code"] == "unsupported_multiline"
+    route = find_ontology_route(db, **listing["reference"], graph_id=independent["graph_id"], source_id="A", target_id="B")
+    assert route["storage"] == "sqlite" and len(route["edges"]) == 1 and route["review_required"]

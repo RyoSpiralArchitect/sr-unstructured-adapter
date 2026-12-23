@@ -11,7 +11,9 @@ from pathlib import Path
 import re
 import sqlite3
 
-from .approval_actions import action_constraints, approval_requirement, approval_validity, resolve_actions
+from .approval_actions import (
+    action_constraints, approval_requirement, approval_validity, delegated_provision, resolve_actions,
+)
 from .approval_authority import (
     compile_authority, history_matches, project_authority, scope_key, validate_authority, validate_consumer,
     validate_requirement, validate_signer, with_revocation_impact,
@@ -225,6 +227,11 @@ def _permission_warnings(value):
         target, *rule["subjects"], *rule["details"], *rule["qualifiers"], *rule.get("scope", [])
     )}
     warnings = set()
+    if _CONTRARY.search(pdf_layout_fold(target["exact"])):
+        warnings.add("contrary_wording")
+    if any(q["passage"] == target["passage"] and q["kind"] in ("condition", "exception")
+           and q["start"] < target["end"] and target["start"] < q["end"] for q in rule["qualifiers"]):
+        warnings.add("overlapping_target")
     for passage in passages(source["record"], source["table"]):
         if passage.id not in selected:
             continue
@@ -291,6 +298,8 @@ def _read_policy(connection, database, collection, policy_id):
         value = rules[index]["value"]
         scoped = declaration["profile"] in _SCOPED
         action = value["grounded_rule"].get("action", {})
+        if not action.get("requires_authority") and delegated_provision(value):
+            raise ValueError("A delegated approval provision requires a verified scoped action")
         if action.get("requires_authority") and not scoped:
             raise ValueError("Delegated source actions require a scoped authority policy")
         if scoped and action and "action_fact" not in item:
@@ -501,8 +510,11 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
     else:
         walk = guarded_diagram_route(evaluated, **scope)
         walk = refine_route(evaluated, walk, policy=policy, facts=facts)
+    selected = walk["route"] or walk["witness"]
+    missing_claim = selected and any("claim_id" not in edge for edge in selected["edges"])
     limited = walk.get("consistency", {}).get("status") == "limit_exceeded"
     return {**policy, **walk, "header": graph["header"], "source": graph["source"],
             "facts": {name: facts.get(name) for name in policy["fact_names"]}, "edges": edges,
-            "review_required": limited or bool(policy["issues"]) or walk["route_state"] == "unavailable"
-            or any(e["state"] == "unavailable" for e in edges)}
+            "review_required": limited or bool(policy["issues"] or missing_claim) or walk["route_state"] == "unavailable"
+            or any(e["state"] == "unavailable" for e in edges)
+            or any(step["state"] == "unavailable" for step in walk.get("trace", ()))}

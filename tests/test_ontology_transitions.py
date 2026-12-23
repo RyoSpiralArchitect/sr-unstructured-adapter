@@ -236,3 +236,40 @@ def test_overwritten_unknown_does_not_consume_an_initial_column(workflow, monkey
     assert info["example_completion"] == {"y": False}
     assert info["assignment_count"] == 2 and info["feasible_assignment_count"] == 1
     assert _run(db, key, y=False)["route_state"] == "reachable"
+
+
+
+def test_unknown_detour_can_defeat_a_contradiction_but_never_write_the_trace(workflow, monkeypatch):
+    db, key = workflow(("A --> B", "b1"), ("B --> D", "b2"),
+                       ("A --> U", None), ("U --> V", "open"), ("V --> D", "b4"))
+    before = _run(db, key, y=False)
+    assert before["route_state"] == "contradictory"
+    graph = before["graph"]
+    items = before["bindings"]
+    setter, = (b for b in items if b.get("unconditional"))
+    setter["effects"] = {"y": True}
+    key = bind_ontology_graph(db, **graph, bindings=items)["policy_id"]
+    checked = evaluate_ontology_route(db, policy_id=key, source_id="A", target_id="D", facts={"y": False}, max_hops=3)
+    assert checked["route_state"] == checked["consistency"]["status"] == "unavailable"
+    assert checked["route"] is None and checked["review_required"]
+    assert [row["state"] for row in checked["trace"]] == ["unavailable", "open", "blocked"]
+    assert all(not row["applied"] and row["before"] == row["after"] for row in checked["trace"])
+    items.append({"edge_id": before["edges"][2]["id"], "unconditional": True})
+    control = bind_ontology_graph(db, **graph, bindings=items)["policy_id"]
+    assert _run(db, control, y=False)["route_state"] == "reachable"
+    # The proof pass shares the original budget. Exhaustion cannot certify a contradiction.
+    monkeypatch.setattr("sr_adapter.route_transitions.MAX_ARCS", 5)
+    limited = _run(db, key, y=False)
+    assert limited["route_state"] == "undetermined" and limited["consistency"]["status"] == "limit_exceeded"
+
+
+def test_an_opaque_visit_after_a_write_is_reported_even_if_a_later_step_blocks(workflow, tmp_path):
+    db, graph, bindings, _ = _policy(workflow, ("A --> B", "open"), ("B --> C", "b1"), ("C --> D", "b1"))
+    _, refs, ids = make_rules(tmp_path, db)
+    bindings[0]["effects"] = {"x": False}
+    bindings[1].update(rule=refs["prohibited"], facts={ids["prohibited"]["停止中"]: "x"})
+    key = bind_ontology_graph(db, **graph, bindings=bindings)["policy_id"]
+    result = _run(db, key, x=True)
+    assert [edge["state"] for edge in result["edges"]] == ["open", "blocked", "open"]
+    assert [step["state"] for step in result["trace"]] == ["open", "unavailable", "blocked"]
+    assert result["route_state"] == "blocked" and result["review_required"]

@@ -448,6 +448,10 @@ With a known false initial approval it is `blocked`.
   A witness is hypothetical throughout. It can show a projected change
   after a pending check, with `applied: false`. A blocked or unavailable
   guard freezes all subsequent updates on that diagnostic walk.
+  Before declaring a contradiction, the search also checks whether
+  allowing those unavailable steps and their declared effects could make
+  a detour feasible. This check shares the expansion budget, can withhold
+  a contradiction, and never writes to the diagnostic trace.
   A completion fills initial unknowns only.
 - The search keeps separate visits to a node with different assignments.
   A return to the start still requires a real arrow. Beyond 1,024 search
@@ -516,7 +520,11 @@ Inspect `grounded_rule.proposed_action`, `grounded_rule.action.status`, and
 the exact target `source_span`. A null proposal produces no action. Verification
 is limited to direct Japanese forms in one PDF passage or supported OCR
 reading, with simple participants, a clear ending and covered conditions.
-It checks the whole passage, including text outside the proposed target.
+It checks the entire numbered article in the source record, including
+draft headings, nested exceptions and duplicate article numbers. Decimal,
+full-width and common kanji numbers are compared by value. A topic ending
+in は or が must identify a supported role or actor ID. Unrecognized
+circumstances such as 緊急時は must stay under review.
 Ambiguous forms, unsupported scopes, drafts, modal mismatches and missing
 guard formulas can leave a proposal `withheld`. A verified step models
 the rule when traversed. It cannot establish an actual event or obligation.
@@ -946,7 +954,19 @@ a configured name and collection. In `scoped_approval` mode, follow
 `support_inspect_indices` to inspect the relevant decisions, ledger arrows
 and rules. `authorization_origin` distinguishes a host declaration from
 a source rule with its own `requirement_rule_inspect_index`. Review the
-inspection budget when comparing several paths.
+inspection budget when comparing several paths. An event guard that reads
+history-derived facts also links the preceding decision in the same scope,
+skipping permissions. This includes the prior actor's authority chain when
+a different signer cancels the decision.
+
+Preview and execution each verify the configured scenarios against their own
+pinned SQLite view. An unknown policy, endpoint or input returns
+`scenario_unavailable` before any model call. The host reuses the checked
+results within one session. The model still spends one action per requested
+scenario, and only requested results enter its context.
+The tool returns the pinned `graph` and an edge-local `fact_aliases` mapping.
+A historical diagram without arrow claims retains its written topology.
+A selected arrow marked `no_citable_claim` requires review.
 The tool's zero-based `edge_indices` select entries in `edges`. The
 `arrow_inspect_index` and `rule_inspect_index` select actions in `inspect`
 even when a local claim ID occurs in multiple documents. `fact_aliases`
