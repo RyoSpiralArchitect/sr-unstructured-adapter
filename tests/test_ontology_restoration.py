@@ -358,3 +358,30 @@ def test_effective_approval_is_enough_for_the_normal_route_only(book):
     alternatives = _proof(db, dict(case, target_id="K"), forward=_next([deemed, explicit]))["restoration"]["forward"]
     ((choice,),) = alternatives["plans"]
     assert alternatives["candidates"][choice]["action_kind"] == "execution"
+
+
+def test_eight_level_demo_verifies_omissions_and_preserves_the_original_db(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from demo_route_restoration import evaluate_cases, make_fixture
+
+    directory = tmp_path / "search"
+    assert make_fixture(directory)["provider_calls"] == 0
+    database = directory / "routes.sqlite"
+    original = sha256(database.read_bytes())
+    report = evaluate_cases(directory, with_reissue=True)
+    assert sha256(database.read_bytes()) == original
+    names = ("eight", "alpha", "beta", "gamma")
+    assert [report[name]["minimum_omissions"] for name in names] == [1, 1, 0, 2]
+    assert [report[name]["minimum_approvals"] for name in names] == [None, None, 0, None]
+    assert [report[name]["forward_checks"] for name in names] == [18, 18, 1, 36]
+    assert [report[name]["separate_ledger"]["minimum_approvals"] for name in names] == [9, 9, 0, 10]
+    assert all(report[name]["separate_ledger"]["confirmed"] == "reachable" for name in names)
+    gamma = json.loads((directory / "restoration/gamma-proof.json").read_bytes())
+    past = gamma["restoration"]["historical"]
+    ((left, right),) = past["plans"]
+    assert {gamma["events"][i]["signer"]["actor_id"] for i in (left, right)} == {"J", "P8D7"}
+    assert {len(past["candidates"][i]["via"]) for i in (left, right)} == {4, 8}
+    assert all(trial["outcome"] == "blocked" for trial in past["trials"][:-1])
+    assert report["gamma"]["separate_ledger"]["trials"] == 1024
