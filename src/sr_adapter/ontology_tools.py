@@ -1,6 +1,7 @@
 """Provider-neutral ontology tools bound to one local database by trusted code."""
 
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass, field
 from sqlite3 import Connection
 
@@ -14,6 +15,7 @@ from .local_ontology import (
     search_ontology,
 )
 from .ontology_graph_tools import GRAPH_READS, diagram_text_context, graph_definitions, graph_navigation
+from .ontology_route_tools import ROUTE_TOOL, route_definition, route_navigation, validate_route_scenarios
 from .relation_agent import RelationEvidenceTools, _failure
 from .tables import canonical_json
 
@@ -23,6 +25,8 @@ class OntologyTools(RelationEvidenceTools):
     """Reuse the host allowlist, argument validator and response-budget contract."""
 
     include_graphs: bool = field(default=False, kw_only=True)
+    route_scenarios: dict | None = field(default=None, kw_only=True, repr=False, compare=False)
+    _pinned_routes: dict = field(default_factory=dict, init=False, repr=False, compare=False)
     _pinned_cache: _PinnedSearchCache | None = field(
         default=None, repr=False, compare=False
     )
@@ -34,6 +38,19 @@ class OntologyTools(RelationEvidenceTools):
         super().__post_init__()
         if type(self.include_graphs) is not bool:
             raise ValueError("Use a boolean to enable diagram navigation")
+        object.__setattr__(self, "route_scenarios", validate_route_scenarios(
+            self.route_scenarios, collections=self.collections, include_graphs=self.include_graphs
+        ))
+
+    def _prepare_routes(self):
+        """Resolve host scenarios once on the question snapshot, before calling a model."""
+        if self._connect is None:
+            raise ValueError("Scenario preparation requires a pinned view")
+        for name, spec in (self.route_scenarios or {}).items():
+            result = self.call(ROUTE_TOOL, {"collection": spec["collection"], "scenario": name})
+            if result.get("status") != "complete":
+                raise ValueError("A host scenario is unavailable on the pinned view")
+            self._pinned_routes[name] = result
 
     def definitions(self):
         collection = {"type": "string", "enum": list(self.collections)}
@@ -97,6 +114,8 @@ class OntologyTools(RelationEvidenceTools):
             },
         }
         graphs = graph_definitions({"collection": collection, "name": name, "snapshot_id": snapshot}) if self.include_graphs else []
+        if self.route_scenarios:
+            graphs.append(route_definition(collection, self.route_scenarios))
         return [
             {
                 "name": tool,
@@ -165,7 +184,16 @@ class OntologyTools(RelationEvidenceTools):
         if invalid is not None:
             return invalid
         try:
-            if name in GRAPH_READS:
+            if name == ROUTE_TOOL:
+                scenario = arguments["scenario"]
+                spec = self.route_scenarios[scenario]
+                if arguments["collection"] != spec["collection"]:
+                    return _failure("collection_not_allowed", "Scenario outside this collection.")
+                if scenario in self._pinned_routes:
+                    # History compaction must not modify a later call's references.
+                    return deepcopy(self._pinned_routes[scenario])
+                result = route_navigation(self.database, scenario, spec, connect=self._connect)
+            elif name in GRAPH_READS:
                 result = graph_navigation(self.database, name, arguments, connect=self._connect)
             elif name == "compare_ontology_claims":
                 from .ontology_compare import compare_ontology_claims

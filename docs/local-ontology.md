@@ -213,6 +213,139 @@ sr-adapt knowledge ontology ask --database flow.sqlite --target approval-flow.md
   '2つの図でAからCへの最短経路はどう違いますか。各矢印の根拠行と条件を示してください。'
 ```
 
+### Conditional routes with v14 rules
+
+A plain `route` follows the drawing. A `guarded-route` evaluates a policy the
+host has explicitly bound to that drawing. Each arrow is either declared
+unconditional, bound to one version 14 claim, or unavailable. A label never
+creates a binding. The result describes a scenario on this graph and confers
+no real-world authorization.
+
+The [example drawing](../examples/guarded-approval.md) shows two ways to get
+from A (application) to C (permission). Use a one-page, selectable-text
+`permissions.pdf` with exactly these two lines.
+
+```text
+第１条 承認済みの場合に限り、通常経路で撮影を許可する。ただし凍結中は対象外。
+第２条 特別承認済みの場合に限り、特例経路で撮影を許可する。
+```
+
+From the source tree, ingest the chart and rules once. The PDF command with
+`--execute` sends this synthetic document to Luna. For databases that already
+contain both sources, start at the Python command.
+
+```sh
+sr-adapt knowledge ontology ingest-graphs examples/guarded-approval.md --database routes.sqlite
+sr-adapt knowledge ontology ingest permissions.pdf --database routes.sqlite \
+  --proposal-version 14 --model gpt-6-luna --execute
+python scripts/demo_guarded_routes.py --database routes.sqlite --out demo
+```
+
+The [example script](../scripts/demo_guarded_routes.py) checks this specific
+drawing, source text, targets, and fact polarities before binding. If extraction
+differs, inspect the claims and qualifiers. The script writes the policy to
+SQLite and the bindings and four named scenarios to a new folder. Copy the
+printed policy ID to `POLICY`. The following commands run locally.
+
+```sh
+sr-adapt knowledge ontology inspect-policy --database routes.sqlite --policy-id "$POLICY"
+echo '{"approved":true,"frozen":true,"special":true}' | \
+  sr-adapt knowledge ontology guarded-route --database routes.sqlite --policy-id "$POLICY" \
+    --source-id A --target-id C --facts -
+```
+
+| approved | frozen | special | Selected route | Explanation |
+|---|---|---|---|---|
+| true | false | false | A → B → C | Article 1 applies |
+| false | false | false | blocked | Neither permission applies |
+| null | false | false | undetermined | Approval is unknown |
+| true | true | true | A → B → D → C | Article 1 excludes the case and Article 2 independently applies |
+| true | true | false | blocked | The exclusion grants nothing |
+| null | false | true | A → B → D → C | The longer route is fully open |
+
+#### Binding other documents
+
+Use `inspect-graph` to select each `edges[].id`. For the rules, use `search`
+and `inspect` to copy the exact claim reference and the `operator == "fact"`
+node IDs in `value.grounded_rule.condition_logic.nodes`. Check the quotes,
+conditions and exclusions. Supply a JSON array shaped like this example,
+replacing all placeholders with those IDs.
+
+```json
+[
+  {"edge_id": "<first arrow>", "unconditional": true},
+  {"edge_id": "<second arrow>",
+   "rule": {"collection": "default", "name": "rules.pdf", "snapshot_id": "<rule snapshot>",
+            "kind": "claim", "id": "<claim>"},
+   "facts": {"<approval fact>": "approved", "<freeze fact>": "frozen"}}
+]
+```
+
+```sh
+sr-adapt knowledge ontology bind-graph --database routes.sqlite --name workflow.md \
+  --snapshot-id "$SNAPSHOT" --graph-id "$GRAPH" --bindings bindings.json
+```
+
+The SHA-256 policy ID pins the drawing, rule references, and mappings within
+one collection. Reordering the entries leaves the ID unchanged. After source
+revisions, the old ID still selects its historical inputs. Review the new
+sources and bind again to use the changes. The limit is 1,000 bindings,
+1 MiB and 12 distinct rule claims. Each fact ID in a rule requires a unique
+host input name within that binding. Reusing a name across arrows deliberately
+shares that scenario value. Omitted and null inputs are unknown. Unknown keys
+and non-Boolean values other than null are rejected. Evaluation never writes
+scenario values into the ontology.
+
+In Python, use `bind_ontology_graph`, `inspect_ontology_policy` and
+`evaluate_ontology_route` from `sr_adapter.ontology_routes`. Each result
+retains the pinned graph and `rules`. Follow `edges[].anchor` to the source
+line and `edges[].rule_index` to the selected rule's reference, target,
+qualifiers and original spans. `evaluation` reports the underlying claim
+assessment, while `state` and `reason` describe that arrow under the policy.
+
+- Only applicable asserted permissions or explicitly unconditional arrows
+  open. An applicable prohibition blocks. An inactive prohibition supplies
+  no permission. A review hold, unsupported modality, or missing binding
+  leaves the arrow unavailable. The route layer also flags common contrary,
+  draft and unrepresented proviso wording in the selected passages.
+  These conservative checks are incomplete and can flag quoted wording.
+- Search prefers an entirely open walk, then the shortest length, then source
+  order. If none is open, `route` is null. A diagnostic `witness` can explain
+  an `undetermined`, `unavailable` or `blocked` alternative, in that order.
+  Each arrow uses three-valued evaluation independently. A witness does not
+  prove that all missing facts can be satisfied together. With no structural
+  walk within `max_hops` (default 8, range 1–32), the state is
+  `not_found_within_limit`. Check diagram issues and `review_required`.
+
+#### Asking about named scenarios
+
+```sh
+sr-adapt knowledge ontology ask --database routes.sqlite --graphs --scenarios demo/scenarios.json \
+  --target guarded-approval.md --target permissions.pdf \
+  'approved・unapproved・unknown・exception の経路を比較し、矢印と各条を引用してください。'
+```
+
+This previews the question. `--execute` sends the question, requested scenario
+data and retrieved evidence to the provider and saves the session locally.
+The host supplies 1–12 named scenarios (up to 64 KiB) via `--scenarios` or
+`route_scenarios=` with `include_graphs=True` in Python. Each name maps to
+`collection`, `policy_id`, `source_id`, `target_id`, `facts` and optional
+`max_hops`. The model can select only a configured name and collection.
+Preview and execution each verify the configured scenarios against their own
+pinned SQLite view. An unknown policy, endpoint or input returns
+`scenario_unavailable` before any model call. The host reuses the checked
+results within one session. The model still spends one action per requested
+scenario, and only requested results enter its context.
+The tool returns the pinned `graph` and an edge-local `fact_aliases` mapping.
+A historical diagram without arrow claims retains its written topology.
+A selected arrow marked `no_citable_claim` requires review.
+The tool's zero-based `edge_indices` select entries in `edges`. The
+`arrow_inspect_index` and `rule_inspect_index` select actions in `inspect`
+even when a local claim ID occurs in multiple documents. Only inspecting
+a claim makes it available for citation. Review the recorded scenario
+calls alongside the answer because citation linking verifies references
+and does not grade the explanation.
+
 ## Local OCR and mixed PDFs
 
 ```bash

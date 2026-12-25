@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import hashlib
 import json
 import os
+import sqlite3
 from pathlib import Path
 import uuid
 
@@ -13,10 +14,12 @@ from .knowledge_store import atomic_json
 from .local_ontology import pin_ontology_targets
 from .ontology_question import (
     _question_snapshot,
+    _question_tools,
     _WalSnapshotUnavailable,
     answer_ontology_question,
     question_response,
 )
+from .ontology_route_tools import validate_route_scenarios
 from .semantic_proposal_runtime import RESPONSES_URL
 from .tables import canonical_json
 
@@ -148,6 +151,7 @@ def ask_ontology(
     max_rounds=6,
     snapshot_mode="copy",
     include_graphs=False,
+    route_scenarios=None,
     api_key=None,
     transport=None,
 ):
@@ -160,6 +164,9 @@ def ask_ontology(
         raise ValueError("Use a boolean to enable diagram navigation")
     if snapshot_mode not in ("copy", "wal"):
         raise ValueError("Use copy or wal snapshot mode")
+    route_scenarios = validate_route_scenarios(
+        route_scenarios, collections=(collection,), include_graphs=include_graphs
+    )
     targets = tuple(targets)
     if len(targets) > MAX_INSPECTIONS:
         return {
@@ -169,20 +176,24 @@ def ask_ontology(
             "max_targets": MAX_INSPECTIONS,
         }
     if not execute:
-        # A copy-mode preview only needs a short target lookup. For WAL, open the
-        # same kind of read view as execution so an unavailable mode fails early.
+        # Named routes and targets must refer to the same pinned view.
         snapshot = (
-            _question_snapshot(database, "wal") if snapshot_mode == "wal"
-            else nullcontext((database, None))
+            _question_snapshot(Path(database).expanduser().resolve(), snapshot_mode)
+            if route_scenarios or snapshot_mode == "wal" else nullcontext((database, None))
         )
         try:
             with snapshot as (read_database, connect):
                 scopes = pin_ontology_targets(
                     read_database, collection=collection, names=targets, _connect=connect
                 )
+                if route_scenarios:
+                    try:
+                        _question_tools(read_database, connect, (collection,), include_graphs, route_scenarios)
+                    except ValueError:
+                        return {"status": "failed", "reason": "scenario_unavailable", "model_calls": 0}
         except _WalSnapshotUnavailable:
             return {"status": "failed", "reason": "wal_snapshot_unavailable", "model_calls": 0}
-        except ValueError:
+        except (ValueError, sqlite3.Error):
             return {
                 "status": "failed",
                 "reason": "target_unavailable",
@@ -194,6 +205,7 @@ def ask_ontology(
             "model_calls": 0,
             "max_model_calls": max_rounds,
             "target_sources": scopes,
+            **({"route_scenarios": sorted(route_scenarios)} if route_scenarios else {}),
             **({"include_graphs": True} if include_graphs else {}),
             **({"snapshot_mode": "wal"} if snapshot_mode == "wal" else {}),
         }
@@ -220,6 +232,7 @@ def ask_ontology(
             max_inspections=MAX_INSPECTIONS,
             snapshot_mode=snapshot_mode,
             include_graphs=include_graphs,
+            route_scenarios=route_scenarios,
             complete=lambda request: _call_openai(request, client, secret, root, calls),
         )
     known = {

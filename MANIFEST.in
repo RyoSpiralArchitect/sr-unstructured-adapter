@@ -50,4 +50,6 @@ include scripts/probe_narrative_relations.py
 recursive-include docs/validation/narrative-foundry-2026-10-17 *
 
 include examples/approval-flow.md
+include examples/guarded-approval.md
+include scripts/demo_guarded_routes.py
 include docs/local-ontology.md

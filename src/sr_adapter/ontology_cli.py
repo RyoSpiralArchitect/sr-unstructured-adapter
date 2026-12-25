@@ -6,12 +6,21 @@ import sys
 import uuid
 
 
-_GRAPH_READS = {
+_GRAPH_COMMANDS = {
     "graphs": "List the diagrams in one document version",
     "inspect-graph": "Read the authored nodes, arrows and evidence of one diagram",
     "neighbors": "Read incoming or outgoing arrows for one local node ID",
     "route": "Find one shortest directed route in one diagram",
+    "bind-graph": "Bind a diagram's arrows to a local route policy",
+    "inspect-policy": "Read a saved route policy and its pinned bindings",
+    "guarded-route": "Evaluate a route with a saved policy and supplied facts",
 }
+
+
+def _graph_options(command):
+    command.add_argument("--graphs", action="store_true", help="Enable diagram navigation tools")
+    command.add_argument("--scenarios", type=Path,
+                         help="JSON object of named route scenarios, up to 64 KiB (requires --graphs, use - for stdin)")
 
 
 def add_parser(commands):
@@ -20,18 +29,27 @@ def add_parser(commands):
 
     parser = commands.add_parser("ontology", help="Ingest raw sources into one reusable local SQLite ontology")
     sub = parser.add_subparsers(dest="ontology_command", required=True)
-    for action, help_text in _GRAPH_READS.items():
+    for action, help_text in _GRAPH_COMMANDS.items():
         command = sub.add_parser(action, help=help_text)
         command.add_argument("--database", required=True, type=Path)
         command.add_argument("--collection", default="default")
-        command.add_argument("--name", required=True)
-        command.add_argument("--snapshot-id", required=action != "graphs")
-        if action != "graphs":
-            command.add_argument("--graph-id", required=True)
+        if action in {"inspect-policy", "guarded-route"}:
+            command.add_argument("--policy-id", required=True)
+        else:
+            command.add_argument("--name", required=True)
+            command.add_argument("--snapshot-id", required=action != "graphs")
+            if action != "graphs":
+                command.add_argument("--graph-id", required=True)
+        if action == "bind-graph":
+            command.add_argument("--bindings", type=Path, required=True,
+                                 help="JSON array of edge bindings, up to 1 MiB (use - for stdin)")
+        if action == "guarded-route":
+            command.add_argument("--facts", type=Path, required=True,
+                                 help="JSON map of policy fact names to true, false or null, up to 64 KiB (use - for stdin)")
         if action == "neighbors":
             command.add_argument("--node-id", required=True)
             command.add_argument("--direction", choices=("outgoing", "incoming", "both"), default="outgoing")
-        if action == "route":
+        if action in {"route", "guarded-route"}:
             command.add_argument("--source-id", required=True)
             command.add_argument("--target-id", required=True)
             command.add_argument("--max-hops", type=int, default=8, help="1..32 directed arrows (default 8)")
@@ -97,7 +115,7 @@ def add_parser(commands):
             command.add_argument("run_id")
         if name in {"tools", "call"}:
             command.add_argument("--collections", nargs="+", required=True)
-            command.add_argument("--graphs", action="store_true", help="Enable diagram navigation tools")
+            _graph_options(command)
         if name == "call":
             command.add_argument("tool")
             command.add_argument("--arguments", type=Path, required=True, help="JSON object of tool arguments")
@@ -117,7 +135,7 @@ def add_parser(commands):
     ask.add_argument("--max-rounds", type=int, default=6)
     ask.add_argument("--snapshot-mode", choices=("copy", "wal"), default="copy",
                      help="Pin a private database copy (default) or a read transaction on a local WAL database")
-    ask.add_argument("--graphs", action="store_true", help="Enable diagram navigation tools")
+    _graph_options(ask)
     ask.add_argument("--execute", action="store_true", help="Send the question and retrieved evidence to OpenAI")
     ask.add_argument("--json", action="store_true", help="Emit the answer and citations as JSON")
     show = sub.add_parser("show-answer", help="Read an answer and its saved citations offline")
@@ -126,6 +144,38 @@ def add_parser(commands):
     show.add_argument("--database", type=Path, help="Original ontology database when exporting a source")
     show.add_argument("--source-out", type=Path, help="Export the selected citation's archived source to a new file")
     show.add_argument("--json", action="store_true", help="Emit the answer and citations as JSON")
+
+
+def _read_json(path, expected, *, limit=64 * 1024):
+    """Bound host inputs and reject ambiguous keys at every object depth."""
+
+    def unique_keys(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("JSON keys must occur once")
+        return values
+
+    def invalid_constant(_):
+        raise ValueError("Expected a finite JSON number")
+
+    source = nullcontext(sys.stdin.buffer) if path == Path("-") else path.open("rb")
+    with source as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("JSON input exceeds the byte limit")
+    value = json.loads(raw, object_pairs_hook=unique_keys, parse_constant=invalid_constant)
+    if not isinstance(value, expected):
+        raise ValueError("Unexpected JSON input type")
+    return value
+
+
+def _graph_kwargs(args):
+    options = {"include_graphs": args.graphs}
+    if args.scenarios is not None:
+        if not args.graphs:
+            raise ValueError("--scenarios requires --graphs")
+        options["route_scenarios"] = _read_json(args.scenarios, dict)
+    return options
 
 
 def handle(args):
@@ -145,7 +195,15 @@ def handle(args):
                                           name=args.name, expected_snapshot=args.expected_snapshot)
         except DiagramInputError as error:
             return {"status": "failed", "error_type": "DiagramInputError", "message": str(error)}
-    if command in _GRAPH_READS:
+    if command == "inspect-policy":
+        from .ontology_routes import inspect_ontology_policy
+        return inspect_ontology_policy(args.database, collection=args.collection, policy_id=args.policy_id)
+    if command == "guarded-route":
+        from .ontology_routes import evaluate_ontology_route
+        return evaluate_ontology_route(args.database, collection=args.collection, policy_id=args.policy_id,
+                                       source_id=args.source_id, target_id=args.target_id, max_hops=args.max_hops,
+                                       facts=_read_json(args.facts, dict))
+    if command in _GRAPH_COMMANDS:
         from .ontology_graphs import (
             find_ontology_route, inspect_ontology_graph, list_ontology_graphs, ontology_graph_neighbors,
         )
@@ -153,6 +211,9 @@ def handle(args):
         if command == "graphs":
             return list_ontology_graphs(args.database, **scope)
         scope["graph_id"] = args.graph_id
+        if command == "bind-graph":
+            from .ontology_routes import bind_ontology_graph
+            return bind_ontology_graph(args.database, **scope, bindings=_read_json(args.bindings, list, limit=1024 * 1024))
         if command == "inspect-graph":
             return inspect_ontology_graph(args.database, **scope)
         if command == "neighbors":
@@ -167,7 +228,7 @@ def handle(args):
         receipt = ask_ontology(
             args.database, collection=args.collection, targets=args.target, question=args.question,
             destination=destination, execute=args.execute, max_rounds=args.max_rounds,
-            snapshot_mode=args.snapshot_mode, include_graphs=args.graphs,
+            snapshot_mode=args.snapshot_mode, **_graph_kwargs(args),
         )
         if "inspections_sha256" in receipt:
             return read_ontology_answer(destination)
@@ -219,26 +280,15 @@ def handle(args):
     if command == "evaluate":
         from .local_ontology import evaluate_ontology_claim
 
-        def unique_facts(pairs):
-            values = dict(pairs)
-            if len(values) != len(pairs):
-                raise ValueError("Fact IDs must occur once")
-            return values
-
-        source = nullcontext(sys.stdin.buffer) if args.facts == Path("-") else args.facts.open("rb")
-        with source as stream:
-            raw = stream.read(65537)
-        if len(raw) > 65536:
-            raise ValueError("Fact input exceeds 64 KiB")
         return evaluate_ontology_claim(args.database, collection=args.collection, name=args.name, snapshot_id=args.snapshot_id,
-                                       id=args.id, facts=json.loads(raw, object_pairs_hook=unique_facts))
+                                       id=args.id, facts=_read_json(args.facts, dict))
     if command == "status":
         from .ontology_ingest import ontology_ingestion_status
         return ontology_ingestion_status(args.database, args.run_id)
     if command == "recover":
         from .ontology_recovery import recover_ontology_ingestion
         return recover_ontology_ingestion(args.database, args.run_id, expected_snapshot=args.expected_snapshot)
-    tools = OntologyTools(args.database, tuple(args.collections), include_graphs=args.graphs)
+    tools = OntologyTools(args.database, tuple(args.collections), **_graph_kwargs(args))
     if command == "tools":
         return {"status": "complete", "tools": tools.definitions()}
     with args.arguments.open("rb") as stream:

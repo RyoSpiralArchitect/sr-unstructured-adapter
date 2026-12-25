@@ -20,6 +20,7 @@ from .ontology_response import (
     validate_target_sources,
 )
 from .ontology_graph_tools import GRAPH_READS, compact_graph_history
+from .ontology_route_tools import ROUTE_GUIDANCE, ROUTE_TOOL
 from .ontology_tools import OntologyTools
 from .tables import canonical_json
 
@@ -75,6 +76,17 @@ def _question_snapshot(database, mode):
         yield copied, connect
 
 
+def _question_tools(database, connect, collections, include_graphs, scenarios):
+    tools = OntologyTools(
+        database, collections, max_results=10, max_response_bytes=1024 * 1024,
+        _pinned_cache=_PinnedSearchCache(), _connect=connect,
+        include_graphs=include_graphs, route_scenarios=scenarios,
+    )
+    if scenarios:
+        tools._prepare_routes()
+    return tools
+
+
 def answer_ontology_question(
     database,
     *,
@@ -90,6 +102,7 @@ def answer_ontology_question(
     max_context_bytes=2 * 1024 * 1024,
     snapshot_mode="copy",
     include_graphs=False,
+    route_scenarios=None,
 ):
     """The trusted host supplies a model callable; there are no implicit network calls.
 
@@ -135,7 +148,8 @@ def answer_ontology_question(
     ):
         raise ValueError("Target source outside allowed collections")
     configured = OntologyTools(
-        database, tuple(collections), max_results=10, max_response_bytes=1024 * 1024
+        database, tuple(collections), max_results=10, max_response_bytes=1024 * 1024,
+        include_graphs=include_graphs, route_scenarios=route_scenarios,
     )
     root = Path(destination)
     root.mkdir(parents=True, exist_ok=False)
@@ -158,6 +172,8 @@ def answer_ontology_question(
     }
     if include_graphs:
         receipt["include_graphs"] = True
+    if configured.route_scenarios:
+        receipt["route_scenarios"] = sorted(configured.route_scenarios)
     atomic_json(root / "receipt.json", receipt)
     try:
         with _question_snapshot(configured.database, snapshot_mode) as (read_database, connect):
@@ -175,15 +191,12 @@ def answer_ontology_question(
                     receipt.update(reason="target_unavailable")
                     raise
                 receipt["target_sources"] = target_sources
-            tools = OntologyTools(
-                read_database,
-                configured.collections,
-                max_results=10,
-                max_response_bytes=1024 * 1024,
-                _pinned_cache=_PinnedSearchCache(),
-                _connect=connect,
-                include_graphs=include_graphs,
-            )
+            try:
+                tools = _question_tools(read_database, connect, configured.collections, include_graphs,
+                                        configured.route_scenarios)
+            except ValueError:
+                receipt.update(reason="scenario_unavailable")
+                raise
             for turn in range(max_rounds):
                 request = {
                     "guidance": GUIDANCE + (
@@ -193,7 +206,7 @@ def answer_ontology_question(
                         "keep labels on their arrows and distinguish direct arrows from composed routes. "
                         "For a comparison confined to named diagrams, check all those diagrams for differences."
                         if include_graphs else ""
-                    ),
+                    ) + (ROUTE_GUIDANCE if configured.route_scenarios else ""),
                     "question": question,
                     "tools": tools.definitions(),
                     "history": history,
@@ -301,10 +314,10 @@ def answer_ontology_question(
                         )
                     if (
                         result.get("status") == "complete"
-                        and name in ("compare_ontology_claims", "inspect_ontology_path", *GRAPH_READS)
+                        and name in ("compare_ontology_claims", "inspect_ontology_path", ROUTE_TOOL, *GRAPH_READS)
                     ):
                         discovered.update(_key(ref) for ref in result.get("references", ()))
-                        if name in GRAPH_READS:
+                        if name == ROUTE_TOOL or name in GRAPH_READS:
                             compact_graph_history(result)
                     if (
                         result.get("status") == "complete"
