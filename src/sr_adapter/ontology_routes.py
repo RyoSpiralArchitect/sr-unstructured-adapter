@@ -1,4 +1,4 @@
-"""Content-addressed, host-declared links between diagram arrows and v14 PDF rules.
+"""Content-addressed, host-declared links between diagram arrows and PDF rules.
 
 Bindings pin both sources. Scenario facts are caller inputs and are never
 written to the ontology. A successful walk is relative to this policy only.
@@ -11,8 +11,10 @@ from pathlib import Path
 import re
 import sqlite3
 
+from .approval_actions import approval_validity, resolve_actions
+from .approval_history import read_history, store_history
 from .diagram_traversal import guarded_diagram_route
-from .grounded_rules import BOUNDARY_LOGIC_AUTHOR
+from .grounded_rules import ACTION_AUTHOR, BOUNDARY_LOGIC_AUTHOR
 from .knowledge import sha256
 from .local_ontology import (
     MAX_BATCH_INSPECTIONS, _collection, _evaluate_inspection, _inspection_loader, _name, _reader,
@@ -27,6 +29,8 @@ from .tables import canonical_json
 
 _PROFILE = "ontology_route_policy/1"
 _TRANSITIONS = "ontology_route_policy/2"
+_SOURCE_ACTIONS = "ontology_route_policy/3"
+_TIMED_ACTIONS = "ontology_route_policy/4"
 _SQL = ("CREATE TABLE sro_route_policies (policy_id TEXT PRIMARY KEY NOT NULL, "
         "collection TEXT NOT NULL, declaration BLOB NOT NULL)")
 _MAX_BYTES = 1024 * 1024
@@ -45,12 +49,31 @@ _STATE_GUIDANCE = (
 )
 
 
+_ACTION_GUIDANCE = (
+    "In {mode} mode facts and top-level edges are initial. Follow the trace in order. The host "
+    "binds a variable. Verified source wording determines the simulated effect after the guard passes. "
+    "Permission never changes approval. Execution models an approval step. Deeming confers effective "
+    "approval without an approval act. Revocation clears it. No real events or authority are established. "
+    "Only route is traversable. A witness may project a successful prefix before a later block. "
+    "Inspect each source rule and arrow before citing it."
+)
+
+
 def _policy_schema(connection, *, create=False):
     schema = connection.execute("SELECT sql FROM sqlite_master WHERE name='sro_route_policies'").fetchone()
     if schema is None and create:
         connection.execute(_SQL)
     elif schema != (_SQL,):
         raise ValueError("Missing or incompatible route policy catalog")
+
+
+def _validate_ref(ref, collection):
+    if (type(ref) is not dict or set(ref) != {"collection", "name", "snapshot_id", "kind", "id"}
+            or ref["collection"] != collection or ref["kind"] != "claim"):
+        raise ValueError("Bind an exact claim reference from the diagram's collection")
+    _name(ref["name"])
+    _name(ref["id"])
+    _snapshot(ref["snapshot_id"])
 
 
 def _validate_binding(binding, collection):
@@ -62,18 +85,24 @@ def _validate_binding(binding, collection):
             raise ValueError("Effects must assign true or false to one or more scenario names")
         for name in effects:
             _name(name)
-    fields = binding.keys() - {"effects"}
+    if "action_fact" in binding:
+        _name(binding["action_fact"])
+        if "rule" not in binding or "effects" in binding:
+            raise ValueError("Bind an action to a source rule without manual effects")
+    if "explicit_fact" in binding or "validity_rule" in binding:
+        if not {"action_fact", "explicit_fact", "validity_rule"} <= binding.keys():
+            raise ValueError("Timed actions require both approval names and a validity rule")
+        _name(binding["explicit_fact"])
+        if binding["explicit_fact"] == binding["action_fact"]:
+            raise ValueError("Effective and explicit approval require distinct names")
+        _validate_ref(binding["validity_rule"], collection)
+    fields = binding.keys() - {"effects", "action_fact", "explicit_fact", "validity_rule"}
     if fields == {"edge_id", "unconditional"} and binding["unconditional"] is True:
         return
     if fields != {"edge_id", "rule", "facts"}:
         raise ValueError("Each binding requires either unconditional=true or a pinned rule and fact mapping")
     ref, names = binding["rule"], binding["facts"]
-    if (type(ref) is not dict or set(ref) != {"collection", "name", "snapshot_id", "kind", "id"}
-            or ref["collection"] != collection or ref["kind"] != "claim"):
-        raise ValueError("Bind an exact claim reference from the diagram's collection")
-    _name(ref["name"])
-    _name(ref["id"])
-    _snapshot(ref["snapshot_id"])
+    _validate_ref(ref, collection)
     if type(names) is not dict or any(type(key) is not str for key in names):
         raise ValueError("Map rule fact IDs to scenario names")
     for alias in names.values():
@@ -95,6 +124,16 @@ def _declaration(scope, bindings):
     if len({item["edge_id"] for item in bindings}) != len(bindings):
         raise ValueError("Duplicate edge binding")
     profile = _TRANSITIONS if any("effects" in b for b in bindings) else _PROFILE
+    if any("action_fact" in b for b in bindings):
+        if profile == _TRANSITIONS:
+            raise ValueError("Source actions and manual effects require separate policies")
+        profile = _SOURCE_ACTIONS
+        if any("validity_rule" in b for b in bindings):
+            roles = ("action_fact", "explicit_fact", "validity_rule")
+            scopes = {canonical_json([item.get(k) for k in roles]) for item in bindings if "action_fact" in item}
+            if len(scopes) != 1:
+                raise ValueError("All actions must describe the same approval and validity rule")
+            profile = _TIMED_ACTIONS
     payload = canonical_json({"profile": profile, "graph": scope,
                               "bindings": sorted(bindings, key=lambda item: item["edge_id"])})
     if len(payload) > _MAX_BYTES:
@@ -103,14 +142,14 @@ def _declaration(scope, bindings):
 
 
 def _rule_inspection(connection, database, ref, loader):
-    # An arbitrary imported overlay can copy the v14 author prefix. Require
+    # An arbitrary imported overlay can copy a proposal author prefix. Require
     # the verified semantic proposal archive behind this exact snapshot.
     row = connection.execute(
         "SELECT min(archive_id) FROM sro_archives WHERE snapshot_id=? AND kind='semantic_proposal'",
         (ref["snapshot_id"],),
     ).fetchone()
     if row[0] is None:
-        raise ValueError("A route guard requires an archived v14 proposal")
+        raise ValueError("A route guard requires an archived v14 or v15 proposal")
     offset, = connection.execute(
         "SELECT count(*) FROM sro_archives WHERE snapshot_id=? AND archive_id<?", (ref["snapshot_id"], row[0]),
     ).fetchone()
@@ -118,9 +157,9 @@ def _rule_inspection(connection, database, ref, loader):
                                   _connect=lambda: connection, _load_semantics=loader)
     value = inspection["value"]
     archive = value["vocabulary_review"]["archives"][0]
-    if (not value["author"].startswith(BOUNDARY_LOGIC_AUTHOR) or "grounded_rule" not in value
+    if (not value["author"].startswith((BOUNDARY_LOGIC_AUTHOR, ACTION_AUTHOR)) or "grounded_rule" not in value
             or archive["archive_id"] != row[0] or archive.get("declaration_origin") != "adapter_fixed_rule_vocabulary"):
-        raise ValueError("Bind a source-grounded version 14 rule")
+        raise ValueError("Bind a source-grounded version 14 or 15 rule")
     return inspection
 
 
@@ -210,8 +249,9 @@ def _read_policy(connection, database, collection, policy_id):
     for item in bindings:
         if item["edge_id"] not in edges:
             raise ValueError("A bound arrow does not belong to this diagram")
-        if "rule" in item:
-            refs[canonical_json(item["rule"])] = item["rule"]
+        for field in ("rule", "validity_rule"):
+            if field in item:
+                refs[canonical_json(item[field])] = item[field]
     if len(refs) > MAX_BATCH_INSPECTIONS:
         raise ValueError(f"Use at most {MAX_BATCH_INSPECTIONS} distinct rules per policy")
     rules, indices, size = [], {}, 0
@@ -228,7 +268,10 @@ def _read_policy(connection, database, collection, policy_id):
         if "rule" not in item:
             continue
         index = indices[canonical_json(item["rule"])]
-        logic = rules[index]["value"]["grounded_rule"].get("condition_logic", {})
+        value = rules[index]["value"]
+        if "effects" in item and value["author"].startswith(ACTION_AUTHOR):
+            raise ValueError("Manual effects cannot override version 15 source rules")
+        logic = value["grounded_rule"].get("condition_logic", {})
         expected = {n["id"] for n in logic.get("nodes", ()) if n["operator"] == "fact"}
         if set(item["facts"]) != expected:
             raise ValueError("Map every fact ID of this exact rule once")
@@ -244,6 +287,22 @@ def _read_policy(connection, database, collection, policy_id):
               "rules": [{"reference": rule["reference"], "active_snapshot_id": rule["active_snapshot_id"],
                          "grounded_rule": rule["value"]["grounded_rule"],
                          "warnings": _permission_warnings(rule["value"])} for rule in rules]}
+    if declaration["profile"] in (_SOURCE_ACTIONS, _TIMED_ACTIONS):
+        result["source_actions"] = resolve_actions(bindings, linked, result["rules"], rules)
+        mode = "approval_history" if declaration["profile"] == _TIMED_ACTIONS else "source_actions"
+        result["guidance"] = _ACTION_GUIDANCE.format(mode=mode)
+    if declaration["profile"] == _TIMED_ACTIONS:
+        timed = next(b for b in bindings if "validity_rule" in b)
+        index = indices[canonical_json(timed["validity_rule"])]
+        days, span = approval_validity(rules[index])
+        result["validity"] = {"rule_index": index, "days": days, "source_span": span,
+                              "action_fact": timed["action_fact"], "explicit_fact": timed["explicit_fact"]}
+        result["guidance"] += (
+            " Both approval facts derive from the complete host simulation through as_of (UTC). "
+            "Empty means no approval. The latest grant replaces the prior one until revoked or expired "
+            "at grant + days x 24 hours. Only execution sets explicit approval. Inspect the validity "
+            "rule and the cited event rules. Route actions at as_of do not update saved history."
+        )
     return result, graph, rules, linked
 
 
@@ -271,11 +330,31 @@ def inspect_ontology_policy(database, *, collection="default", policy_id, _conne
         return _read_policy(connection, database, collection, policy_id)[0]
 
 
+def record_ontology_history(database, *, collection="default", policy_id, events):
+    """Verify a complete simulated event sequence and store it under a content-derived ID."""
+    uri = Path(database).resolve().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=30)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        _schema(connection)
+        policy, _, rules, _ = _read_policy(connection, database, collection, policy_id)
+        return store_history(connection, policy, rules, events)
+
+
 def evaluate_ontology_route(database, *, collection="default", policy_id, source_id, target_id, facts,
-                            max_hops=8, _connect=None):
+                            max_hops=8, history_id=None, as_of=None, _connect=None):
     """Read a pinned policy and evaluate walks from the supplied initial facts without persisting changes."""
     with _reader(database, _connect=_connect) as connection:
         policy, graph, rules, linked = _read_policy(connection, database, collection, policy_id)
+        if policy["profile"] == _TIMED_ACTIONS:
+            if history_id is None or as_of is None:
+                raise ValueError("A timed policy requires both history_id and as_of")
+            replay, derived = read_history(connection, policy, rules, history_id, as_of)
+            if type(facts) is not dict or derived.keys() & facts.keys():
+                raise ValueError("A timed policy derives its approval facts exclusively from history")
+            policy["approval_history"] = replay
+            facts = facts | derived
+        elif history_id is not None or as_of is not None:
+            raise ValueError("Only timed approval policies support history_id and as_of")
     if (type(facts) is not dict or facts.keys() - set(policy["fact_names"])
             or any(type(v) is not bool and v is not None for v in facts.values())):
         raise ValueError("Supply only this policy's scenario names with true, false or null")
@@ -291,15 +370,16 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
             index = linked[arrow["id"]]
             values = {key: facts.get(alias) for key, alias in binding["facts"].items()}
             assessment = _evaluate_inspection(rules[index], values)
-            state, reason = edge_state(policy["rules"][index], assessment)
-            edge = {**arrow, "state": state, "reason": reason, "rule_index": index,
+            action = policy.get("source_actions", {}).get(arrow["id"], {})
+            state, reason = edge_state(policy["rules"][index], assessment, action.get("action_kind"))
+            edge = {**arrow, **action, "state": state, "reason": reason, "rule_index": index,
                     "evaluation": {key: assessment[key] for key in (
                         "claim_status", "modality", "evaluation_performed", "applicability", "requires",
                         "excludes", "condition_result", "facts") if key in assessment}}
         edges.append(edge)
     evaluated = {**graph, "edges": edges}
     scope = {"source_id": source_id, "target_id": target_id, "max_hops": max_hops}
-    if policy["profile"] == _TRANSITIONS:
+    if policy["profile"] in (_TRANSITIONS, _SOURCE_ACTIONS, _TIMED_ACTIONS):
         walk = transition_route(evaluated, **scope, policy=policy, facts=facts)
     else:
         walk = guarded_diagram_route(evaluated, **scope)

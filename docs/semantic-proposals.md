@@ -208,6 +208,14 @@ need to agree with the proposed guard. A withheld guard remains readable with
 its reason and the original evidence available to the decision. This protocol
 covers recognized source constructions.
 
+Select `--proposal-version 15` to also propose an approval operation for
+each rule. The required nullable `action` field accepts `permission`,
+`execution`, `deemed`, `revocation` or null. It cannot carry a state name or
+a value. A non-null proposal is preserved as the `proposed-action` literal
+on the quoted statement. Inspection checks the source wording and modality
+independently and returns the proposed kind even when the action is withheld.
+[Using verified approval actions in a scenario](local-ontology.md#approval-actions-from-pdf-text)
+
 Inspect `request.json` and the archived input. To execute, use a **new** directory
 and the existing `OPENAI_API_KEY` environment variable:
 

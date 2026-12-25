@@ -13,6 +13,7 @@ _GRAPH_COMMANDS = {
     "route": "Find one shortest directed route in one diagram",
     "bind-graph": "Bind a diagram's arrows to a local route policy",
     "inspect-policy": "Read a saved route policy and its pinned bindings",
+    "record-history": "Save an ordered simulated approval history for a timed policy",
     "guarded-route": "Evaluate a route with a saved policy and supplied facts",
 }
 
@@ -33,7 +34,7 @@ def add_parser(commands):
         command = sub.add_parser(action, help=help_text)
         command.add_argument("--database", required=True, type=Path)
         command.add_argument("--collection", default="default")
-        if action in {"inspect-policy", "guarded-route"}:
+        if action in {"inspect-policy", "guarded-route", "record-history"}:
             command.add_argument("--policy-id", required=True)
         else:
             command.add_argument("--name", required=True)
@@ -43,7 +44,12 @@ def add_parser(commands):
         if action == "bind-graph":
             command.add_argument("--bindings", type=Path, required=True,
                                  help="JSON array of edge bindings, up to 1 MiB (use - for stdin)")
+        if action == "record-history":
+            command.add_argument("--events", type=Path, required=True,
+                                 help="JSON array of approval events, up to 1 MiB (use - for stdin)")
         if action == "guarded-route":
+            command.add_argument("--history-id", help="Saved simulation for a timed policy")
+            command.add_argument("--as-of", help="Time with seconds and UTC offset for a timed policy")
             command.add_argument("--facts", type=Path, required=True,
                                  help="JSON map of policy fact names to true, false or null, up to 64 KiB (use - for stdin)")
         if action == "neighbors":
@@ -78,7 +84,8 @@ def add_parser(commands):
                                       "V8 binds qualifications to path steps. V9 quotes rule targets and qualifications within a provision or row. "
                                       "V10 binds explicit PDF list items to their lead. V11 preserves scopes through nested lists. "
                                       "V12 adds quoted Boolean conditions. V13 verifies grouping and negation against the source. "
-                                      "V14 adds explicit exclusive choice and source-scoped review findings.")
+                                      "V14 adds explicit exclusive choice and source-scoped review findings. "
+                                      "V15 proposes source-local approval action types.")
             command.add_argument("--ocr", choices=("auto", "always"), help="Read PDF/image pages locally, retaining pixels for the model")
             command.add_argument("--ocr-engine", choices=("auto", "vision", "tesseract"), default="auto")
             command.add_argument("--ocr-languages", nargs="+", help="Engine-specific language identifiers")
@@ -198,11 +205,16 @@ def handle(args):
     if command == "inspect-policy":
         from .ontology_routes import inspect_ontology_policy
         return inspect_ontology_policy(args.database, collection=args.collection, policy_id=args.policy_id)
+    if command == "record-history":
+        from .ontology_routes import record_ontology_history
+        return record_ontology_history(args.database, collection=args.collection, policy_id=args.policy_id,
+                                       events=_read_json(args.events, list, limit=1024 * 1024))
     if command == "guarded-route":
         from .ontology_routes import evaluate_ontology_route
         return evaluate_ontology_route(args.database, collection=args.collection, policy_id=args.policy_id,
                                        source_id=args.source_id, target_id=args.target_id, max_hops=args.max_hops,
-                                       facts=_read_json(args.facts, dict))
+                                       facts=_read_json(args.facts, dict), history_id=args.history_id,
+                                       as_of=args.as_of)
     if command in _GRAPH_COMMANDS:
         from .ontology_graphs import (
             find_ontology_route, inspect_ontology_graph, list_ontology_graphs, ontology_graph_neighbors,

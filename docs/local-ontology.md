@@ -217,7 +217,7 @@ sr-adapt knowledge ontology ask --database flow.sqlite --target approval-flow.md
 
 A plain `route` follows the drawing. A `guarded-route` evaluates a policy the
 host has explicitly bound to that drawing. Each arrow is either declared
-unconditional, bound to one version 14 claim, or unavailable. A label never
+unconditional, bound to one version 14 or 15 claim, or unavailable. A label never
 creates a binding. The result describes a scenario on this graph and confers
 no real-world authorization.
 
@@ -462,6 +462,192 @@ With a known false initial approval it is `blocked`.
   `declared_effects`. In tool traces `edge_index` indexes `edges`, including
   repeated visits. A model can select a scenario and inspect its source
   claims. It cannot supply effects, change inputs, or execute any approval.
+
+#### Approval actions from PDF text
+
+Select `--proposal-version 15` for a quoted approval action alongside the
+v14 guard. This opt-in protocol leaves earlier formats and defaults unchanged.
+Try a selectable-text PDF called `actions.pdf` containing these synthetic
+alternatives and the same [two arrows](../examples/approval-actions.md).
+
+```text
+第１条 本人確認済みの場合に限り、申請を承認できる。
+第２条 本人確認済みの場合に限り、申請を承認する。
+第３条 本人確認済みの場合に限り、申請を承認したものとみなす。
+第４条 本人確認済みの場合に限り、申請の承認を取り消す。
+第５条 承認済みの場合に限り、発行を許可する。
+```
+
+```sh
+sr-adapt knowledge ontology ingest-graphs examples/approval-actions.md --database actions.sqlite
+sr-adapt knowledge ontology ingest actions.pdf --database actions.sqlite \
+  --proposal-version 15 --model gpt-6-luna --execute
+```
+
+The second command sends the selected PDF reading to the provider. Follow
+[the binding procedure](#binding-other-documents) to find the exact references,
+arrow IDs and local fact IDs. Bind **one** of articles 1–4 to A → B and
+article 5 to B → C. Use a separate policy per alternative. For example,
+substitute your IDs into this pair and use `bind-graph`:
+
+```json
+[
+  {"edge_id": "<A to B>", "action_fact": "approved",
+   "rule": {"collection": "default", "name": "actions.pdf", "snapshot_id": "<snapshot>",
+            "kind": "claim", "id": "<article 1, 2, 3 or 4>"},
+   "facts": {"<identity fact ID>": "verified"}},
+  {"edge_id": "<B to C>",
+   "rule": {"collection": "default", "name": "actions.pdf", "snapshot_id": "<snapshot>",
+            "kind": "claim", "id": "<article 5>"},
+   "facts": {"<approval fact ID>": "approved"}}
+]
+```
+
+The host chooses which rule applies to each arrow and which fact represents
+effective approval. Its name must be mapped exclusively to a supported
+`承認済み` or `承認済` condition in the same policy. A cropped occurrence
+inside `特別承認済み` cannot receive ordinary approval. The host supplies no
+write value. The adapter derives it from the verified action on each read.
+
+| Source wording | Action kind | Effect after a successful check |
+|---|---|---|
+| 承認できる | `permission` | Keep the prior value, including unknown |
+| 承認する | `execution` | Set effective approval to true |
+| 承認したものとみなす | `deemed` | Set effective approval to true by rule, preserving the distinction from execution |
+| 承認を取り消す | `revocation` | Set effective approval to false |
+
+Inspect `grounded_rule.proposed_action`, `grounded_rule.action.status`, and
+the exact target `source_span`. A null proposal produces no action. Verification
+is limited to direct Japanese forms in one PDF passage or supported OCR
+reading, with simple participants, a clear ending and covered conditions.
+It checks the entire numbered article in the source record, including
+draft headings, nested exceptions and duplicate article numbers. Decimal,
+full-width and common kanji numbers are compared by value. A topic ending
+in は or が must identify a supported role or actor ID. Unrecognized
+circumstances such as 緊急時は must stay under review.
+Ambiguous forms, unsupported scopes, drafts, modal mismatches and missing
+guard formulas can leave a proposal `withheld`. A verified step models
+the rule when traversed. It cannot establish an actual event or obligation.
+
+An `action_fact` binding requires verified wording. This selects
+`ontology_route_policy/3` with `source_actions`. Keep manual `effects` in
+a separate policy using earlier guards. For named scenarios the tool reports
+`transition_mode: source_actions` and the per-visit `action_kind`. Check the
+step and the full walk separately, for instance after binding article 4:
+
+```sh
+for end in B C; do
+  echo '{"approved":true,"verified":true}' | sr-adapt knowledge ontology guarded-route \
+    --database actions.sqlite --policy-id "$POLICY" --source-id A --target-id "$end" --facts -
+done
+```
+
+The step to B succeeds and clears approval. Issuance is then blocked at C.
+The longer diagnostic trace shows that change as hypothetical. A failed
+guard never writes, and an unknown guard alone grants no passage.
+
+#### Replaying an approval history
+
+Use the [five-arrow diagram](../examples/approval-history.md) with a
+selectable-text PDF containing these synthetic provisions. Import the
+diagram and PDF as above, keeping proposal version 15.
+
+```text
+第１条 本人確認済みの場合に限り、申請を承認する。
+第２条 本人確認済みの場合に限り、申請を承認したものとみなす。
+第３条 取消指示済みの場合に限り、申請の承認を取り消す。
+第４条 承認済みの場合に限り、通常発行を許可する。
+第５条 明示承認済みの場合に限り、重要契約を許可する。
+第６条 承認の効力は承認時点から30日後に失効する。
+```
+
+Inspect the proposed claims before binding. For each arrow, map the
+local fact ID of the indicated article to the name in the last column.
+
+| Arrow | Article | Mapped name |
+|---|---|---|
+| A → B | 1, execution | `verified` |
+| D → B | 2, deemed | `verified` |
+| R → B | 3, revocation | `cancel_requested` |
+| B → C | 4, ordinary issuance | `approved` |
+| B → K | 5, important contract | `explicit` |
+
+On **all three** incoming action bindings, add the same fields below.
+Use the full pinned claim reference for article 6. Leave both outgoing
+bindings as permission guards.
+
+```json
+{
+  "action_fact": "approved",
+  "explicit_fact": "explicit",
+  "validity_rule": {"collection": "default", "name": "validity.pdf",
+                    "snapshot_id": "<snapshot>", "kind": "claim", "id": "<article 6>"}
+}
+```
+
+This selects `ontology_route_policy/4` for **one** approval. The host
+chooses the applicable articles. The adapter checks the distinct guard
+phrases `承認済み` and `明示承認済み`, then derives the duration from a
+standalone numbered provision of the form shown above (1–3650 days,
+ASCII or fullwidth digits). The target must cover `失効する`.
+Inspect `validity.source_span` for the whole article and
+`rules[validity.rule_index]` for its reference. Drafts, quoted examples,
+nested exceptions and business-day calculations are outside this format.
+The check is local to the saved source record. It cannot decide which
+provision governs across documents.
+
+After `bind-graph`, use the returned policy ID and the diagram's actual
+arrow IDs. For example, save these simulated events as `events.json`.
+
+```json
+[
+  {"at":"2026-01-01T00:00:00Z", "edge_id":"<D to B>", "facts":{"verified":true}},
+  {"at":"2026-01-11T00:00:00Z", "edge_id":"<R to B>", "facts":{"cancel_requested":true}},
+  {"at":"2026-01-21T00:00:00Z", "edge_id":"<A to B>", "facts":{"verified":true}}
+]
+```
+
+```sh
+sr-adapt knowledge ontology record-history --database actions.sqlite \
+  --policy-id "$POLICY" --events events.json
+# Set HISTORY to the returned history_id.
+for end in C K; do
+  echo '{}' | sr-adapt knowledge ontology guarded-route --database actions.sqlite \
+    --policy-id "$POLICY" --history-id "$HISTORY" --as-of 2026-01-01T00:00:00Z \
+    --source-id B --target-id "$end" --facts -
+done
+```
+
+| UTC query time | Ordinary issuance | Important contract | Explanation |
+|---|---|---|---|
+| Jan 1, 00:00 | Open | Blocked | Deemed approval only |
+| Jan 11, 00:00 | Blocked | Blocked | Revocation takes effect |
+| Jan 31, 00:00 | Open | Open | The new explicit approval has its own term |
+| Feb 20, 00:00 | Blocked | Blocked | Exactly 30 days since reapproval |
+
+`record_ontology_history` saves a complete host simulation of up to
+256 events (1 MiB). An explicitly empty list means no approval. Each event
+must pass its own guard. Its external facts apply to that event alone.
+Use strictly increasing timestamps with seconds, up to six fractional
+digits, and a known offset. Equivalent UTC instants produce the same
+history ID. A changed history gets another ID. A hash identifies the
+declaration and cannot prove that an event occurred.
+
+`evaluate_ontology_route` requires both `history_id` and `as_of` for this
+profile. Never supply either derived flag as an input, even as null. The
+whole declaration is revalidated on read. Only events at or before the
+query time appear in `approval_history.events`, each with its source
+`rule_index` and before/after values. The latest execution or deeming
+replaces any earlier grant. It lasts until revocation or the first
+instant at grant time plus N × 24 hours. Permission cannot extend it.
+Any additional simulated steps in the route occur at the query time
+and leave the stored history unchanged.
+
+Named scenarios accept the same two fields together. Only the host
+selects the time and the history. In `transition_mode: approval_history`,
+follow `validity.rule_inspect_index` and each event's `rule_inspect_index`
+into `inspect[]` to check the articles. Use `edge_index` to locate the
+corresponding arrow.
 
 #### Asking about named scenarios
 

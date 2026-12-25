@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 
+from .approval_history import instant
 from .local_ontology import _name, _snapshot
 from .ontology_routes import evaluate_ontology_route
 from .tables import canonical_json
@@ -32,10 +33,13 @@ def validate_route_scenarios(scenarios, *, collections, include_graphs):
     required = {"collection", "policy_id", "source_id", "target_id", "facts"}
     for name, spec in scenarios.items():
         _name(name)
-        if (type(spec) is not dict or set(spec) not in (required, required | {"max_hops"})
+        if (type(spec) is not dict or set(spec) - {"max_hops"} not in (required, required | {"history_id", "as_of"})
                 or spec["collection"] not in collections):
             raise ValueError("Specify a route in an allowed collection")
         _snapshot(spec["policy_id"])
+        if "history_id" in spec:
+            _snapshot(spec["history_id"])
+            instant(spec["as_of"])
         _name(spec["source_id"])
         _name(spec["target_id"])
         hops = spec.get("max_hops", 8)
@@ -84,6 +88,8 @@ def route_navigation(database, scenario, spec, *, connect):
             row["fact_aliases"] = aliases[edge["id"]]
         if edge["id"] in effects:
             row["effects"] = effects[edge["id"]]
+        if edge["id"] in result.get("source_actions", {}):
+            row.update(result["source_actions"][edge["id"]])
         edges.append(row)
     historical = (scope["snapshot_id"] != result["active_snapshot_id"] or any(
         rule["reference"]["snapshot_id"] != rule["active_snapshot_id"] for rule in result["rules"]
@@ -106,11 +112,25 @@ def route_navigation(database, scenario, spec, *, connect):
             if key in check:
                 check[field + "_edge_indices"] = [positions[identity] for identity in check.pop(key)]
         paths["consistency"] = check
+    mode = "declared_effects" if effects else "fixed_inputs"
+    if "source_actions" in result:
+        mode = "source_actions"
+    if "approval_history" in result:
+        mode = "approval_history"
+        audit = result["approval_history"]
+        validity = result["validity"]
+        paths["validity"] = {"days": validity["days"], "rule_inspect_index": validity["rule_index"],
+                             "action_fact": validity["action_fact"], "explicit_fact": validity["explicit_fact"]}
+        paths["approval_history"] = {**audit, "events": [
+            {"at": e["at"], "action_kind": e["action_kind"], "expires_at": e["expires_at"],
+             "edge_index": positions[e["edge_id"]], "rule_inspect_index": e["rule_index"]}
+            for e in audit["events"]
+        ]}
     return {
         **{key: result[key] for key in ("status", "collection", "policy_id", "source_id", "target_id",
                                          "max_hops", "facts", "route_state", "review_required")},
         **paths, "scenario": scenario, "historical": historical, "edges": edges,
-        "transition_mode": "declared_effects" if effects else "fixed_inputs",
+        "transition_mode": mode,
         "graph": result["graph"],
         "issue_lines": [issue["anchor"]["line"] for issue in result["issues"]],
         "route_guidance": result["guidance"], "evidence_included": False, "references": references,
