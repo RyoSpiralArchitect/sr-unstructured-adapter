@@ -72,13 +72,21 @@ def route_definition(collection, scenarios):
 def _support_indices(paths, edges):
     """Guide the question loop to this route's dependencies within its inspection budget."""
     indices = {}
+    seen_grants = set()
 
     def authority(check):
         for key in check.get("chain", ()):
+            if key in seen_grants:
+                continue
+            seen_grants.add(key)
             grant = paths["authority"]["grants"][key]
             indices[grant["source"]["arrow_inspect_index"]] = None
             if "withdrawal" in grant:
                 indices[grant["withdrawal"]["source"]["arrow_inspect_index"]] = None
+            for term in grant.get("approval_check", {}).get("terms", ()):
+                for field in ("decision", "changed_by"):
+                    if field in term:
+                        decision(term[field])
 
     def arrow(row):
         for key in ("arrow_inspect_index", "rule_inspect_index", "requirement_rule_inspect_index"):
@@ -133,6 +141,11 @@ def _scoped_navigation(result, paths, positions, references):
         if "withdrawal" in grant:
             item = grant["withdrawal"]
             grants[key]["withdrawal"] = {"at": item["at"], "source": pointer(item["source"])}
+        if "approval_check" in grant:
+            check = grant["approval_check"]
+            terms = [{k: decision(v) if k in ("decision", "changed_by") else v for k, v in term.items()}
+                     for term in check["terms"]]
+            grants[key]["approval_check"] = {**check, "terms": terms}
     paths["authority"] = {"issuer_id": config["issuer_id"], "dependency": config["dependency"], "grants": grants}
     audit = paths["approval_history"]
     for step, event in zip(audit["events"], result["approval_history"]["events"], strict=True):
@@ -221,7 +234,7 @@ def route_navigation(database, scenario, spec, *, connect):
             for e in audit["events"]
         ]}
     if "authority" in result:
-        mode = "scoped_approval"
+        mode = "grant_approvals" if result["authority"].get("grant_approvals") else "scoped_approval"
         historical = _scoped_navigation(result, paths, positions, references) or historical
         paths["support_inspect_indices"] = _support_indices(paths, edges)
         result["guidance"] += (

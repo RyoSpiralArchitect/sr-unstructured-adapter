@@ -58,6 +58,11 @@ def add_parser(commands):
             command.add_argument("--operation-id", help="Exact business operation")
             command.add_argument("--actor-id", help="Actual signer" if required else "Simulate actions with --grant-id")
             command.add_argument("--grant-id", help="Any grant in the chain" if required else "Exact grant for --actor-id")
+            if required:
+                command.add_argument("--depends-on-grant-id",
+                                     help="Follow a grant through delegation and grant approvals, including survivors")
+                command.add_argument("--compare-revocation", action="store_true",
+                                     help="Compare without the approval cancellation at --as-of for --depends-on-grant-id")
         if action == "guarded-route":
             command.add_argument("--facts", type=Path, required=True,
                                  help="JSON map of policy fact names to true, false or null, up to 64 KiB (use - for stdin)")
@@ -149,6 +154,8 @@ def add_parser(commands):
     ask.add_argument("--target", action="append", required=True, help="Exact document name; repeat for more targets")
     ask.add_argument("--out", type=Path, help="New answer directory (default: ontology-answers/<id>)")
     ask.add_argument("--max-rounds", type=int, default=6)
+    ask.add_argument("--max-inspections", type=int, default=12,
+                     help="Distinct evidence pages (1..24, default 12) within the shared 24 tool calls")
     ask.add_argument("--snapshot-mode", choices=("copy", "wal"), default="copy",
                      help="Pin a private database copy (default) or a read transaction on a local WAL database")
     _graph_options(ask)
@@ -219,7 +226,9 @@ def handle(args):
         return inspect_ontology_history(args.database, collection=args.collection, policy_id=args.policy_id,
                                         history_id=args.history_id, as_of=args.as_of, principal_id=args.principal_id,
                                         object_id=args.object_id, operation_id=args.operation_id,
-                                        actor_id=args.actor_id, grant_id=args.grant_id)
+                                        actor_id=args.actor_id, grant_id=args.grant_id,
+                                        depends_on_grant_id=args.depends_on_grant_id,
+                                        compare_revocation=args.compare_revocation)
     if command == "record-history":
         from .ontology_routes import record_ontology_history
         return record_ontology_history(args.database, collection=args.collection, policy_id=args.policy_id,
@@ -260,7 +269,7 @@ def handle(args):
         destination = args.out or Path("ontology-answers") / uuid.uuid4().hex
         receipt = ask_ontology(
             args.database, collection=args.collection, targets=args.target, question=args.question,
-            destination=destination, execute=args.execute, max_rounds=args.max_rounds,
+            destination=destination, execute=args.execute, max_rounds=args.max_rounds, max_inspections=args.max_inspections,
             snapshot_mode=args.snapshot_mode, **_graph_kwargs(args),
         )
         if "inspections_sha256" in receipt:

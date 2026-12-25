@@ -16,9 +16,9 @@ from .approval_actions import (
 )
 from .approval_authority import (
     compile_authority, history_matches, project_authority, scope_key, validate_authority, validate_consumer,
-    validate_requirement, validate_signer,
+    validate_requirement, validate_signer, with_revocation_impact,
 )
-from .approval_history import read_history, store_history
+from .approval_history import read_history, store_history, without_revocation
 from .diagram_traversal import guarded_diagram_route
 from .grounded_rules import ACTION_AUTHOR, BOUNDARY_LOGIC_AUTHOR
 from .knowledge import sha256
@@ -38,6 +38,10 @@ _TRANSITIONS = "ontology_route_policy/2"
 _SOURCE_ACTIONS = "ontology_route_policy/3"
 _TIMED_ACTIONS = "ontology_route_policy/4"
 _SCOPED_ACTIONS = "ontology_route_policy/5"
+_GRANT_APPROVALS = "ontology_route_policy/6"
+_SCOPED = (_SCOPED_ACTIONS, _GRANT_APPROVALS)
+_TIMED = (_TIMED_ACTIONS, *_SCOPED)
+_ACTIONS = (_SOURCE_ACTIONS, *_TIMED)
 _SQL = ("CREATE TABLE sro_route_policies (policy_id TEXT PRIMARY KEY NOT NULL, "
         "collection TEXT NOT NULL, declaration BLOB NOT NULL)")
 _MAX_BYTES = 1024 * 1024
@@ -154,7 +158,8 @@ def _declaration(scope, bindings, authority=None):
         timed = next(b for b in bindings if "validity_rule" in b)
         for item in bindings:
             validate_consumer(item, {timed["action_fact"], timed["explicit_fact"]})
-        declaration.update(profile=_SCOPED_ACTIONS, authority=authority)
+        declaration.update(profile=_GRANT_APPROVALS if authority.get("grant_approvals") else _SCOPED_ACTIONS,
+                           authority=authority)
     elif any("authorization" in item or "requirement_rule" in item for item in bindings):
         raise ValueError("Approval consumers require a pinned authority graph")
     payload = canonical_json(declaration)
@@ -291,7 +296,7 @@ def _read_policy(connection, database, collection, policy_id):
             continue
         index = indices[canonical_json(item["rule"])]
         value = rules[index]["value"]
-        scoped = declaration["profile"] == _SCOPED_ACTIONS
+        scoped = declaration["profile"] in _SCOPED
         action = value["grounded_rule"].get("action", {})
         if not action.get("requires_authority") and delegated_provision(value):
             raise ValueError("A delegated approval provision requires a verified scoped action")
@@ -317,12 +322,12 @@ def _read_policy(connection, database, collection, policy_id):
               "rules": [{"reference": rule["reference"], "active_snapshot_id": rule["active_snapshot_id"],
                          "grounded_rule": rule["value"]["grounded_rule"],
                          "warnings": _permission_warnings(rule["value"])} for rule in rules]}
-    if declaration["profile"] in (_SOURCE_ACTIONS, _TIMED_ACTIONS, _SCOPED_ACTIONS):
+    if declaration["profile"] in _ACTIONS:
         result["source_actions"] = resolve_actions(bindings, linked, result["rules"], rules)
         mode = {_SOURCE_ACTIONS: "source_actions", _TIMED_ACTIONS: "approval_history",
-                _SCOPED_ACTIONS: "scoped_approval"}[declaration["profile"]]
+                _SCOPED_ACTIONS: "scoped_approval", _GRANT_APPROVALS: "grant_approvals"}[declaration["profile"]]
         result["guidance"] = _ACTION_GUIDANCE.format(mode=mode)
-    if declaration["profile"] in (_TIMED_ACTIONS, _SCOPED_ACTIONS):
+    if declaration["profile"] in _TIMED:
         timed = next(b for b in bindings if "validity_rule" in b)
         index = indices[canonical_json(timed["validity_rule"])]
         days, span = approval_validity(rules[index])
@@ -334,7 +339,7 @@ def _read_policy(connection, database, collection, policy_id):
             "at grant + days x 24 hours. Only execution sets explicit approval. Inspect the validity "
             "rule and the cited event rules. Route actions at as_of do not update saved history."
         )
-    if declaration["profile"] == _SCOPED_ACTIONS:
+    if declaration["profile"] in _SCOPED:
         if graph["issues"] or any("claim_id" not in edge for edge in graph["edges"]):
             raise ValueError("Use a complete source-authored workflow with a scoped policy")
         for edge_id, action in result["source_actions"].items():
@@ -361,6 +366,14 @@ def _read_policy(connection, database, collection, policy_id):
             "Distinct actors compare the actual signers. Authority checks are additional gates, not route results. "
             "Check each dependency, grant and withdrawal before citing. A missing signer disables new actions."
         )
+        if config.get("grant_approvals"):
+            result["guidance"] += (
+                " For each approval_check, trace the decision's own signer chain recursively. "
+                "Only the exact qualifying decisions strictly before issuance count. "
+                "An at_issue requirement survives later changes. A continuous requirement needs the "
+                "original approval to remain active. A changed_by event ends that original decision. "
+                "Check surviving alternatives and distinguish grant chain_status from decision status."
+            )
     return result, graph, rules, linked
 
 
@@ -399,23 +412,42 @@ def record_ontology_history(database, *, collection="default", policy_id, events
 
 
 def inspect_ontology_history(database, *, collection="default", policy_id, history_id, as_of, principal_id=None,
-                             object_id=None, operation_id=None, actor_id=None, grant_id=None):
+                             object_id=None, operation_id=None, actor_id=None, grant_id=None, depends_on_grant_id=None,
+                             compare_revocation=False):
     """Find scoped events by actor, grant (including ancestors), principal, object or operation.
 
-    Host-only read. Do not expose broad history discovery to a question model.
+    Host-only read. Optionally follow grants recursively and compare with one
+    supporting cancellation omitted at its exact instant. Never persist a comparison.
     """
+    filters = dict(principal_id=principal_id, object_id=object_id, operation_id=operation_id,
+                   actor_id=actor_id, grant_id=grant_id)
+    if type(compare_revocation) is not bool or (
+            compare_revocation and (depends_on_grant_id is None or any(v is not None for v in filters.values()))):
+        raise ValueError("Compare one revocation with depends_on_grant_id and no other filters")
     with _reader(database) as connection:
         policy, _, rules, _ = _read_policy(connection, database, collection, policy_id)
-        if policy["profile"] != _SCOPED_ACTIONS:
+        if policy["profile"] not in _SCOPED:
             raise ValueError("History discovery requires a scoped approval policy")
-        header, _, histories = read_history(connection, policy, rules, history_id, as_of)
-        result = history_matches(policy, histories, header["as_of"], principal_id=principal_id, object_id=object_id,
-                                 operation_id=operation_id, actor_id=actor_id, grant_id=grant_id)
+        header, _, histories, approvals = read_history(connection, policy, rules, history_id, as_of)
+        at = header["as_of"]
+        if compare_revocation:
+            omitted, others, control = without_revocation(policy, rules, histories, at, depends_on_grant_id)
+            result = with_revocation_impact(policy, at, depends_on_grant_id, histories, approvals, omitted, others, control)
+        else:
+            result = history_matches(policy, histories, at, **filters, depends_on_grant_id=depends_on_grant_id,
+                                     approvals=approvals)
+    guidance = ("Simulated events only. An active approval may still require other approvals for a route. "
+                "Actor means actual signer. A grant filter matches any ancestor on the pinned chain.")
+    if depends_on_grant_id is not None:
+        guidance += (" Dependency paths also follow the approving signer at issuance. "
+                     "They include surviving branches. Compare chain_status and effect to assess impact.")
+    if compare_revocation:
+        guidance += (" Only the indicated revocation was removed in the comparison at the same instant. "
+                     "A lost decision was active without it. Neither simulation changes the database.")
     return {**_receipt(collection), **result, "policy_id": policy_id, "history_id": history_id,
             "as_of": header["as_of"], "authority": policy["authority"], "validity": policy["validity"],
             "validity_reference": policy["rules"][policy["validity"]["rule_index"]]["reference"],
-            "guidance": "Simulated events only. An active approval may still require other approvals for a route. "
-                        "Actor means actual signer. A grant filter matches any ancestor on the pinned chain."}
+            "guidance": guidance}
 
 
 def evaluate_ontology_route(database, *, collection="default", policy_id, source_id, target_id, facts,
@@ -423,7 +455,7 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
     """Read a pinned policy and evaluate walks from the supplied initial facts without persisting changes."""
     with _reader(database, _connect=_connect) as connection:
         policy, graph, rules, linked = _read_policy(connection, database, collection, policy_id)
-        scoped = policy["profile"] == _SCOPED_ACTIONS
+        scoped = policy["profile"] in _SCOPED
         checks, post = {}, {}
         if scoped:
             scope_key(approval_scope)
@@ -431,16 +463,16 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
                 validate_signer(signer)
         elif approval_scope is not None or signer is not None:
             raise ValueError("Only scoped policies accept approval_scope and signer")
-        if policy["profile"] in (_TIMED_ACTIONS, _SCOPED_ACTIONS):
+        if policy["profile"] in _TIMED:
             if history_id is None or as_of is None:
                 raise ValueError("A timed policy requires both history_id and as_of")
-            replay, derived, others = read_history(connection, policy, rules, history_id, as_of, approval_scope)
+            replay, derived, others, approvals = read_history(connection, policy, rules, history_id, as_of, approval_scope)
             if type(facts) is not dict or derived.keys() & facts.keys():
                 raise ValueError("A timed policy derives its approval facts exclusively from history")
             policy["approval_history"] = replay
             facts = facts | derived
             if scoped:
-                checks, post = project_authority(policy, others, signer)
+                checks, post = project_authority(policy, others, signer, approvals)
         elif history_id is not None or as_of is not None:
             raise ValueError("Only timed approval policies support history_id and as_of")
     if (type(facts) is not dict or facts.keys() - set(policy["fact_names"])
@@ -472,7 +504,7 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
         edges.append(edge)
     evaluated = {**graph, "edges": edges}
     scope = {"source_id": source_id, "target_id": target_id, "max_hops": max_hops}
-    if policy["profile"] in (_TRANSITIONS, _SOURCE_ACTIONS, _TIMED_ACTIONS, _SCOPED_ACTIONS):
+    if policy["profile"] in (_TRANSITIONS, *_ACTIONS):
         walk = transition_route(evaluated, **scope, policy=policy, facts=facts, post_checks=post)
     else:
         walk = guarded_diagram_route(evaluated, **scope)
