@@ -19,6 +19,20 @@ _SQL = ("CREATE TABLE sro_approval_histories (history_id TEXT PRIMARY KEY NOT NU
         "collection TEXT NOT NULL, policy_id TEXT NOT NULL, declaration BLOB NOT NULL)")
 _MAX_BYTES = 1024 * 1024
 _MAX_EVENTS = 256
+SCOPED_EVENT_FIELDS = ("at", "edge_id", "scope", "signer", "facts")
+
+
+class RejectedAction(ValueError):
+    """A structurally valid trial history failed an action guard or a signer check."""
+
+    def __init__(self, message, reason, event):
+        super().__init__(message + reason)
+        self.reason = reason
+        self.event = event
+
+
+class HistoryLimit(ValueError):
+    """A proposed sequence exceeds the supported declaration size."""
 
 
 def _schema(connection, *, create=False):
@@ -29,28 +43,31 @@ def _schema(connection, *, create=False):
         raise ValueError("Missing or incompatible approval history catalog")
 
 
+def validate_event(item, *, scoped, actions=None):
+    """Check the same event shape at configuration and at policy binding."""
+    fields = set(SCOPED_EVENT_FIELDS) if scoped else {"at", "edge_id", "facts"}
+    if (type(item) is not dict or set(item) != fields or type(item["edge_id"]) is not str
+            or (actions is not None and item["edge_id"] not in actions)
+            or type(item["facts"]) is not dict
+            or any(type(k) is not str or (v is not None and type(v) is not bool)
+                   for k, v in item["facts"].items())):
+        raise ValueError("Each event requires at, a bound action edge_id and boolean or null facts")
+    key = scope_key(item["scope"]) if scoped else None
+    if scoped:
+        validate_signer(item["signer"])
+    return key, instant(item["at"])
+
+
 def _declaration(policy, events):
     if "validity" not in policy:
         raise ValueError("Only timed approval policies support a history")
     if type(events) is not list or len(events) > _MAX_EVENTS:
-        raise ValueError(f"Supply an ordered list of up to {_MAX_EVENTS} events")
+        raise HistoryLimit(f"Supply an ordered list of up to {_MAX_EVENTS} events")
     scoped = "authority" in policy
-    fields = {"at", "edge_id", "facts"}
-    if scoped:
-        fields.update(("scope", "signer"))
     normalized = []
     previous = {}
     for item in events:
-        if (type(item) is not dict or set(item) != fields
-                or type(item["edge_id"]) is not str or item["edge_id"] not in policy["source_actions"]
-                or type(item["facts"]) is not dict
-                or any(type(k) is not str or (v is not None and type(v) is not bool)
-                       for k, v in item["facts"].items())):
-            raise ValueError("Each event requires at, a bound action edge_id and boolean or null facts")
-        key = scope_key(item["scope"]) if scoped else None
-        if scoped:
-            validate_signer(item["signer"])
-        at = instant(item["at"])
+        key, at = validate_event(item, scoped=scoped, actions=policy["source_actions"])
         if key in previous and at <= previous[key]:
             raise ValueError("Use strictly increasing event times within each approval scope")
         normalized.append({**item, "at": utc(at)})
@@ -62,7 +79,7 @@ def _declaration(policy, events):
     data = canonical_json({"profile": profile, "collection": policy["collection"],
                            "policy_id": policy["policy_id"], "events": normalized})
     if len(data) > _MAX_BYTES:
-        raise ValueError("Approval history exceeds 1 MiB")
+        raise HistoryLimit("Approval history exceeds 1 MiB")
     return data
 
 
@@ -140,11 +157,11 @@ def _timeline(policy, rules, bindings, indices, events, cutoff, approvals):
         kind = action["action_kind"]
         state, reason = edge_state(policy["rules"][index], assessment, kind)
         if state != "open":
-            raise ValueError(f"History action guard did not pass: {reason}")
+            raise RejectedAction("History action guard did not pass: ", reason, event)
         if grants is not None:
             check = check_signer(grants, event["scope"], event["signer"], action, at, approvals)
             if not check["allowed"]:
-                raise ValueError("History authority check failed: " + check["reason"])
+                raise RejectedAction("History authority check failed: ", check["reason"], event)
             # Expose just the inputs used by this event's article. Current
             # scenario values must never be backfilled into a past decision.
             guard = {"reason": reason, "facts": {alias: facts.get(alias) for alias in binding["facts"].values()},
@@ -194,7 +211,7 @@ def _load(connection, policy, history_id):
     return row[0]
 
 
-def read_history(connection, policy, rules, history_id, as_of, selected=None):
+def read_history(connection, policy, rules, history_id, as_of, selected=None, *, require_complete=False):
     _snapshot(history_id)
     cutoff = instant(as_of)
     _schema(connection)
@@ -206,6 +223,8 @@ def read_history(connection, policy, rules, history_id, as_of, selected=None):
     if type(declaration) is not dict or _declaration(policy, declaration.get("events")) != data:
         raise ValueError("Invalid approval history scope")
     replay, effective, others, approvals = _replay(policy, rules, declaration["events"], cutoff, selected)
+    if require_complete and any(instant(e["at"]) > cutoff for e in declaration["events"]):
+        raise ValueError("Append scenarios require the entire recorded history at as_of")
     if selected is not None:
         replay["scope"] = selected
     return {"history_id": history_id, "as_of": utc(cutoff), **replay}, effective, others, approvals
@@ -230,7 +249,7 @@ def without_revocation(policy, rules, histories, as_of, grant_id, *, selected=No
             if key in subjects and event["at"] == as_of and event["action_kind"] == "revocation":
                 omitted.append(event)
             else:
-                events.append({k: event[k] for k in ("at", "edge_id", "scope", "signer", "facts")})
+                events.append({k: event[k] for k in SCOPED_EVENT_FIELDS})
     if len(omitted) != 1:
         raise ValueError("Select the exact time of one grant approval revocation")
     try:

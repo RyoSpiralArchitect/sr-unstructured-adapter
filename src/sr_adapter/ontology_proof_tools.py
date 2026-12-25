@@ -1,5 +1,7 @@
 """Question-local route proof addresses. Only exact inspected claims earn citations."""
 
+from collections import Counter
+
 from .ontology_answer import inspected_passages
 from .ontology_response import MAX_ACTIONS_PER_TURN, citation_catalog
 from .tables import canonical_json
@@ -24,6 +26,54 @@ PROOF_GUIDANCE = (
     "Cite only issued handles. Distinguish simulated history and calculations from inspected text, "
     "state which steps you did not open, and finish when you have the requested support."
 )
+RESTORATION_GUIDANCE = (
+    " For restoration questions first call ONLY evaluate_ontology_route once per requested scenario in one batch. "
+    "These are pinned. No preliminary document search or graph discovery is needed. "
+    "The evaluated route starts at source_id and ends at target_id. Keep earlier actions in history separate. "
+    "Read the observed approval and trace. Only reachable is traversable. A witness is hypothetical. "
+    "In restoration.historical the unit is one omitted approval cancellation at the same cutoff. "
+    "Each candidate key is an observed event. Even for zero changes name its signer.actor_id acting for scope.principal_id "
+    "on scope.object_id and operation_id. via runs from the goal BACK through signing grants and "
+    "conditional grants. Follow grants[ID]=[parent,actor,details index] and gates to explain causality. "
+    "An at_issue gate can survive a later loss. Only the original qualifying decision counts. "
+    "Name cancellations as revocations of approval FOR an object. Never describe a prerequisite failure as "
+    "revoking the grant itself. Only a distinct ledger_withdrawal identifies a direct withdrawal. "
+    "Omitting a cancellation is a counterfactual. Never prescribe deleting records. "
+    "The separate forward search retains all events and tests ONLY listed proposed approvals at its horizon. "
+    "For grouped forward.candidates look up each signer's action index in forward.actions. "
+    "Counts include every evaluated trial even when only a sample is displayed. Paths describe candidate discovery. "
+    "A later approval cannot stand in for an earlier prerequisite. Read trials including the empty set, "
+    "rejected histories and remaining blocks. Claim a minimum only for status minimum. no_solution is "
+    "limited to the tested space. Do not turn limited or undetermined into a conclusion. "
+    "History, proposals and replay results are simulations, never source text or real authorization. "
+    "Use inspect_route_evidence on decisive grants, workflow arrows and rules, including one per target. "
+    "Use next_inspections in batches as supplied. They already remove duplicates across shared documents. "
+    "Cite issued handles only. State which parts were not opened. For operation counts use tool_usage.calls "
+    "including repeat reads. Distinct inspections count unique pages only."
+)
+
+
+def _compact_search(search):
+    """Keep counts for all trials and examples of single changes. The proof retains every trial."""
+    trials, plans = search["trials"], search["plans"]
+    counts = Counter((len(t["changes"]), t["outcome"], t.get("reason")) for t in trials)
+    rows = [{k: v for k, v in t.items() if k != "declaration_sha256"} for t in trials]
+    if len(rows) > 16:
+        rows = sorted(rows, key=lambda t: (bool(t["changes"]), t["outcome"] != "reachable", len(t["changes"])))[:16]
+    visible = {**search, "trials": rows, "trials_shown": len(rows), "plans": plans[:16],
+               "plan_count": len(plans), "checks": len(trials),
+               "counts": [{"cost": cost, "outcome": outcome, "reason": reason, "count": n}
+                          for (cost, outcome, reason), n in counts.items()]}
+    if search["operation"] == "append_approval":
+        actions, indices, candidates = [], {}, {}
+        for code, proposal in search["candidates"].items():
+            action = {k: v for k, v in proposal.items() if k != "signer"}
+            index = indices.setdefault(canonical_json(action), len(actions))
+            if index == len(actions):
+                actions.append(action)
+            candidates[code] = {**proposal["signer"], "action": index}
+        visible.update(actions=actions, candidates=candidates)
+    return visible
 
 
 def _gate(gate):
@@ -67,6 +117,12 @@ def _compact(proof):
                                     if proof["grants"][key]["parent_id"] != prev}
         impact["gate_without_revocation"] = _gate(impact["gate_without_revocation"])
         visible["impact"] = impact
+    if "restoration" in proof:
+        section = proof["restoration"].copy()
+        for key in ("historical", "forward"):
+            if key in section:
+                section[key] = _compact_search(section[key])
+        visible["restoration"] = section
     return visible
 
 
@@ -75,9 +131,35 @@ class ProofSession:
 
     def __init__(self, scenarios):
         self.names = sorted(name for name, spec in (scenarios or {}).items() if "proof" in spec)
+        restoration = [name for name in self.names if "restoration" in scenarios[name]["proof"]]
+        self.restoration_only = bool(restoration) and len(restoration) == len(scenarios)
+        self.guidance = PROOF_GUIDANCE if len(restoration) < len(self.names) else ""
+        if restoration:
+            self.guidance += RESTORATION_GUIDANCE
         self.proofs = {}
         self.focused = set()
         self.delivered = set()
+
+    def guide_restoration(self, request, calls, inspections):
+        """Make the two legal turn shapes explicit, including at evidence exhaustion."""
+        contract = request["response_contract"]
+        request["tool_usage"] = {"calls": calls, "distinct_inspections": inspections}
+        answer = {"properties": {"actions": {"maxItems": 0}, "answer": {"type": "object"}}}
+        options = [answer]
+        if contract["allowed_actions_this_turn"] and request["remaining"]["rounds"] > 1:
+            options.append({"properties": {"actions": {"minItems": 1}, "answer": {"type": "null"}}})
+        contract["response_schema"]["oneOf"] = options
+        request["guidance"] += (
+            " Every final message must contain either a nonempty actions list or a complete answer object. "
+            "Never send empty actions with a null answer."
+        )
+        if len(options) == 1:
+            request["guidance"] += " Finish now with actions=[] and an answer object. Disclose any gaps."
+        elif self.proofs and not request["next_inspections"]:
+            request["guidance"] += (
+                " No suggested inspections remain. Give the final answer now unless a specifically requested "
+                "source is still missing. Unused calls need not be spent."
+            )
 
     def definition(self):
         return {
