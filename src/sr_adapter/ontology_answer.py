@@ -8,6 +8,7 @@ import re
 from .local_ontology import read_ontology_source
 from .ontology_response import citation_catalog, source_scope
 from .relation_semantics import PROFILES
+from .rule_passages import passages as rule_passages
 from .tables import canonical_json
 
 
@@ -112,6 +113,55 @@ def _passages(records, context):
     return sorted(passages, key=lambda p: (p["package_id"], p.get("unit_order", 0), p.get("item_id", "")))
 
 
+def inspected_passages(inspection):
+    """Return the same original text for a live turn and offline citation readback."""
+    ref, value = inspection["reference"], inspection["value"]
+    records = _passage_records(_bound_records(ref, value), value)
+    original = _passages(records, value.get("source_context", {}))
+    focus = inspection.get("route_focus")
+    if focus is None:
+        return original
+    if "line" in focus:
+        selected = [p for p in original if p["location"].get("line_start") == focus["line"]]
+        if len(selected) != 1:
+            raise ValueError("Route arrow does not resolve to one bound source line")
+        return selected
+    # Select the target AND every associated condition, scope, exception
+    # and subject. Never quote a whole neighbouring article as this rule.
+    rule = value.get("grounded_rule", {})
+    if rule.get("claim_id") != ref["id"]:
+        raise ValueError("Missing grounded rule for route inspection")
+    elements = [rule["target"], *rule["subjects"], *rule["details"], *rule["qualifiers"], *rule.get("scope", [])]
+    needed = {(part["source_span"]["node_id"], part["passage"]) for part in elements}
+    selected = []
+    by_node = {r["node_id"]: r for r in records}
+    for page in original:
+        node = page["node_id"]
+        record = by_node[node]
+        for block in rule_passages(record["record"], record["table"]):
+            if (node, block.id) not in needed:
+                continue
+            needed.remove((node, block.id))
+            selected.append({**page, "text": block.text, "location": {
+                **page["location"], "passage": block.id, **block.location,
+            }})
+    if needed or not selected:
+        raise ValueError("Incomplete source coverage for route rule")
+    return selected
+
+
+def _verify_route_proofs(root, identities):
+    saved = json.loads((root / "route-proofs.json").read_bytes())
+    if type(saved) is not dict or saved.keys() != identities.keys():
+        raise ValueError("Saved route proofs have changed")
+    for name, proof in saved.items():
+        if type(proof) is not dict:
+            raise ValueError("Saved route proofs have changed")
+        identity = proof.pop("proof_id", None)
+        if identity != identities[name] or hashlib.sha256(canonical_json(proof)).hexdigest() != identity:
+            raise ValueError("Saved route proofs have changed")
+
+
 def _numbered_citations(receipt):
     entries = []
     seen = set()
@@ -136,22 +186,24 @@ def read_ontology_answer(run, *, citation=None, database=None, source_out=None):
     receipt = json.loads((root / "receipt.json").read_bytes())
     if receipt.get("version") != 1:
         raise ValueError("Unsupported answer receipt version")
+    if "route_proofs" in receipt:
+        _verify_route_proofs(root, receipt["route_proofs"])
     entries = _numbered_citations(receipt)
     if citation is not None:
         if type(citation) is not int or not 1 <= citation <= len(entries):
             raise ValueError("Citation number is outside this answer")
         entries = [entries[citation - 1]]
-    if entries:
+    if entries or "route_proofs" in receipt:
         data = (root / "inspections.json").read_bytes()
         expected = receipt.get("inspections_sha256")
-        if expected is not None and hashlib.sha256(data).hexdigest() != expected:
+        if (expected is not None or "route_proofs" in receipt) and hashlib.sha256(data).hexdigest() != expected:
             raise ValueError("Saved citation inspections have changed")
         inspections = {canonical_json(v["reference"]): v for v in json.loads(data)}
         for entry in entries:
             ref = entry["reference"]
-            value = inspections[canonical_json(ref)]["value"]
-            records = _bound_records(ref, value)
-            entry["passages"] = _passages(_passage_records(records, value), value.get("source_context", {}))
+            inspection = inspections[canonical_json(ref)]
+            value = inspection["value"]
+            entry["passages"] = inspected_passages(inspection)
             if ref["kind"] == "claim" and "grounded_rule" in value:
                 entry["grounded_rule"] = value["grounded_rule"]
     result = {**receipt, "run": str(root), "citations": entries}
@@ -185,7 +237,8 @@ def _location(location):
     if "sheet" in location:
         return f"sheet {location['sheet']}, row {location['row']}"
     if "page" in location:
-        return f"page {location['page']}"
+        markers = location.get("markers", [])
+        return f"page {location['page']}" + (" · " + " ".join(markers) if markers else "")
     if "page_label" in location:
         return f"image page {location['page_label']}"
     if "line_start" in location:

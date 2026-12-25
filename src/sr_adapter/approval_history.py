@@ -211,7 +211,7 @@ def read_history(connection, policy, rules, history_id, as_of, selected=None):
     return {"history_id": history_id, "as_of": utc(cutoff), **replay}, effective, others, approvals
 
 
-def without_revocation(policy, rules, histories, as_of, grant_id):
+def without_revocation(policy, rules, histories, as_of, grant_id, *, selected=None):
     """Replay the verified prefix at the same instant, omitting one cancellation.
 
     This is an in-memory counterfactual. Never edit the recorded history, reuse
@@ -234,7 +234,10 @@ def without_revocation(policy, rules, histories, as_of, grant_id):
     if len(omitted) != 1:
         raise ValueError("Select the exact time of one grant approval revocation")
     try:
-        _, _, others, approvals = _replay(policy, rules, events, at)
+        control = _replay(policy, rules, events, at, selected)
     except ValueError as exc:
         raise ValueError("Removing this revocation invalidates another recorded event") from exc
-    return omitted[0], others, approvals
+    control[0]["as_of"] = as_of
+    if selected is not None:
+        control[0]["scope"] = selected
+    return omitted[0], control

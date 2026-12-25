@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
+from .knowledge import sha256
 from .knowledge_store import atomic_json
 from .local_ontology import _PinnedSearchCache, _inspection_loader, _reader, pin_ontology_targets
 from .ontology_context import pack_ontology_context
@@ -20,6 +21,7 @@ from .ontology_response import (
     validate_target_sources,
 )
 from .ontology_graph_tools import GRAPH_READS, compact_graph_history
+from .ontology_proof_tools import EVIDENCE_TOOL, PROOF_GUIDANCE, ProofSession
 from .ontology_route_tools import ROUTE_GUIDANCE, ROUTE_TOOL
 from .ontology_tools import OntologyTools
 from .tables import canonical_json
@@ -154,6 +156,7 @@ def answer_ontology_question(
     root = Path(destination)
     root.mkdir(parents=True, exist_ok=False)
     history, inspections, discovered = [], {}, set()
+    proofs = ProofSession(configured.route_scenarios)
     receipt = {
         "version": 1,
         "status": "running",
@@ -197,7 +200,15 @@ def answer_ontology_question(
             except ValueError:
                 receipt.update(reason="scenario_unavailable")
                 raise
+            definitions = tools.definitions()
+            route_guidance = ""
+            if configured.route_scenarios and len(proofs.names) < len(configured.route_scenarios):
+                route_guidance = ROUTE_GUIDANCE
+            if proofs.names:
+                route_guidance += PROOF_GUIDANCE
+                definitions.append(proofs.definition())
             for turn in range(max_rounds):
+                proofs.delivered = set(proofs.proofs)
                 request = {
                     "guidance": GUIDANCE + (
                         " For structural diagram questions, list_ontology_graphs then use find_ontology_route or "
@@ -206,11 +217,13 @@ def answer_ontology_question(
                         "keep labels on their arrows and distinguish direct arrows from composed routes. "
                         "For a comparison confined to named diagrams, check all those diagrams for differences."
                         if include_graphs else ""
-                    ) + (ROUTE_GUIDANCE if configured.route_scenarios else ""),
+                    ) + route_guidance,
                     "question": question,
-                    "tools": tools.definitions(),
+                    "tools": definitions,
                     "history": history,
-                    "evidence": pack_ontology_context(list(inspections.values())),
+                    "evidence": pack_ontology_context([
+                        page for key, page in inspections.items() if key not in proofs.focused
+                    ]),
                     "response_contract": response_contract(
                         inspections.values(),
                         remaining_tool_calls=max_tool_calls - receipt["tool_calls"],
@@ -222,6 +235,10 @@ def answer_ontology_question(
                         "inspections": max_inspections - len(inspections),
                     },
                 }
+                if proofs.proofs:
+                    request["next_inspections"] = proofs.next_inspections(
+                        inspections.values(), min(request["remaining"]["tool_calls"], request["remaining"]["inspections"])
+                    )
                 wire = canonical_json(request)
                 if len(wire) > max_context_bytes:
                     receipt.update(status="incomplete", reason="context_budget")
@@ -273,6 +290,15 @@ def answer_ontology_question(
                     if not isinstance(name, str):
                         raise ValueError("Invalid tool name")
                     receipt["tool_calls"] += 1
+                    focus = None
+                    if name == EVIDENCE_TOOL and proofs.names:
+                        args, focus = proofs.resolve(args)
+                        if args is None:
+                            history.append({"action": action, "result": {
+                                "status": "failed", "error": {"code": "route_source_not_discovered"},
+                            }})
+                            continue
+                        name = "inspect_ontology"
                     reference = (
                         {k: v for k, v in args.items() if k != "vocabulary_offset"}
                         if type(args) is dict
@@ -286,7 +312,7 @@ def answer_ontology_question(
                             else 0,
                         }
                     )
-                    if name == "inspect_ontology" and _key(reference) not in discovered:
+                    if name == "inspect_ontology" and focus is None and _key(reference) not in discovered:
                         result = {
                             "status": "failed",
                             "error": {"code": "reference_not_discovered"},
@@ -317,21 +343,34 @@ def answer_ontology_question(
                         and name in ("compare_ontology_claims", "inspect_ontology_path", ROUTE_TOOL, *GRAPH_READS)
                     ):
                         discovered.update(_key(ref) for ref in result.get("references", ()))
-                        if name == ROUTE_TOOL or name in GRAPH_READS:
+                        if name == ROUTE_TOOL and result["scenario"] in proofs.names:
+                            result = proofs.remember(result)
+                            receipt.setdefault("route_proofs", {})[result["scenario"]] = result["proof_id"]
+                        elif name == ROUTE_TOOL or name in GRAPH_READS:
                             compact_graph_history(result)
                     if (
                         result.get("status") == "complete"
                         and name == "inspect_ontology"
                     ):
-                        inspections[page_key] = result
-                        result = {
-                            "status": "complete",
-                            "reference": reference,
-                            "vocabulary_offset": args.get("vocabulary_offset", 0),
-                            "evidence_in_packed_context": True,
-                        }
+                        if focus is not None:
+                            inspection = {**result, "route_focus": focus}
+                            result = proofs.evidence(inspection)
+                            if page_key not in inspections:
+                                proofs.focused.add(page_key)
+                                inspections[page_key] = inspection
+                        else:
+                            inspections[page_key] = result
+                            proofs.focused.discard(page_key)
+                            result = {
+                                "status": "complete",
+                                "reference": reference,
+                                "vocabulary_offset": args.get("vocabulary_offset", 0),
+                                "evidence_in_packed_context": True,
+                            }
                     history.append({"action": action, "result": result})
                 del load_semantics
+                if proofs.proofs:
+                    atomic_json(root / "route-proofs.json", proofs.proofs)
                 atomic_json(root / "history.json", history)
                 atomic_json(root / "inspections.json", list(inspections.values()))
             else:
@@ -340,9 +379,12 @@ def answer_ontology_question(
         receipt.update(status="failed", reason="wal_snapshot_unavailable")
     except Exception as error:
         receipt.update(status="failed", error_type=type(error).__name__)
+    if proofs.proofs:
+        atomic_json(root / "route-proofs.json", proofs.proofs)
     atomic_json(root / "history.json", history)
     atomic_json(root / "inspections.json", list(inspections.values()))
     receipt["inspection_count"] = len(inspections)
+    receipt["inspections_sha256"] = sha256((root / "inspections.json").read_bytes())
     atomic_json(root / "receipt.json", receipt)
     return receipt
 

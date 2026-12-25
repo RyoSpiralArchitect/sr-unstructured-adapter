@@ -28,6 +28,7 @@ from .local_ontology import (
 )
 from .ontology_context import MAX_RAW_BYTES
 from .ontology_graphs import inspect_ontology_graph
+from .ontology_proof import build_route_proof, compare_replay, validate_proof
 from .route_consistency import refine_route
 from .route_transitions import edge_state, transition_route
 from .rule_passages import passages, pdf_layout_fold
@@ -431,7 +432,7 @@ def inspect_ontology_history(database, *, collection="default", policy_id, histo
         header, _, histories, approvals = read_history(connection, policy, rules, history_id, as_of)
         at = header["as_of"]
         if compare_revocation:
-            omitted, others, control = without_revocation(policy, rules, histories, at, depends_on_grant_id)
+            omitted, (_, _, others, control) = without_revocation(policy, rules, histories, at, depends_on_grant_id)
             result = with_revocation_impact(policy, at, depends_on_grant_id, histories, approvals, omitted, others, control)
         else:
             result = history_matches(policy, histories, at, **filters, depends_on_grant_id=depends_on_grant_id,
@@ -451,30 +452,58 @@ def inspect_ontology_history(database, *, collection="default", policy_id, histo
 
 
 def evaluate_ontology_route(database, *, collection="default", policy_id, source_id, target_id, facts,
-                            max_hops=8, history_id=None, as_of=None, approval_scope=None, signer=None, _connect=None):
-    """Read a pinned policy and evaluate walks from the supplied initial facts without persisting changes."""
+                            max_hops=8, history_id=None, as_of=None, approval_scope=None, signer=None,
+                            proof=None, _connect=None):
+    """Evaluate on one pinned read. Opt in to a scoped dependency proof with proof={}.
+
+    A comparison names a grant, never replacement facts or a different history.
+    Both walks start with the same host inputs, then derive their own approval facts.
+    """
     with _reader(database, _connect=_connect) as connection:
         policy, graph, rules, linked = _read_policy(connection, database, collection, policy_id)
         scoped = policy["profile"] in _SCOPED
-        checks, post = {}, {}
         if scoped:
             scope_key(approval_scope)
             if signer is not None:
                 validate_signer(signer)
-        elif approval_scope is not None or signer is not None:
-            raise ValueError("Only scoped policies accept approval_scope and signer")
+        elif approval_scope is not None or signer is not None or proof is not None:
+            raise ValueError("Only scoped policies accept approval_scope, signer or proof")
+        if proof is not None:
+            validate_proof(proof)
+        replay = None
         if policy["profile"] in _TIMED:
             if history_id is None or as_of is None:
                 raise ValueError("A timed policy requires both history_id and as_of")
-            replay, derived, others, approvals = read_history(connection, policy, rules, history_id, as_of, approval_scope)
-            if type(facts) is not dict or derived.keys() & facts.keys():
-                raise ValueError("A timed policy derives its approval facts exclusively from history")
-            policy["approval_history"] = replay
-            facts = facts | derived
-            if scoped:
-                checks, post = project_authority(policy, others, signer, approvals)
+            replay = read_history(connection, policy, rules, history_id, as_of, approval_scope)
         elif history_id is not None or as_of is not None:
             raise ValueError("Only timed approval policies support history_id and as_of")
+
+        def walk(history):
+            return _walk(policy, graph, rules, linked, source_id, target_id, facts, max_hops, history, signer)
+
+        result = walk(replay)
+        if proof is None:
+            return result
+        control = impact = None
+        if "compare_revocation_of" in proof:
+            alternative, impact = compare_replay(policy, rules, replay, proof["compare_revocation_of"])
+            control = walk(alternative)
+        return build_route_proof(connection, result, facts, signer, control, impact, policy=policy, replay=replay)
+
+
+def _walk(policy, graph, rules, linked, source_id, target_id, facts, max_hops, replay, signer):
+    checks, post = {}, {}
+    if replay is not None:
+        header, derived, others, approvals = replay
+        if type(facts) is not dict or derived.keys() & facts.keys():
+            raise ValueError("A timed policy derives its approval facts exclusively from history")
+        policy = {**policy, "approval_history": header}
+        facts = facts | derived
+        if "authority" in policy:
+            # Projection restricts visible grants. Leave the verified graph intact
+            # for a second walk and for impact on unused branches.
+            policy["authority_graph"] = policy["authority_graph"].copy()
+            checks, post = project_authority(policy, others, signer, approvals)
     if (type(facts) is not dict or facts.keys() - set(policy["fact_names"])
             or any(type(v) is not bool and v is not None for v in facts.values())):
         raise ValueError("Supply only this policy's scenario names with true, false or null")
