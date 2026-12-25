@@ -55,5 +55,9 @@ include examples/consistent-approval.md
 include examples/approval-transition.md
 include examples/approval-actions.md
 include examples/approval-history.md
+include examples/approval-authority.md
+include examples/approval-dependencies.md
+include examples/approval-independence.md
+include scripts/demo_approval_authority.py
 include scripts/demo_guarded_routes.py
 include docs/local-ontology.md

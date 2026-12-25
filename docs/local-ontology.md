@@ -649,6 +649,170 @@ follow `validity.rule_inspect_index` and each event's `rule_inspect_index`
 into `inspect[]` to check the articles. Use `edge_index` to locate the
 corresponding arrow.
 
+#### Scoped approvals and delegation
+
+A recorded approval can belong to A, be signed by C through B, and cover
+only application X for a loan. A contract may also depend on different
+approvals of X. Reproduce ten cases from a checkout with the
+`ontology` and `evaluation` extras installed.
+
+```sh
+python scripts/demo_approval_authority.py --out scoped
+```
+
+This creates synthetic PDFs, a SQLite database, binding files, histories
+and named scenarios in a **new** directory. The script supplies v15
+candidates locally. It makes no model calls. It compares a
+[workflow](../examples/approval-dependencies.md), a
+[delegation ledger](../examples/approval-authority.md) and a second
+[ledger with a shared signer](../examples/approval-independence.md).
+
+| Case | Why it changes the outcome |
+|---|---|
+| `other_object` / `either` | On Jan 4, risk approved Y only. Legal approved X. Requiring both for X blocks K. Either suffices for Q. |
+| `all` | On Jan 5, risk also approves X and K opens. |
+| `continuous` / `at_event` | On Jan 15, A withdraws B's delegation. C's existing approval lapses under continuous checks and survives under event-time checks. |
+| `new_grant` | A later grant to B has a different ID. It cannot restore the old chain. |
+| `same_actor` / `separate_actors` | C acted for both A and R. A new decision by A satisfies a separate-signer provision without changing either approval flag. |
+| `named_proxy` / `wrong_signer` | Article 8 names C as acting for A. Substituting A with valid authority fails the wording of this specific action. |
+
+**Pin the authority source.** Add `authority=` to `bind_ontology_graph`
+or pass `--authority scoped/continuous.json` to `bind-graph`. The JSON
+names the ledger's exact `graph` reference (collection, name, snapshot_id
+and graph_id), the host-selected `issuer_id` and `dependency` of
+`continuous` or `at_event`. This opts a timed policy into
+`ontology_route_policy/5`. Earlier policies keep their original meaning.
+
+Use one directed Mermaid arrow per line. Endpoints are literal IDs.
+In the ledger below, `ax` is A's authority, `bx` delegates part of it
+to B, and `cx` binds C to that exact parent.
+
+```text
+Board -->|付与 ax X loan 承認,みなし,取消,委任 2026-01-01T00:00:00Z 2026-04-01T00:00:00Z| A
+A -->|委任 bx ax X loan 承認,委任 2026-01-02T00:00:00Z 2026-02-01T00:00:00Z| B
+B -->|委任 cx bx X loan 承認 2026-01-03T00:00:00Z 2026-01-25T00:00:00Z| C
+A -->|撤回 bx 2026-01-15T00:00:00Z| B
+```
+
+A grant covers exactly one object and operation. Start is inclusive,
+end exclusive. Children require delegation rights and must stay within
+every parent's rights, scope and dates. Only the original grantor can
+withdraw the indicated grant from its recipient. A withdrawal takes
+effect at its timestamp. A chain can have up to eight grants including
+the root, with no repeated actors. A ledger supports up to 128 grants
+and one withdrawal per grant. The host chooses which snapshot to trust.
+
+**Bind the consumers.** Each downstream rule using either approval flag
+needs one scope. For example, the following `authorization` on B → K
+requires A's loan decision plus both listed approvals of the same object.
+The PDF guard on the arrow specifies the primary level.
+
+```json
+{
+  "authorization": {
+    "principal_id": "A", "operation_id": "loan",
+    "requires": {"all": [
+      {"principal_id": "R", "operation_id": "risk", "level": "explicit"},
+      {"principal_id": "L", "operation_id": "legal", "level": "effective"}
+    ]}
+  }
+}
+```
+
+Omit `requires` for a single decision. Otherwise supply one `all` or
+`any` list of 1–8 different additional scopes. `effective` accepts either
+execution or deeming. `explicit` requires execution. With
+`distinct_actors: true`, `all` checks every participating signer including
+the primary signer. Under `any`, one qualifying signer different from
+the primary suffices. The check uses actual actor IDs even if a proxy
+represents more than one principal.
+
+**Derive a requirement from text.** Instead of supplying `authorization`,
+a consumer may supply a pinned v15 claim reference in `requirement_rule`.
+For the shared signer cases the host binds article 7 of `joint.pdf` to the
+permission in article 5 of `validity.pdf`. These use literal Japanese
+operation IDs in the second ledger.
+
+```text
+第5条 明示承認済みの場合に限り、重要契約を許可する。
+第7条 重要契約には、同一申請について、Aの明示承認（融資）に加え、Rの明示承認（リスク審査）とLの承認（法務審査）の両方を要する。実行者は全員異なるものとする。
+```
+
+This bounded form requires two co-approvals, `両方` or `いずれか`,
+and optionally the exact final sentence shown. `承認` means effective
+and `明示承認` means explicit. The full numbered article must match
+even if the candidate selected only `要する`. The permission must name
+the same action and primary level. Other wording, repeated scopes,
+exceptions and manual overrides are rejected. Inspect
+`source_requirements[edge_id].source_span` for the whole provision.
+The host remains responsible for selecting the applicable rules.
+
+**Record and replay.** Each `ontology_approval_history/2` event adds
+`scope` and `signer` to the timed event. For example, C signs for A
+through grant `cx`.
+
+```json
+{
+  "at": "2026-01-03T00:00:00Z", "edge_id": "<E to B>", "facts": {"verified": true},
+  "scope": {"principal_id": "A", "object_id": "X", "operation_id": "loan"},
+  "signer": {"actor_id": "C", "grant_id": "cx"}
+}
+```
+
+Records are strictly ordered within each scope. Independent scopes may
+share a timestamp. Approval or permission needs `承認`, deeming needs
+`みなし`, and cancelling needs `取消`. The whole chain must hold when
+acting. A continuous dependency rechecks it at use time. Losing authority
+cannot undo a cancellation. The latest decision replaces the previous
+one within its scope. The query retains the decision, its term, and
+both event-time and query-time checks. Each decision's `guard_at_event`
+shows only the inputs to its own rule at that time. Names in `derived`
+come from prior state. The remaining values are host-supplied assumptions,
+even when the rule itself is quoted from a PDF.
+If a verified action reads `Cは申請Xを承認する`, even a candidate quoting
+only the verb must match C and X. The actor and application form supports
+short alphanumeric IDs. A title such as `担当部長` is unresolved and
+cannot be bound in this mode.
+
+The separate `delegated.pdf` example selects only the verb in this provision.
+
+```text
+第8条 本人確認済みの場合に限り、担当者CはAに代わり、申請Xの融資を承認する。
+```
+
+This literal form pins all four IDs. The adapter reopens the full clause,
+keeps the original offsets in `source_constraints`, checks the actor C,
+the principal A, application X, operation 融資, and then the named path.
+The same provision cannot act as an ordinary guard or be used by an
+earlier policy profile. A rejection concerns this particular action.
+It says nothing about other routes available to A.
+
+```sh
+# From the demo's continuous scenario, select the exact policy and history.
+POLICY=$(python -c 'import json; print(json.load(open("scoped/scenarios.json"))["continuous"]["policy_id"])')
+HISTORY=$(python -c 'import json; print(json.load(open("scoped/scenarios.json"))["continuous"]["history_id"])')
+echo '{}' | sr-adapt knowledge ontology guarded-route --database scoped/routes.sqlite \
+  --policy-id "$POLICY" --history-id "$HISTORY" --as-of 2026-01-15T00:00:00Z \
+  --principal-id A --object-id X --operation-id loan --source-id B --target-id K --facts -
+sr-adapt knowledge ontology inspect-history --database scoped/routes.sqlite \
+  --policy-id "$POLICY" --history-id "$HISTORY" --as-of 2026-01-15T00:00:00Z --grant-id bx
+```
+
+The Python route API takes `approval_scope` and an optional `signer`
+for hypothetical new actions at the query time. Omit the signer to
+use only earlier decisions. The CLI takes `--actor-id` and `--grant-id`
+together for such actions. Inspect `trace[].authority_check`,
+`approval_history`, `related_approvals` and `authority_graph.grants`.
+Each check contributes to the final `route_state`. A grant may be
+locally active while the chain fails at an ancestor.
+
+The host-only `inspect_ontology_history` API behind `inspect-history`
+filters by principal, object, operation, actor and any grant on the
+original path. It separates active decisions from superseded, revoked,
+expired or lapsed ones and permission-only steps. It exposes only the
+prefix through `as_of` after revalidating the whole declaration. These
+are simulations. No ID authenticates a person or proves a real approval.
+
 #### Asking about named scenarios
 
 ```sh
@@ -662,7 +826,17 @@ data and retrieved evidence to the provider and saves the session locally.
 The host supplies 1–12 named scenarios (up to 64 KiB) via `--scenarios` or
 `route_scenarios=` with `include_graphs=True` in Python. Each name maps to
 `collection`, `policy_id`, `source_id`, `target_id`, `facts` and optional
-`max_hops`. The model can select only a configured name and collection.
+`max_hops`. Timed profiles add `history_id` and `as_of`. Scoped profiles also
+include `approval_scope` and an optional `signer`. The model can select only
+a configured name and collection. In `scoped_approval` mode, follow
+`support_inspect_indices` to inspect the relevant decisions, ledger arrows
+and rules. `authorization_origin` distinguishes a host declaration from
+a source rule with its own `requirement_rule_inspect_index`. Review the
+inspection budget when comparing several paths. An event guard that reads
+history-derived facts also links the preceding decision in the same scope,
+skipping permissions. This includes the prior actor's authority chain when
+a different signer cancels the decision.
+
 Preview and execution each verify the configured scenarios against their own
 pinned SQLite view. An unknown policy, endpoint or input returns
 `scenario_unavailable` before any model call. The host reuses the checked

@@ -25,6 +25,13 @@ _PARTICIPANTS = re.compile(rf"(?:(?P<subject>{_NOUN})(?:は|が))?(?:(?:この|�
 # recognize literal actor IDs and titles, never discard an unknown modifier.
 _ACTOR = re.compile(r"(?:[A-Za-z][A-Za-z0-9]*|[甲乙丙丁]|[\wー]*(?:者|長|員|役|部|課|室|委員会|担当)[A-Za-z0-9０-９]*)")
 _APPROVAL_WORD = re.compile(r"(?:明\s*示\s*)?承\s*認\s*済(?:\s*み)?")
+# A delegated provision binds all four coordinates. This form is usable
+# exclusively with a policy that verifies a source-authored authority path.
+_OPERATION = r"[一-鿿々ァ-ヺーA-Za-z0-9]{1,40}"
+_DELEGATED = re.compile(
+    r"(?:担当者)?(?P<actor_id>[A-Za-z0-9]{1,40})(?:は|が)(?P<principal_id>[A-Za-z0-9]{1,40})に代わり、?"
+    rf"申請(?P<object_id>[A-Za-z0-9]{{1,40}})の(?P<operation_id>{_OPERATION})(?:を|の)"
+)
 _NONOPERATIVE = re.compile(r"草案|試案|原案|素案|案文|記載例|文例|予定|検討中|未確定|仮定|[「」『』“”\"（(]案")
 _APPROVAL_CONDITIONS = frozenset(("承認済み", "承認済"))
 _TIMED_CONDITIONS = {"承認済み": "action_fact", "明示承認済み": "explicit_fact"}
@@ -85,33 +92,30 @@ def _article_body(block, blocks):
     return body
 
 
-def approval_validity(inspection):
-    """Derive both the duration and its citation from the saved provision."""
+def _standalone_article(inspection, predicate):
+    """Verify a single complete, unqualified numbered provision, including its predicate."""
     value = inspection["value"]
     rule = value.get("grounded_rule")
     if not value["author"].startswith(ACTION_AUTHOR) or not rule:
-        raise ValueError("Approval validity requires a grounded v15 rule")
+        raise ValueError("Approval provision requires a grounded v15 rule")
     claim = next((c for c in value["claims"] if c["id"] == rule["claim_id"]), None)
     if (not claim or claim["status"] != "asserted"
             or claim["basis"] != "source_interpretation" or claim["modality"] not in ("descriptive", "required")
             or claim["valid_from"] is not None or claim["valid_until"] is not None
             or rule["qualifiers"] or rule.get("scope")
             or any(key in rule for key in ("condition_logic", "condition_review", "action", "proposed_action"))):
-        raise ValueError("Approval validity requires an unqualified asserted v15 rule")
+        raise ValueError("Approval provision requires an unqualified asserted v15 rule")
     target = rule["target"]
     span = target["source_span"]
     source = next((r for r in value["source_records"] if r["node_id"] == span["node_id"]), None)
     if (not source or source["table"] != "evidence" or span["field"] != "text"
             or source["record"]["package_id"] != span["source_package_id"]
             or not numbered_pdf(source["record"])):
-        raise ValueError("Approval validity requires a numbered PDF provision")
+        raise ValueError("Use a numbered PDF provision")
     record = source["record"]
     blocks = passages(record, source["table"])
     block = next((b for b in blocks if b.id == target["passage"]), None)
     body = _article_body(block, blocks)
-    match = _EXPIRY.fullmatch(pdf_layout_fold(block.text[body:].strip()))
-    if not match or int(match[1]) > 3650:
-        raise ValueError("Unsupported approval validity provision or day count")
     left, right = target["start"], target["end"]
     reading = record["text"]
     if (not 0 <= left < right <= len(block.text) or block.text[left:right] != target["exact"]
@@ -119,12 +123,73 @@ def approval_validity(inspection):
             or span["exact"] != target["exact"]
             or span["occurrence"] != block.select_span(reading, left, right)["occurrence"]
             or (left and block.text[left - 1].isdigit() and block.text[left].isdigit())
-            or not pdf_layout_fold(target["exact"].strip()).removesuffix("。").endswith("失効する")):
-        raise ValueError("Approval validity target must cover the expiry predicate")
+            or not pdf_layout_fold(target["exact"].strip()).removesuffix("。").endswith(predicate)):
+        raise ValueError("Approval target must cover the required predicate")
     end = len(block.text.rstrip())
     selector = block.select_span(reading, 0, end)
-    return int(match[1]), {**span, "exact": selector["exact"], "occurrence": selector["occurrence"],
-                           "start": block.start, "end": block.start + end}
+    whole = {**span, "exact": selector["exact"], "occurrence": selector["occurrence"],
+             "start": block.start, "end": block.start + end}
+    return pdf_layout_fold(block.text[body:].strip()), whole
+
+
+def approval_validity(inspection):
+    """Derive both the duration and its citation from the saved provision."""
+    text, span = _standalone_article(inspection, "失効する")
+    match = _EXPIRY.fullmatch(text)
+    if not match or int(match[1]) > 3650:
+        raise ValueError("Unsupported approval validity provision or day count")
+    return int(match[1]), span
+
+
+# A small, explicit form for two co-approvals on the same application.
+# A suffix that changes the effect (e.g. an exception) must not disappear
+# when the model quotes just the predicate. IDs are literal, never inferred.
+_SIGNED = rf"([A-Za-z0-9]{{1,40}})の(明示承認|承認)（({_OPERATION})）"
+_REQUIREMENT = re.compile(
+    rf"({_NOUN})には、同一申請について、{_SIGNED}に加え、{_SIGNED}と{_SIGNED}の(両方|いずれか)を要する。"
+    r"(実行者は全員異なるものとする。)?"
+)
+
+
+def approval_requirement(inspection, consumer):
+    """Resolve co-approvals only for the exact action and primary level on the consumer."""
+    text, span = _standalone_article(inspection, "要する")
+    match = _REQUIREMENT.fullmatch(text)
+    if not match:
+        raise ValueError("Unsupported co-approval article")
+    target, principal, level, operation, p1, l1, op1, p2, l2, op2, operator, distinct = match.groups()
+    value = consumer["value"]
+    rule = value["grounded_rule"]
+    claim = next(c for c in value["claims"] if c["id"] == rule["claim_id"])
+    quote = rule["target"]
+    source = next(r for r in value["source_records"] if r["node_id"] == quote["source_span"]["node_id"])
+    blocks = passages(source["record"], source["table"])
+    block = next(b for b in blocks if b.id == quote["passage"])
+    body = _article_body(block, blocks)
+    guard = level + "済み"
+    logic = rule.get("condition_logic", {})
+    nodes = logic.get("nodes", [])
+    facts = [n for n in nodes if n["operator"] == "fact"]
+    guards = [n for n in nodes if n["operator"] == "guard"]
+    if (source["table"] != "evidence" or not numbered_pdf(source["record"])
+            or claim["basis"] != "source_interpretation"
+            or claim["modality"] != "permitted" or claim["status"] != "asserted"
+            or claim["valid_from"] is not None or claim["valid_until"] is not None
+            or rule.get("scope") or "condition_review" in rule or len(rule["qualifiers"]) != 1
+            or rule["qualifiers"][0]["kind"] != "condition" or len(nodes) != 2
+            or len(facts) != 1 or len(guards) != 1 or guards[0]["operands"] != [facts[0]["id"]]
+            or logic.get("requires") != guards[0]["id"] or "excludes" in logic
+            or pdf_layout_fold(facts[0]["quote"]["exact"].strip()) != guard
+            or pdf_layout_fold(block.text[body:].strip()) != f"{guard}の場合に限り、{target}を許可する。"
+            or not pdf_layout_fold(quote["exact"].strip()).removesuffix("。").endswith("許可する")):
+        raise ValueError("Co-approval article must match the guarded action and its approval level")
+
+    def term(holder, kind, op):
+        return {"principal_id": holder, "operation_id": op, "level": "explicit" if kind == "明示承認" else "effective"}
+
+    terms = [term(p1, l1, op1), term(p2, l2, op2)]
+    return {"principal_id": principal, "operation_id": operation, "distinct_actors": bool(distinct),
+            "requires": {"all" if operator == "両方" else "any": terms}}, span
 
 
 def _approval_condition(quote, records, *, timed):
@@ -156,7 +221,7 @@ def _approval_condition(quote, records, *, timed):
     return None
 
 
-def _matches(block, rule, verb):
+def _matches(block, rule, verb, *, delegated=False):
     target = rule["target"]
     left, right = target["start"], target["end"]
     body = _body_start(block)
@@ -188,9 +253,22 @@ def _matches(block, rule, verb):
         return False
     prefix = statement[cursor:left].strip("、，, \t　\n\r")
     phrase = pdf_layout_fold(prefix + target_text.removesuffix(verb))
+    if delegated:
+        match = _DELEGATED.fullmatch(phrase)
+        return (match is not None and match["actor_id"] != match["principal_id"]
+                and "承認" not in match["operation_id"])
     match = _PARTICIPANTS.fullmatch(phrase)
     return (match is not None and "承認" not in (match["object"] or "")
             and (not match["subject"] or _ACTOR.fullmatch(match["subject"]) is not None))
+
+
+def delegated_provision(value):
+    """A missing or misclassified action must not bypass an explicit proxy clause."""
+    target = value["grounded_rule"]["target"]
+    source = next(r for r in value["source_records"] if r["node_id"] == target["source_span"]["node_id"])
+    block = next(b for b in passages(source["record"], source["table"]) if b.id == target["passage"])
+    text = "".join(block.text.split())
+    return "承認" in text and any(phrase in text for phrase in ("に代わり", "に代わって", "を代理し"))
 
 
 def inspect_action(rule, value):
@@ -217,10 +295,13 @@ def inspect_action(rule, value):
     except ValueError:
         return {**held, "reason": "unverified_scope"}
     verb, effective = _FORMS[kind]
-    if not _matches(block, rule, verb):
-        return {**held, "reason": "source_mismatch"}
-    return {"status": "verified", "kind": kind, "value": effective, "passage": block.id,
-            "source_span": target["source_span"]}
+    verified = {"status": "verified", "kind": kind, "value": effective, "passage": block.id,
+                "source_span": target["source_span"]}
+    if _matches(block, rule, verb):
+        return verified
+    if _matches(block, rule, verb, delegated=True):
+        return {**verified, "requires_authority": True}
+    return {**held, "reason": "source_mismatch"}
 
 
 def _overlaps_approval(quote, records):
@@ -270,3 +351,37 @@ def resolve_actions(bindings, links, rules, inspections):
             if timed and any(other != name and role in roles for other, roles in guard_roles.items()):
                 raise ValueError("Each timed approval condition requires a single fact name")
     return actions
+
+
+# Only literal actor and application IDs have a deterministic link to the
+# authority diagram. Never guess that a job title maps to a particular actor.
+_SCOPED_PARTICIPANTS = re.compile(
+    r"(?:(?:担当者)?(?P<actor_id>[A-Za-z0-9]{1,40})(?:は|が))?"
+    r"(?:(?:この|当該)?申請(?P<object_id>[A-Za-z0-9]{1,40})?(?:を|の))?"
+)
+
+
+def action_constraints(inspection):
+    """Read optional IDs from the entire verified action, even for a verb-only target."""
+    value = inspection["value"]
+    rule = value["grounded_rule"]
+    target = rule["target"]
+    source = next(r for r in value["source_records"] if r["node_id"] == target["source_span"]["node_id"])
+    blocks = passages(source["record"], source["table"])
+    block = next(b for b in blocks if b.id == target["passage"])
+    _article_body(block, blocks)
+    start = max((q["end"] for q in rule["qualifiers"] if q["kind"] == "condition"), default=_body_start(block))
+    raw = block.text[start:target["end"]]
+    clause = raw.lstrip("、，, \t　\n\r")
+    verb, _ = _FORMS[rule["action"]["kind"]]
+    phrase = pdf_layout_fold(clause.strip()).removesuffix("。").removesuffix(verb)
+    pattern = _DELEGATED if rule["action"].get("requires_authority") else _SCOPED_PARTICIPANTS
+    match = pattern.fullmatch(phrase)
+    if match is None:
+        raise ValueError("Unsupported participant wording in a scoped approval action")
+    constraints = {key: value for key, value in match.groupdict().items() if value}
+    if constraints:
+        # Store offsets into the inspected record. No source quotes enter navigation results.
+        constraints["start"] = block.start + start + len(raw) - len(clause)
+        constraints["end"] = block.start + target["end"]
+    return constraints

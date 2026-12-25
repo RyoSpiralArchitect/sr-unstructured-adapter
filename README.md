@@ -44,6 +44,14 @@ Provider-neutral read-only tools discover vocabulary and inspect
 whole claims from the database alone, without a cloud store or original folder.
 Omit `--execute` to prepare locally; install the `ontology` extra for ingestion
 and the `ocr` extra for PDF rendering. A local OCR engine is also required.
+
+[Scoped approvals and delegation](docs/local-ontology.md#scoped-approvals-and-delegation)
+trace who signed for whom, which application and operation were covered,
+and which prior approvals and delegations a route needs. Try
+`python scripts/demo_approval_authority.py --out scoped` with the
+`ontology` and `evaluation` extras. Ten offline scenarios include
+a withdrawn parent grant and a PDF requiring distinct signers.
+
 The [cross-format probe](docs/cross-format-ontology-2026-11-03.md) covers conflicting
 synthetic PDF/DOCX/image sources, source-local unknown roles and lossless context
 packing. Raw ingestion defaults to source-agnostic proposal v5 with `gpt-6-luna`.

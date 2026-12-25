@@ -35,11 +35,15 @@ _ALIASES = {"本人確認済み": "verified", "取消指示済み": "cancel", "�
 
 @pytest.fixture
 def book(tmp_path, monkeypatch, request):
+    return make_history_book(tmp_path, monkeypatch, getattr(request, "param", "取消指示済み"))
+
+
+def make_history_book(tmp_path, monkeypatch, revocation_guard="取消指示済み"):
     monkeypatch.setattr("httpx.Client", lambda *a, **kw: pytest.fail("Unexpected network call"))
     articles, proposals, guards = [], [], []
     for i, (fact, target, kind, modality) in enumerate(_RULES, 1):
         if kind == "revocation":
-            fact = getattr(request, "param", fact)
+            fact = revocation_guard
         passage = f"b{i}"
         if fact is None:
             articles.append(f"第{i}条 {_EXPIRY}。")

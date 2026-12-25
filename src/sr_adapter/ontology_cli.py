@@ -13,6 +13,7 @@ _GRAPH_COMMANDS = {
     "route": "Find one shortest directed route in one diagram",
     "bind-graph": "Bind a diagram's arrows to a local route policy",
     "inspect-policy": "Read a saved route policy and its pinned bindings",
+    "inspect-history": "Find simulated approvals by holder, application, operation, signer or grant",
     "record-history": "Save an ordered simulated approval history for a timed policy",
     "guarded-route": "Evaluate a route with a saved policy and supplied facts",
 }
@@ -34,7 +35,7 @@ def add_parser(commands):
         command = sub.add_parser(action, help=help_text)
         command.add_argument("--database", required=True, type=Path)
         command.add_argument("--collection", default="default")
-        if action in {"inspect-policy", "guarded-route", "record-history"}:
+        if action in {"inspect-policy", "guarded-route", "record-history", "inspect-history"}:
             command.add_argument("--policy-id", required=True)
         else:
             command.add_argument("--name", required=True)
@@ -42,14 +43,22 @@ def add_parser(commands):
             if action != "graphs":
                 command.add_argument("--graph-id", required=True)
         if action == "bind-graph":
+            command.add_argument("--authority", type=Path, help="Optional pinned authority graph and dependency JSON")
             command.add_argument("--bindings", type=Path, required=True,
                                  help="JSON array of edge bindings, up to 1 MiB (use - for stdin)")
         if action == "record-history":
             command.add_argument("--events", type=Path, required=True,
                                  help="JSON array of approval events, up to 1 MiB (use - for stdin)")
+        if action in {"guarded-route", "inspect-history"}:
+            required = action == "inspect-history"
+            command.add_argument("--history-id", required=required, help="Saved simulation for a timed policy")
+            command.add_argument("--as-of", required=required, help="Time with seconds and UTC offset for a timed policy")
+            command.add_argument("--principal-id", help="Principal whose approval is required")
+            command.add_argument("--object-id", help="Exact object or application ID")
+            command.add_argument("--operation-id", help="Exact business operation")
+            command.add_argument("--actor-id", help="Actual signer" if required else "Simulate actions with --grant-id")
+            command.add_argument("--grant-id", help="Any grant in the chain" if required else "Exact grant for --actor-id")
         if action == "guarded-route":
-            command.add_argument("--history-id", help="Saved simulation for a timed policy")
-            command.add_argument("--as-of", help="Time with seconds and UTC offset for a timed policy")
             command.add_argument("--facts", type=Path, required=True,
                                  help="JSON map of policy fact names to true, false or null, up to 64 KiB (use - for stdin)")
         if action == "neighbors":
@@ -205,16 +214,26 @@ def handle(args):
     if command == "inspect-policy":
         from .ontology_routes import inspect_ontology_policy
         return inspect_ontology_policy(args.database, collection=args.collection, policy_id=args.policy_id)
+    if command == "inspect-history":
+        from .ontology_routes import inspect_ontology_history
+        return inspect_ontology_history(args.database, collection=args.collection, policy_id=args.policy_id,
+                                        history_id=args.history_id, as_of=args.as_of, principal_id=args.principal_id,
+                                        object_id=args.object_id, operation_id=args.operation_id,
+                                        actor_id=args.actor_id, grant_id=args.grant_id)
     if command == "record-history":
         from .ontology_routes import record_ontology_history
         return record_ontology_history(args.database, collection=args.collection, policy_id=args.policy_id,
                                        events=_read_json(args.events, list, limit=1024 * 1024))
     if command == "guarded-route":
         from .ontology_routes import evaluate_ontology_route
+        approval = {"principal_id": args.principal_id, "object_id": args.object_id, "operation_id": args.operation_id}
+        signer = {"actor_id": args.actor_id, "grant_id": args.grant_id}
         return evaluate_ontology_route(args.database, collection=args.collection, policy_id=args.policy_id,
                                        source_id=args.source_id, target_id=args.target_id, max_hops=args.max_hops,
                                        facts=_read_json(args.facts, dict), history_id=args.history_id,
-                                       as_of=args.as_of)
+                                       as_of=args.as_of,
+                                       approval_scope=approval if any(v is not None for v in approval.values()) else None,
+                                       signer=signer if any(v is not None for v in signer.values()) else None)
     if command in _GRAPH_COMMANDS:
         from .ontology_graphs import (
             find_ontology_route, inspect_ontology_graph, list_ontology_graphs, ontology_graph_neighbors,
@@ -225,7 +244,9 @@ def handle(args):
         scope["graph_id"] = args.graph_id
         if command == "bind-graph":
             from .ontology_routes import bind_ontology_graph
-            return bind_ontology_graph(args.database, **scope, bindings=_read_json(args.bindings, list, limit=1024 * 1024))
+            authority = _read_json(args.authority, dict) if args.authority is not None else None
+            return bind_ontology_graph(args.database, **scope, authority=authority,
+                                       bindings=_read_json(args.bindings, list, limit=1024 * 1024))
         if command == "inspect-graph":
             return inspect_ontology_graph(args.database, **scope)
         if command == "neighbors":

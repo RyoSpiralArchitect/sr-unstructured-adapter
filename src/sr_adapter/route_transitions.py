@@ -46,20 +46,30 @@ def edge_state(link, evaluation, action_kind=None):
 
 def _visit(edge, binding, rules, initial, overrides):
     """Re-evaluate only the condition. Never lift a source or claim review hold."""
+    # An approval can have the same value but a different signer after a write.
+    # All other scope and authority failures persist throughout the walk.
+    check = edge.get("authority_check")
+    if "_post_checks" in binding and binding["_approved"] in overrides:
+        check = binding["_post_checks"][overrides[binding["_approved"]]]
+        edge = {**edge, "authority_check": check}
     prior = edge.get("evaluation", {})
     if not prior.get("evaluation_performed"):
         return edge
     link = rules[edge["rule_index"]]
     values = {k: overrides.get(name, initial.get(name)) for k, name in binding["facts"].items()}
-    if values == prior["facts"]:
+    if values == prior["facts"] and check is None:
         return edge
-    evaluation = {**prior, **evaluate_logic(link["grounded_rule"]["condition_logic"], values)}
-    if prior.get("applicability") in (None, "applies", "does_not_apply", "undetermined"):
-        evaluation["applicability"] = {True: "applies", False: "does_not_apply",
-                                       None: "undetermined"}[evaluation["condition_result"]]
-    state, reason = edge_state(link, evaluation, edge.get("action_kind"))
+    evaluation = prior
+    if values != prior["facts"]:
+        evaluation = {**prior, **evaluate_logic(link["grounded_rule"]["condition_logic"], values)}
+        if prior.get("applicability") in (None, "applies", "does_not_apply", "undetermined"):
+            evaluation["applicability"] = {True: "applies", False: "does_not_apply",
+                                           None: "undetermined"}[evaluation["condition_result"]]
+    if check is not None and not check["allowed"]:
+        state, reason = "blocked", check["reason"]
+    else:
+        state, reason = edge_state(link, evaluation, edge.get("action_kind"))
     return {**edge, "evaluation": evaluation, "state": state, "reason": reason}
-
 
 def _advance(overrides, stopped, state, effects):
     # A failed or opaque guard freezes this diagnostic branch. Even a later
@@ -137,6 +147,8 @@ def _describe(graph, scope, edges, status, bindings, rules, initial):
         trace.append({"edge_id": edge["id"], "state": visit["state"], "reason": visit["reason"],
                       "before": before, "after": initial | overrides, "effects": effects,
                       "hypothetical": not confirmed, "applied": confirmed and bool(effects)})
+        if "authority_check" in visit:
+            trace[-1]["authority_check"] = visit["authority_check"]
         if "action_kind" in visit:
             trace[-1]["action_kind"] = visit["action_kind"]
             trace[-1]["action_fact"] = visit["action_fact"]
@@ -148,7 +160,7 @@ def _describe(graph, scope, edges, status, bindings, rules, initial):
             "witness": None if confirmed else walk, "trace": trace}
 
 
-def transition_route(graph, *, source_id, target_id, max_hops, policy, facts):
+def transition_route(graph, *, source_id, target_id, max_hops, policy, facts, post_checks=None):
     """Find an open route, or diagnose the best alternative under explicit post-guard writes."""
     scope = {"source_id": source_id, "target_id": target_id, "max_hops": max_hops}
     empty = {**scope, "route": None, "witness": None, "trace": [], "edge_state_scope": "initial"}
@@ -159,6 +171,8 @@ def transition_route(graph, *, source_id, target_id, max_hops, policy, facts):
     for key, action in policy.get("source_actions", {}).items():
         bindings[key] = {**bindings[key], **action}
     initial = {name: facts.get(name) for name in policy["fact_names"]}
+    for key, checks in (post_checks or {}).items():
+        bindings[key] = {**bindings[key], "_post_checks": checks, "_approved": policy["validity"]["action_fact"]}
     remaining_states, remaining_arcs = MAX_STATES, MAX_ARCS
     for optimistic in (False, True):
         expanded = _expand(graph, scope, bindings, policy["rules"], initial, optimistic=optimistic,

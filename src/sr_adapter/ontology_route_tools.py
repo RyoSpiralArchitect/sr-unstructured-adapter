@@ -2,7 +2,8 @@
 
 from copy import deepcopy
 
-from .approval_history import instant
+from .approval_authority import consumer_specs, guard_predecessors, scope_key, validate_signer
+from .approval_time import instant
 from .local_ontology import _name, _snapshot
 from .ontology_routes import evaluate_ontology_route
 from .tables import canonical_json
@@ -31,15 +32,21 @@ def validate_route_scenarios(scenarios, *, collections, include_graphs):
     if not include_graphs or type(scenarios) is not dict or not 1 <= len(scenarios) <= 12:
         raise ValueError("Enable graph navigation and supply 1..12 named scenarios")
     required = {"collection", "policy_id", "source_id", "target_id", "facts"}
+    timed = required | {"history_id", "as_of"}
+    scoped = timed | {"approval_scope"}
     for name, spec in scenarios.items():
         _name(name)
-        if (type(spec) is not dict or set(spec) - {"max_hops"} not in (required, required | {"history_id", "as_of"})
+        if (type(spec) is not dict or set(spec) - {"max_hops"} not in (required, timed, scoped, scoped | {"signer"})
                 or spec["collection"] not in collections):
             raise ValueError("Specify a route in an allowed collection")
         _snapshot(spec["policy_id"])
         if "history_id" in spec:
             _snapshot(spec["history_id"])
             instant(spec["as_of"])
+        if "approval_scope" in spec:
+            scope_key(spec["approval_scope"])
+        if "signer" in spec:
+            validate_signer(spec["signer"])
         _name(spec["source_id"])
         _name(spec["target_id"])
         hops = spec.get("max_hops", 8)
@@ -62,6 +69,84 @@ def route_definition(collection, scenarios):
             ["collection", "scenario"])
 
 
+def _support_indices(paths, edges):
+    """Guide the question loop to this route's dependencies within its inspection budget."""
+    indices = {}
+
+    def authority(check):
+        for key in check.get("chain", ()):
+            grant = paths["authority"]["grants"][key]
+            indices[grant["source"]["arrow_inspect_index"]] = None
+            if "withdrawal" in grant:
+                indices[grant["withdrawal"]["source"]["arrow_inspect_index"]] = None
+
+    def arrow(row):
+        for key in ("arrow_inspect_index", "rule_inspect_index", "requirement_rule_inspect_index"):
+            if key in row:
+                indices[row[key]] = None
+
+    def decision(event):
+        for item in (event, *event.get("guard_support", ())):
+            arrow(edges[item["edge_index"]])
+            authority(item["authority_at_event"])
+
+    for step in paths.get("trace", ()):
+        arrow(edges[step["edge_index"]])
+        check = step.get("authority_check", {})
+        authority(check)
+        for term in check.get("terms", ()):
+            item = paths["related_approvals"][term["approval_index"]]
+            if "decision" in item:
+                decision(item["decision"])
+    history = paths["approval_history"]
+    if "decision_index" in history:
+        decision(history["events"][history["decision_index"]])
+        for prior in guard_predecessors(history["events"], history["decision_index"]):
+            decision(prior)
+    indices[paths["validity"]["rule_inspect_index"]] = None
+    return list(indices)
+
+
+def _scoped_navigation(result, paths, positions, references):
+    """Add only the referenced authority paths, with distinct handles for withdrawals."""
+    config = result["authority"]
+    graph = config["graph"]
+    authority = result["authority_graph"]
+
+    def pointer(source):
+        index = len(references)
+        references.append({k: graph[k] for k in ("collection", "name", "snapshot_id")} |
+                          {"kind": "claim", "id": source["claim_id"]})
+        return {"line": source["line"], "arrow_inspect_index": index}
+
+    def decision(event):
+        item = dict(event)
+        item["edge_index"] = positions[item.pop("edge_id")]
+        item["rule_inspect_index"] = item.pop("rule_index")
+        if "guard_support" in item:
+            item["guard_support"] = [decision(e) for e in item["guard_support"]]
+        return item
+
+    grants = {}
+    for key, grant in authority["grants"].items():
+        grants[key] = {**grant, "source": pointer(grant["source"])}
+        if "withdrawal" in grant:
+            item = grant["withdrawal"]
+            grants[key]["withdrawal"] = {"at": item["at"], "source": pointer(item["source"])}
+    paths["authority"] = {"issuer_id": config["issuer_id"], "dependency": config["dependency"], "grants": grants}
+    audit = paths["approval_history"]
+    for step, event in zip(audit["events"], result["approval_history"]["events"], strict=True):
+        step.update(signer=event["signer"], authority_at_event=event["authority_at_event"],
+                    guard_at_event=event["guard_at_event"])
+    related = []
+    for row in result["related_approvals"]:
+        if "decision" in row:
+            row = {**row, "decision": decision(row["decision"])}
+        related.append(row)
+    paths["related_approvals"] = related
+    return graph["snapshot_id"] != authority["active_snapshot_id"]
+
+
 def route_navigation(database, scenario, spec, *, connect):
     """Keep the selected parallel arrows identifiable and leave quotations behind inspection."""
     result = evaluate_ontology_route(database, **spec, _connect=connect)
@@ -70,6 +155,7 @@ def route_navigation(database, scenario, spec, *, connect):
     references = [rule["reference"] for rule in result["rules"]]
     aliases = {b["edge_id"]: b["facts"] for b in result["bindings"] if "facts" in b}
     effects = {b["edge_id"]: b["effects"] for b in result["bindings"] if "effects" in b}
+    consumers = consumer_specs(result)
     edges = []
     positions = {}
     for edge in result["edges"]:
@@ -90,6 +176,14 @@ def route_navigation(database, scenario, spec, *, connect):
             row["effects"] = effects[edge["id"]]
         if edge["id"] in result.get("source_actions", {}):
             row.update(result["source_actions"][edge["id"]])
+        if "authority_check" in edge:
+            row["authority_check"] = edge["authority_check"]
+        if edge["id"] in consumers:
+            row["authorization"] = consumers[edge["id"]]
+            requirement = result.get("source_requirements", {}).get(edge["id"])
+            row["authorization_origin"] = "source_rule" if requirement else "host"
+            if requirement:
+                row["requirement_rule_inspect_index"] = requirement["rule_index"]
         edges.append(row)
     historical = (scope["snapshot_id"] != result["active_snapshot_id"] or any(
         rule["reference"]["snapshot_id"] != rule["active_snapshot_id"] for rule in result["rules"]
@@ -126,6 +220,17 @@ def route_navigation(database, scenario, spec, *, connect):
              "edge_index": positions[e["edge_id"]], "rule_inspect_index": e["rule_index"]}
             for e in audit["events"]
         ]}
+    if "authority" in result:
+        mode = "scoped_approval"
+        historical = _scoped_navigation(result, paths, positions, references) or historical
+        paths["support_inspect_indices"] = _support_indices(paths, edges)
+        result["guidance"] += (
+            " Prioritize inspect[i] for i in support_inspect_indices, deduplicating arguments across scenarios. "
+            "Arrow claims support grants and withdrawals. The host supplies events and scopes. "
+            "Use authorization_origin to distinguish host requirements from a cited source_rule. "
+            "Read guard_at_event for past decisions. Only derived names came from prior approval state. "
+            "Other event inputs are simulated, even when the article requiring them is cited."
+        )
     return {
         **{key: result[key] for key in ("status", "collection", "policy_id", "source_id", "target_id",
                                          "max_hops", "facts", "route_state", "review_required")},
