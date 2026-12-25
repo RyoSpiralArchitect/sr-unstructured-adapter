@@ -191,6 +191,23 @@ incomplete formula leaves the text-backed claim available for inspection and
 records its issue in `review.json`. The assessment uses the stored formula
 and only the supplied facts. [Evaluate a pinned claim](local-ontology.md#find-the-exception-attached-to-a-provision-or-table-row)
 
+Proposal v13 also verifies explicit grouping and negation against the cited
+PDF text. For mixed AND and OR, the source must specify the grouping. If
+parentheses, operators or fact spans fail verification, the claim stays
+available for inspection and applicability stays unavailable. An explicit
+`条件「…」を満たす場合に限り` clause can retain its full original wording as
+evidence when the proposed quote names only the enclosed expression.
+The v13 protocol is opt-in via `--proposal-version 13`.
+
+Select `--proposal-version 14` for explicit binary exclusive choice. The
+source can use `条件「（甲または乙）のいずれか一方だけが成立する」を満たす場合に限り`,
+`甲 XOR 乙`, or `甲⊕乙`. Both operands must have original source anchors.
+An unknown operand leaves exclusive choice unknown. Explicit grouping,
+approval phrases, exclusions, and the bounds of the applicable clause still
+need to agree with the proposed guard. A withheld guard remains readable with
+its reason and the original evidence available to the decision. This protocol
+covers recognized source constructions.
+
 Inspect `request.json` and the archived input. To execute, use a **new** directory
 and the existing `OPENAI_API_KEY` environment variable:
 

@@ -29,7 +29,12 @@ def add_parser(commands):
             command.add_argument("--csv-columns", type=int, nargs="+", metavar="COLUMN",
                                  help="Select strictly increasing original one-based CSV or TSV column numbers")
             command.add_argument("--proposal-version", type=int, choices=RAW_PROPOSAL_VERSIONS, default=UNIVERSAL_VERSION,
-                                 help="Generation protocol (default v5, OCR requires v4+). V6 adds cited instance_of and binary xor/iff. V7 adds ordered evidence paths. V8 binds qualifications to path steps. V9 quotes rule targets and qualifications within a provision or row. V10 binds explicit PDF list items to their lead. V11 preserves scopes through nested lists. V12 adds quoted Boolean conditions.")
+                                 help="Generation protocol (default v5, OCR requires v4+). "
+                                      "V6 adds cited instance_of and binary xor/iff. V7 adds ordered evidence paths. "
+                                      "V8 binds qualifications to path steps. V9 quotes rule targets and qualifications within a provision or row. "
+                                      "V10 binds explicit PDF list items to their lead. V11 preserves scopes through nested lists. "
+                                      "V12 adds quoted Boolean conditions. V13 verifies grouping and negation against the source. "
+                                      "V14 adds explicit exclusive choice and source-scoped review findings.")
             command.add_argument("--ocr", choices=("auto", "always"), help="Read PDF/image pages locally, retaining pixels for the model")
             command.add_argument("--ocr-engine", choices=("auto", "vision", "tesseract"), default="auto")
             command.add_argument("--ocr-languages", nargs="+", help="Engine-specific language identifiers")

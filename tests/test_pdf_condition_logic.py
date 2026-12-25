@@ -10,7 +10,7 @@ from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen.canvas import Canvas
 
 from sr_adapter.cli import main
-from sr_adapter.condition_logic import LOGIC_VERSION
+from sr_adapter.condition_logic import LOGIC_VERSION, SCOPED_LOGIC_VERSION
 from sr_adapter.local_ontology import evaluate_ontology_claim
 from sr_adapter.ontology_ingest import ingest_ontology_source
 from test_grounded_rules import lookup, quote, rule, units
@@ -254,3 +254,73 @@ def test_pdf_logic_checks_cues_on_the_selected_path_and_in_standalone_rules(tmp_
         "An explicit item or provision exclusion is missing from the formula",
         "An explicit connective in the item is missing from the formula",
     ]
+
+
+def test_scoped_logic_withholds_wrong_groups_split_conditions_and_negated_limits(tmp_path):
+    source, db = tmp_path / "scope.pdf", tmp_path / "scope.sqlite"
+    pdf = Canvas(str(source))
+    pdfmetrics.registerFont(UnicodeCIDFont("HeiseiMin-W3"))
+    lines = pdf.beginText(40, 760)
+    lines.setFont("HeiseiMin-W3", 12)
+    for line in (
+        "第１条 条件「（甲または乙）かつ丙」を満たす場合に限り、撮影を許可する。",
+        "第２条 条件「甲または乙かつ丙」を満たす場合に限り、撮影を許可する。",
+        "第３条 条件「甲または乙」を満たす場合に限りません。撮影を許可する。",
+        "第４条 甲または乙の場合に限り、撮影を許可する。",
+        "第５条 甲かつ乙並びに丙で撮影を許可する。",
+        "第６条 条件「甲または乙」を満たす場合に限るものではありません。撮影を許可する。",
+        "第７条 甲∨乙∧丙に限り、撮影を許可する。",
+        "第８条 条件「（甲∨乙）∧丙」を満たす場合に限り、撮影を許可する。",
+    ):
+        lines.textLine(line)
+    pdf.drawText(lines)
+    pdf.save()
+
+    def propose(_):
+        grouped = guard(0, "甲", "乙", "丙", operator="or")
+        grouped["formulas"] = [
+            {"id": "inner", "operator": "or", "operands": ["f1", "f2"]},
+            {"id": "g", "operator": "and", "operands": ["inner", "f3"]},
+        ]
+        grouped["facts"][0]["label"] = "甲ではない"
+        reversed_group = {**grouped, "formulas": [
+            {"id": "inner", "operator": "and", "operands": ["f2", "f3"]},
+            {"id": "g", "operator": "or", "operands": ["f1", "inner"]},
+        ]}
+
+        def proposal(block, expression, *guards):
+            expressions = (expression,) if isinstance(expression, str) else expression
+            return dict(rule(quote(block, "撮影を許可する"), *(stated("condition", block, part) for part in expressions)),
+                        logic=list(guards))
+
+        return [
+            proposal("b1", "（甲または乙）かつ丙", grouped),
+            proposal("b1", "（甲または乙）かつ丙", reversed_group),
+            proposal("b1", ("（甲または乙）", "丙"), guard(0, "甲", "乙", operator="or"), guard(1, "丙")),
+            proposal("b2", "甲または乙かつ丙", reversed_group),
+            proposal("b3", "甲または乙", guard(0, "甲", "乙", operator="or")),
+            proposal("b4", "甲または乙", guard(0, "甲", "乙", operator="or")),
+            proposal("b5", "甲かつ乙並びに丙", guard(0, "甲", "乙", operator="and")),
+            proposal("b6", "甲または乙", guard(0, "甲", "乙", operator="or")),
+            proposal("b7", "甲∨乙∧丙に限り", guard(0, "甲∨乙∧丙")),
+            proposal("b8", "（甲∨乙）∧丙", grouped),
+        ]
+
+    receipt = ingest_ontology_source(source, db, proposal_version=SCOPED_LOGIC_VERSION,
+                                     execute=True, complete=lambda wire: units(wire, propose), adapter_id="fixture")
+    assert receipt["status"] == "complete" and receipt["claim_count"] == 10
+    results = {hit["reference"]["id"]: hit for hit in lookup(db, receipt, "")}
+    eligible = {"s2-rule-1": "条件「（甲または乙）かつ丙」を満たす場合に限り", "s2-rule-6": "甲または乙の場合に限り",
+                "s2-rule-10": "条件「（甲∨乙）∧丙」を満たす場合に限り"}
+    for id, hit in results.items():
+        rule_value = hit["value"]["grounded_rule"]
+        ref = {key: value for key, value in hit["reference"].items() if key != "kind"}
+        logic = rule_value.get("condition_logic")
+        if id not in eligible:
+            assert logic is None and evaluate_ontology_claim(db, **ref, facts={})["applicability"] == "unavailable"
+            continue
+        outer = next(node for node in logic["nodes"] if node["id"] == logic["requires"])
+        assert outer["quote"]["exact"] == rule_value["qualifiers"][0]["exact"] == eligible[id]
+        facts = {node["id"]: True for node in logic["nodes"] if node["operator"] == "fact"}
+        assert all(node["label"] == node["quote"]["exact"] for node in logic["nodes"] if node["operator"] == "fact")
+        assert evaluate_ontology_claim(db, **ref, facts=facts)["applicability"] == "applies"

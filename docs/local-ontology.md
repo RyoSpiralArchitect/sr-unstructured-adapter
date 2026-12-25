@@ -294,8 +294,10 @@ statements at each level. Search can find the claim by its inherited limit
 or its leaf-specific exception. [Nested-list comparison](validation/nested-pdf-lists-2026-12-04.md)
 
 With `--proposal-version 12`, numbered PDF claims can carry an evaluable
-formula under `grounded_rule.condition_logic`. Inspect the claim for each fact's
-ID, label and original quote. Submit a JSON object from those IDs to `true`,
+formula under `grounded_rule.condition_logic`. Opt in to `--proposal-version 13`
+for source-verified parentheses and negation. A condition with ambiguous scope
+returns `unavailable`. Inspect the claim for each fact's ID, label and original
+quote. Submit a JSON object from those IDs to `true`,
 `false` or `null`. An omitted ID is unknown. Use the same pinned claim and
 snapshot that supplied the IDs.
 
@@ -310,6 +312,13 @@ preserves its standing. For example, a draft can have `condition_result: true`
 and `applicability: hypothetical`. An exclusion makes this rule inapplicable.
 The caller supplies the facts and interprets the assessment with the source.
 [Same-PDF truth-table evaluation](validation/pdf-boolean-conditions-2026-12-04.md)
+
+Select `--proposal-version 14` to evaluate a source-stated binary exclusive
+choice. Either operand being unknown makes the XOR result unknown. If a
+v14 guard is withheld, or if the model supplied no formula for the claim,
+`grounded_rule.condition_review` provides `status`, `code`, `reason`, and
+`evidence` with original `source_span` values. Evaluation returns the same
+review alongside `unavailable` when the claim has no evaluable formula.
 
 ### Read several search hits together
 
