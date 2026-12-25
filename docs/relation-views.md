@@ -1,12 +1,12 @@
-# Search cards and assertion graphs
+# Search cards, assertion graphs and authored diagrams
 
-共通データ層から、検索用カードとグラフ表現を生成します。検索結果から同じIDの関係を
-たどり、元の根拠へ戻れます。文書・画像それぞれの解釈は共通側に残し、検索サービスや
-グラフDBへの接続処理は、この表現を受け取って保存する役割になります。
+共通データ層から、検索用カード、主張と根拠のグラフ、原文の図に書かれたノードと矢印を
+生成します。検索結果から同じIDの関係をたどり、元の根拠へ戻れます。文書・画像それぞれの
+解釈は共通側に残し、検索サービスやグラフDBへの接続処理は、この表現を受け取って保存します。
 
-## One dataset, two representations
+## One dataset, three representations
 
-`project_relation_view(dataset, view="search" | "graph")` consumes the immutable
+`project_relation_view(dataset, view="search" | "graph" | "diagram")` consumes the immutable
 `RelationDataset` introduced in [the portable dataset contract](relation-datasets.md).
 It accepts `narrative_relations/1` and `visual_relations/1`, validates their exact
 schemas and joins, and returns another typed scalar dataset. It does not parse
@@ -17,16 +17,17 @@ loader; validating an in-memory dataset alone does not certify its origin.
 | View | Profile | Tables / convenience file |
 | --- | --- | --- |
 | Search | `relation_search/1` | `cards`; UTF-8 `cards.jsonl` with the same rows |
-| Graph | `relation_graph/1` | `nodes`, `edges`, `properties` |
+| Assertion graph | `relation_graph/1` | `nodes`, `edges`, `properties` |
+| Authored diagram | `authored_graph/1` | `diagrams`, `diagram_nodes`, `diagram_edges`, `diagram_issues` |
 
-Both preserve `package_id`, `source_snapshot_id`, and `source_profile`. A search
+All three preserve `package_id`, `source_snapshot_id`, and `source_profile`. A search
 card's `graph_node_id` identifies the corresponding assertion node in the graph
 of the **same source snapshot**. Source table keys, not display labels, define
 node identity. Equal labels across occurrences, documents, or assertions are
 never automatically merged. IDs are deterministic within a snapshot; a changed
 source selection or review changes its snapshot and the view IDs.
 
-The [receiver contract](relation-receiver.md) now accepts both views as one
+The [receiver contract](relation-receiver.md) accepts the search and assertion graph views as one
 delivery, verifies their common source, and atomically activates a local collection.
 Its search/trace APIs return the selected snapshot so evidence survives later updates.
 
@@ -87,6 +88,49 @@ connect to the exact source, occurrence or assertion they reference; neither
 negative findings nor unreviewed readings are discarded. All edges remain within
 their source package.
 
+## Authored flowcharts
+
+`diagram` reads the saved evidence lines from Markdown or TXT sources. Each
+closed, top-level Mermaid fence starting with `flowchart` or `graph` and a
+supported direction (`TD`, `TB`, `BT`, `LR`, `RL`) creates one diagram. A
+source with no recognized diagrams, including a visual dataset, yields four
+typed empty tables. This view uses no model or renderer.
+
+```mermaid
+flowchart LR
+  A[申請] --> B[審査]
+  B -->|承認| C[許可]
+  B -->|差戻し| A
+  D[審査]
+```
+
+This example retains four nodes and three directed edges. `D` has the same
+label as `B` and remains isolated. A walk from `A` to `C` uses two arrows.
+No direct `A` to `C` edge is added. An edge label records text on an arrow.
+Determining whether a condition holds requires separate evidence.
+
+- `diagrams` identifies each chart by the header's evidence node ID
+  (`graph_id`). Its `direction` describes layout. Written arrows determine
+  travel direction.
+- `diagram_nodes` keys each local `node_id` by package and diagram.
+  `label_status` distinguishes `explicit`, `id` and `ambiguous`. The anchor
+  identifies the label declaration when unambiguous, otherwise the first mention.
+- `diagram_edges` stores one `edge_id` per written arrow, including parallel
+  edges and each hop in a chain. Join `source_id` and `target_id` to the nodes
+  using the same snapshot, package and diagram.
+- `diagram_issues` records unsupported statements and label conflicts.
+  An unsafe multiline construct or an expanded diagram exceeding its 1 MiB
+  parsing budget leaves a header and an issue with the topology withheld.
+  Check issues before interpreting missing nodes or routes.
+
+Order by the zero-based `position` within a package for diagrams or within a
+diagram for each other table. Node positions follow first mention. `line` is
+the one-based physical line. To read the original text, write the base dataset
+and diagram view into the same database, then join on `(package_id, unit_id)`
+to the base snapshot's `evidence` table. `anchor_node_id` also points to
+that evidence row in the assertion graph. The local ontology commands support
+[diagram inspection and traversal](local-ontology.md#authored-diagrams-in-sqlite).
+
 ## Export and inspect locally
 
 Start with a verified base dataset from `knowledge dataset`:
@@ -94,6 +138,9 @@ Start with a verified base dataset from `knowledge dataset`:
 ```sh
 sr-adapt knowledge dataset-view ./dataset --view search --out ./search-view
 sr-adapt knowledge dataset-view ./dataset --view graph --out ./graph-view
+sr-adapt knowledge dataset-view ./dataset --view diagram --out ./diagram-view
+sr-adapt knowledge dataset-sqlite ./dataset --database ./relations.db
+sr-adapt knowledge dataset-sqlite ./diagram-view --database ./relations.db
 sr-adapt knowledge dataset-sqlite ./search-view --database ./relations.db
 sr-adapt knowledge dataset-sqlite ./graph-view --database ./relations.db
 ```
@@ -103,7 +150,7 @@ and the original base dataset under `input/`. Search additionally includes
 `cards.jsonl`. `verify_relation_dataset()` regenerates the base dataset from the
 enclosed original sources, then regenerates the view from that exact dataset.
 Rehashing an edited status, edge, property or card does not bypass replay. An
-unknown version or a view built from another view is rejected; derive both views
+unknown version or a view built from another view is rejected; derive each view
 from the original dataset to retain shared identities.
 
 The source and graph values are ordinary scalar Parquet/SQLite tables. A connector

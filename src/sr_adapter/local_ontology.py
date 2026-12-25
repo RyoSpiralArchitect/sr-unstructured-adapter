@@ -246,6 +246,8 @@ def import_ontology(bundle, database, *, collection="default", name=None, expect
         if saved_files != files:
             raise ValueError("Stored ontology archive bytes differ")
         compiled, _ = _read_semantics(connection, snapshot)
+        from .ontology_graphs import _store_graphs
+        graph_receipt = _store_graphs(connection, compiled)
         index_schema = _search_index_schema(connection)
         if index_schema is None:
             connection.execute(_SEARCH_INDEX_SQL)
@@ -259,7 +261,8 @@ def import_ontology(bundle, database, *, collection="default", name=None, expect
         result = {"status": "committed", "collection": collection, "name": name, "snapshot_id": snapshot,
             "source_snapshot_id": source.snapshot_id, "profile": semantic.profile, "archive_id": archive,
             "previous_snapshot_id": active, "outcome": "already_active" if active == snapshot else "activated",
-            "inserted_rows": sum(r["inserted_rows"] for r in receipts), "archive_inserted": old_archive is None,
+            "inserted_rows": sum(r["inserted_rows"] for r in receipts) + graph_receipt.get("graph_inserted_rows", 0),
+            **graph_receipt, "archive_inserted": old_archive is None,
             "readback_verified": True, "semantic_validation": "not_performed"}
         if _on_commit is not None:
             # Internal ingestion hook: its final receipt and activation share one transaction.

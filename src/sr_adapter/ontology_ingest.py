@@ -148,8 +148,8 @@ def ontology_ingestion_status(database, run_id):
     return receipt
 
 
-def _source_bundle(data, source_name, root, *, visual_response=None, model=None, csv_encoding=None, csv_columns=None,
-                   _legacy_xlsx=False):
+def _source_dataset(data, source_name, root, *, visual_response=None, model=None, csv_encoding=None, csv_columns=None,
+                    _legacy_xlsx=False):
     """Source text parsing is local; no invented preliminary relation assertions."""
     if visual_response is None:
         vocabulary = NarrativeOntology.model_validate({"namespace": "urn:sr:source-reader:", "classes": {"Source": "Source"},
@@ -172,7 +172,11 @@ def _source_bundle(data, source_name, root, *, visual_response=None, model=None,
             "package_id": projected["package_id"], "files": _hashes(files)})
         profile = "visual"
     export_relation_dataset([root / "source"], root / "dataset", profile=profile)
-    return _load_dataset(root / "dataset", allow_view=False)[1]
+    return _load_dataset(root / "dataset", allow_view=False)
+
+
+def _source_bundle(data, source_name, root, **options):
+    return _source_dataset(data, source_name, root, **options)[1]
 
 
 def _request_key(source_name, source_hash, provider, model, first_request, plan, *, proposal_version=None, csv_encoding=None, csv_columns=None):
@@ -221,7 +225,11 @@ def _reserve_ingestion(connection, receipt, fingerprint, expected_snapshot, sour
                     continue
                 if previous["status"] == "complete" and previous.get("snapshot_id") == active:
                     from .local_ontology import _read_semantics
-                    _read_semantics(connection, active)
+                    compiled, _ = _read_semantics(connection, active)
+                    if "graph_snapshot_id" in previous:
+                        from .ontology_graphs import _load_graphs
+                        if _load_graphs(connection, compiled)[0] != previous["graph_snapshot_id"]:
+                            raise ValueError("Diagram projection differs from its ingestion receipt")
                     reused = {**previous, "outcome": "already_active", "submitted_requests_this_call": 0}
                     if receipt["source_reading"] == "local_ocr":
                         reused.update(ocr_pages_this_call=0, rendered_pages_this_call=0)
@@ -272,6 +280,8 @@ def _finish_proposal(database, ledger, root, receipt, inputs, response, version,
         completed.update(receipt, status="complete", stage="complete", snapshot_id=imported["snapshot_id"],
             claim_count=manifest["claim_count"], archive_id=imported["archive_id"], outcome=imported["outcome"],
             readback_verified=True, review_status="unreviewed")
+        if "graph_snapshot_id" in imported:
+            completed.update(graph_snapshot_id=imported["graph_snapshot_id"], graphs=imported["graphs"])
         updated = connection.execute("UPDATE sro_ingestions SET receipt=? WHERE run_id=?",
             (canonical_json(completed).decode(), receipt["run_id"]))
         if updated.rowcount != 1:

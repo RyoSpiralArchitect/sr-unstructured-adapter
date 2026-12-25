@@ -1,7 +1,7 @@
 """Versioned search and graph projections of a destination-independent dataset.
 
-Both views use the same source keys and graph-node IDs. Graph edges describe
-assertion roles and evidence, never unconditional subject-to-object facts.
+Search cards, assertion graphs and authored diagrams share source keys and
+evidence node IDs. Only the diagram view follows arrows in the source text.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from .relation_dataset import Column, RelationDataset, RelationTable
 from .relation_profiles import NARRATIVE_TABLES, VISUAL_TABLES
 from .tables import canonical_json
 
-VIEW_PROFILES = {"search": "relation_search/1", "graph": "relation_graph/1"}
+VIEW_PROFILES = {"search": "relation_search/1", "graph": "relation_graph/1", "diagram": "authored_graph/1"}
 COMMON = "package_id source_snapshot_id source_profile"
 MAX_VIEW_BYTES = 64 * 1024 * 1024
 
@@ -261,7 +261,12 @@ def project_relation_view(dataset: RelationDataset, *, view: str) -> RelationDat
     Use verify_relation_dataset/load_relation_dataset for source replay first.
     """
     if view not in VIEW_PROFILES:
-        raise ValueError("Select the search or graph view")
+        raise ValueError("Select the search, graph or diagram view")
     source = _Source(dataset)
+    if view == "diagram":
+        from .diagram_view import project_diagrams
+        from .markdown_forms import mermaid_diagrams
+
+        return project_diagrams(source, mermaid_diagrams(source))
     tables = _search(source) if view == "search" else _graph(source)
     return RelationDataset(VIEW_PROFILES[view], dataset.package_ids, tables)
