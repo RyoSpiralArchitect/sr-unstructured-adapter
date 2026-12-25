@@ -102,10 +102,11 @@ def _dependencies(roots, grants, histories, selected, signer, proposals):
         arrow, path = paths[key]
         anchor = instant(grants[path[-1][1]]["starts_at"]) if path else None
         for leaf, event in signers[key]:
-            if anchor is not None and event is not None:
-                item = proposals[event] if isinstance(event, str) else event
-                if instant(item["at"]) >= anchor:
-                    continue
+            # Only prior *recorded* decisions can have qualified this grant.
+            # Keep the upstream scopes of a proposed signer even if its timing
+            # is wrong. That disqualifies a trial, not independent alternatives.
+            if anchor is not None and isinstance(event, dict) and instant(event["at"]) >= anchor:
+                continue
             for grant_id in reversed(grants[leaf]["chain"]):
                 for term in grants[grant_id].get("approval_requirement", {}).get("terms", ()):
                     other = scope_key(term["scope"])

@@ -228,6 +228,23 @@ def test_reject_noncanonical_options(options):
         validate_proof({"restoration": options})
 
 
+def test_forward_does_not_discard_unrelated_history_at_the_event_limit(book):
+    db, spec = book
+    y = _event(spec, dict(LOAN, object_id="Y"), {"actor_id": "A", "grant_id": "ay"})
+    history = [dict(y, at=f"2026-01-02T00:00:00.{i:06d}Z") for i in range(256)]
+    full = _scenario(db, spec, history)
+    almost = _scenario(db, spec, history[:-1])
+    proposal = _next([_event(spec, signer=OWNER, at=AT)])
+    original = sha256(db.read_bytes())
+    result = _proof(db, full, forward=proposal)
+    assert "ay" not in result["grants"]
+    forward = result["restoration"]["forward"]
+    assert forward["trials"][-1]["reason"] == "history_limit"
+    assert forward["status"] == "undetermined" and forward["minimum_changes"] is None
+    assert _proof(db, almost, forward=proposal)["restoration"]["forward"]["minimum_changes"] == 1
+    assert sha256(db.read_bytes()) == original
+
+
 def test_search_does_not_depend_on_monotonicity_or_guess_at_limits():
     groups = [["a", "A"], ["b"], ["c"]]
     def checked(names):
@@ -240,6 +257,9 @@ def test_search_does_not_depend_on_monotonicity_or_guess_at_limits():
     assert minimum_changes(groups, lambda _: dict(outcome="undetermined"), 12)["status"] == "undetermined"
     assert minimum_changes(groups, lambda _: dict(outcome="blocked"), 12)["status"] == "no_solution"
     assert minimum_changes([], lambda _: dict(outcome="reachable"), 1)["plans"] == [[]]
+    states = iter(["blocked", "reachable", "undetermined"])
+    tied = minimum_changes([["a", "b"]], lambda _: dict(outcome=next(states)), 3)
+    assert tied["status"] == "undetermined" and tied["minimum_changes"] is None and not tied["plans"]
 
 
 def test_restore_in_question_loop_never_issues_uninspected_evidence(workflow, tmp_path):
@@ -312,6 +332,18 @@ def test_reissued_authority_needs_the_entire_new_chain_and_prior_approvals(workf
     simultaneous = [dict(proposals[0], at="2026-01-12T00:00:00Z"), *proposals[1:]]
     late = _proof(db, case, forward=_next(simultaneous, REISSUED))["restoration"]["forward"]
     assert late["status"] == "no_solution" and late["trials"][-1]["failed_proposal"] == "proposal:1"
+    # A late *intermediate* signature still connects its upstream proposals
+    # to X. Replay must reject the unsatisfied grant, not the whole request.
+    for at in ("2026-01-14T00:00:00Z", "2026-01-14T00:00:01Z"):
+        middle = [proposals[0], dict(proposals[1], at=at), *proposals[2:]]
+        result = _proof(db, case, forward=_next(middle, REISSUED))["restoration"]["forward"]
+        assert result["status"] == "no_solution" and len(result["trials"]) == 16
+        failed = result["trials"][-1]
+        assert failed["reason"] == "grant_not_approved" and failed["failed_proposal"] == "proposal:2"
+    independent = event(18, "A", "X", "U", "ux")
+    mixed = _proof(db, case, forward=_next([*middle, independent], REISSUED))["restoration"]["forward"]
+    ((choice,),) = mixed["plans"]
+    assert mixed["minimum_changes"] == 1 and mixed["candidates"][choice]["signer"] == U
 
 
 def test_restoration_turn_rejects_empty_final_and_never_executes_commentary(workflow, tmp_path):

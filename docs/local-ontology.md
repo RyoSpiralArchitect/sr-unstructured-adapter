@@ -1127,9 +1127,11 @@ and external guard facts. A proposal must fall strictly after the observed
 cutoff and at or before the new cutoff. The original declaration must end
 by the observed cutoff. A proposal can use an independent signer or a new
 instrument already declared in the pinned ledger. Approving a new
-instrument must precede its start. Later reapproval cannot revive the
-original cancelled prerequisite. A withdrawal between the two cutoffs is
-reported separately in `forward.withdrawals`.
+instrument must precede its start. A late intermediate proposal still
+belongs to the dependency graph. Replay rejects combinations that rely on
+it while continuing to check other signers. Later reapproval cannot revive
+the original cancelled prerequisite. A withdrawal between the two cutoffs
+is reported separately in `forward.withdrawals`.
 
 Every plan keeps all recorded events. Each addition costs one. Proposals
 for the same scope at the same instant are mutually exclusive. Independent
@@ -1156,7 +1158,9 @@ history is saved by the search.
 
 Only `minimum` supplies a numeric `minimum_changes`. The default
 `max_checks` is 256 per search, including the empty set. Hosts can set
-1–1024. A question spends one tool operation per named evaluation. Each
+1–1024. The existing 256-event history limit includes other scopes.
+Exceeding it marks a trial undetermined and preserves all original events.
+A question spends one tool operation per named evaluation. Each
 original-source read costs another operation, even on a repeated reference.
 The model sees counts and up to 16 trials and 16 tied plans per search.
 The full proof preserves every evaluated trial and all certified ties.
