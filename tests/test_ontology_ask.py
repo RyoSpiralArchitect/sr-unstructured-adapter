@@ -89,6 +89,7 @@ def test_ask_and_show_use_the_same_old_source_after_update(
     def respond(request):
         wire = json.loads(request.content)
         assert wire["model"] == "gpt-6-luna" and wire["store"] is False
+        assert "put actions and answer=null in that final message" in wire["input"][0]["content"]
         assert request.headers["X-Client-Request-Id"].startswith("sr-ask-")
         prompt = json.loads(wire["input"][1]["content"])
         assert prompt["response_contract"]["target_sources"] == [

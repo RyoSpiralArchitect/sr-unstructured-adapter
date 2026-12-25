@@ -66,6 +66,11 @@ def diagram_route(graph, *, source_id, target_id, max_hops=8):
         raise ValueError("Use an integer max_hops in 1..32")
     nodes = _nodes(graph, source_id, target_id)
     edges = _shortest_walk(graph["edges"], source_id, target_id, max_hops)
+    return _walk_result(nodes, edges, source_id=source_id, target_id=target_id, max_hops=max_hops)
+
+
+def _walk_result(nodes, edges, *, source_id, target_id, max_hops):
+    """Describe a selected sequence without losing its parallel-arrow identities."""
     visits = []
     kind = "not_found_within_limit"
     if edges:
