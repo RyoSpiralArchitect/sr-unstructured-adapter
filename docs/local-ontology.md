@@ -1762,6 +1762,10 @@ input file**, even for a single selected field.
 
 The reader rejects DTDs, external entities, malformed XML, missing selectors,
 documents over 8 MiB, depth over 128 and more than 100,000 elements.
+The extracted field and locator budget is 16 MiB, including every copy
+of a repeated provision lead-in. Failed conversions retain only a parser
+warning. XML paths and attribute names keep their exact Unicode spelling
+even when block text is normalized.
 The local ontology reader also caps the selected projection at 500 units
 and 64 KiB of UTF-8 text. In Python, pass `xml_selectors=[...]` to
 `read_source` or `ingest_ontology_source`. Standard file conversion uses
