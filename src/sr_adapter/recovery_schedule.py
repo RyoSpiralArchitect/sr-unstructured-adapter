@@ -21,19 +21,26 @@ _PROFILE = "recovery_schedule/1"
 _LIMIT = 366 * 24 * 60
 
 
-def _civil(day, hm, zone):
+def _clock(hm):
     try:
         t = time.fromisoformat(hm)
         if t.tzinfo is not None or t.strftime("%H:%M") != hm:
             raise ValueError
     except (TypeError, ValueError):
         raise ValueError("Use local HH:MM boundaries") from None
+    return t
+
+
+def _civil(day, t, zone):
     local = datetime.combine(day, t)
     candidates = set()
     for fold in (0, 1):
-        value = local.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
-        if value.astimezone(zone).replace(tzinfo=None) == local:
-            candidates.add(value)
+        try:
+            value = local.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
+            if value.astimezone(zone).replace(tzinfo=None) == local:
+                candidates.add(value)
+        except OverflowError:
+            raise ValueError("Office boundary is outside the UTC range") from None
     if len(candidates) != 1:
         raise ValueError("Supply unambiguous, existing local office boundaries")
     return utc(candidates.pop())
@@ -57,7 +64,8 @@ def office_windows(first, last, *, zone, opens, closes, weekdays=None, holidays=
     if (type(days) is not list or not days or any(type(i) is not int or i not in range(7) for i in days)
             or len(set(days)) != len(days)):
         raise ValueError("Weekdays are distinct integers 0 (Monday) through 6")
-    if type(opens) is not str or type(closes) is not str or opens >= closes:
+    opens, closes = _clock(opens), _clock(closes)
+    if opens >= closes:
         raise ValueError("Use an increasing within-day office window")
     closed = set()
     if holidays is not None:
@@ -145,14 +153,41 @@ def _orders(selected, jobs):
     people = defaultdict(list)
     for key in selected:
         people[jobs[key]["actor"]].append(key)
-    queues = sorted(people.values())
+    queues = sorted(queue for queue in people.values() if len(queue) > 1)
+    constrained = any(jobs[k]["after"] for k in selected)
+
+    def extensions(remaining, ancestors):
+        if not remaining:
+            yield ()
+            return
+        for i, k in enumerate(remaining):
+            if ancestors[k].isdisjoint(remaining):
+                for tail in extensions(remaining[:i] + remaining[i+1:], ancestors):
+                    yield (k,) + tail
 
     def choices(i, edges):
         if i == len(queues):
             yield edges
+            return
+        if constrained:
+            # An earlier actor's order can constrain a later actor through
+            # other people. Extend only the projected partial order. Any
+            # linear extension on this subset preserves acyclicity.
+            dag = _precedence(selected, jobs, edges)
+            if dag is None:
+                # A cycle already present in the requested precedences is
+                # enough to reject the whole set with one diagnostic.
+                yield edges
+                return
+            order, ancestors = dag
+            for k in order:
+                for parent in tuple(ancestors[k]):
+                    ancestors[k].update(ancestors[parent])
+            orders = extensions(queues[i], ancestors)
         else:
-            for order in permutations(queues[i]):
-                yield from choices(i+1, edges + list(zip(order, order[1:])))
+            orders = permutations(queues[i])
+        for order in orders:
+            yield from choices(i+1, edges + list(zip(order, order[1:])))
 
     yield from choices(0, [])
 

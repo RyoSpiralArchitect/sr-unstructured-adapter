@@ -197,3 +197,33 @@ def test_small_independent_oracle(monkeypatch):
 
     result = check(n=100)
     assert result["differences"] == 0 and result["feasible"] and result["infeasible"]
+
+
+def test_project_precedence_before_spending_the_actor_order_budget():
+    keys = [f"a{i:02}" for i in range(10)]
+    tasks = [job(k, 5, after=keys[i+1:i+2]) for i, k in enumerate(keys)]
+    # Only one of 10! orders is possible. Do not spend the entire budget on cycles.
+    for actors in ("X", "XY", "XYZZ"):
+        case = [dict(t, actor_id=actors[i % len(actors)]) for i, t in enumerate(tasks)]
+        result = run(case, guards=[[keys[0]]], max_orders=1)
+        assert result["status"] == "minimum" and result["order_checks"] == 1
+        plan, = result["plans"]
+        assert plan["ready_at"] == at(50)
+        assert [s["id"] for s in plan["timeline"]] == keys[::-1]
+    tasks[-1]["after"] = [keys[0]]
+    result = run(tasks, guards=[[keys[0]]], max_orders=1)
+    assert result["status"] == "no_solution" and result["rejected_orders"] == {"cycle": 1}
+
+
+def test_two_actors_cross_precedence_removes_only_the_cyclic_order():
+    jobs = [job("a", 1, "X"), job("b", 1, "X", after=["c"]),
+            job("c", 1, "Y"), job("d", 1, "Y", after=["a"])]
+    result = run(jobs, max_orders=3)
+    assert result["order_checks"] == 3 and result["status"] == "minimum"
+    assert result["frontier"][0]["ready_at"] == at(2)
+    assert run(jobs, max_orders=2)["status"] == "limited"
+
+
+def test_office_hours_require_valid_boundaries_even_on_closed_days():
+    with pytest.raises(ValueError, match="HH:MM"):
+        office_windows("2026-06-07", "2026-06-07", zone="UTC", opens="08:70", closes="20:00")
