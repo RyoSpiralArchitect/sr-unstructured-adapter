@@ -61,19 +61,11 @@ def uk_bank_holidays(data):
             "valid_through": f"{max(shared):04d}-12-31", "source_sha256": sha256(data)}
 
 
-def working_day_window(start, count, *, holidays, valid_from, valid_through, source_sha256=None):
-    """Count the first eligible day on or after start, plus the following working day.
-
-    A weekend or a holiday in any supplied region closes a date. No default
-    region, implicit time zone or extension beyond supplied dates is assumed.
-    """
-    day, lower, upper = map(_date, (start, valid_from, valid_through))
+def _closed_dates(holidays, source_sha256=None):
     if source_sha256 is not None and (
             type(source_sha256) is not str or len(source_sha256) != 64
             or any(ch not in "0123456789abcdef" for ch in source_sha256)):
         raise ValueError("Invalid calendar source digest")
-    if not lower <= day <= upper or type(count) is not int or not 1 <= count <= 366:
-        raise ValueError("Choose 1..366 working days starting within the calendar")
     if type(holidays) is not dict or not 1 <= len(holidays) <= 64:
         raise ValueError("Supply the complete set of holiday regions")
     closed = {}
@@ -84,6 +76,19 @@ def working_day_window(start, count, *, holidays, valid_from, valid_through, sou
         closed[key] = {_date(d) for d in days}
         if len(days) != len(closed[key]):
             raise ValueError("Duplicate holiday within a region")
+    return closed
+
+
+def working_day_window(start, count, *, holidays, valid_from, valid_through, source_sha256=None):
+    """Count the first eligible day on or after start, plus the following working day.
+
+    A weekend or a holiday in any supplied region closes a date. No default
+    region, implicit time zone or extension beyond supplied dates is assumed.
+    """
+    day, lower, upper = map(_date, (start, valid_from, valid_through))
+    closed = _closed_dates(holidays, source_sha256)
+    if not lower <= day <= upper or type(count) is not int or not 1 <= count <= 366:
+        raise ValueError("Choose 1..366 working days starting within the calendar")
     counted, skipped = [], []
     while True:
         regions = sorted(key for key, dates in closed.items() if day in dates)

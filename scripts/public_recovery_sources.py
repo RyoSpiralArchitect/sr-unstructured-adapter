@@ -96,14 +96,24 @@ def amendment_scope(awards, release_id):
     return result
 
 
+def _unique_field(records, key, value):
+    """The pinned notice has exactly one value per ID. Never drop a row."""
+    result = {}
+    for row in records:
+        if row[key] in result:
+            raise ValueError(f"Duplicate {key} in public notice projection requires review")
+        result[row[key]] = row[value]
+    return result
+
+
 def _notice(data):
     releases = _releases(data)
     if any(r["ocid"] != OCID for r in releases):
         raise ValueError("Unrelated procurement")
     index = {r["id"]: r for r in releases}
     change, prior, later = (index[key] for key in (UPDATE, "078613-2025", "030046-2026"))
-    mapped = {a["id"]: a["relatedLots"] for a in change["awards"]}
-    if mapped != {a["id"]: a["relatedLots"] for a in prior["awards"]}:
+    mapped = _unique_field(change["awards"], "id", "relatedLots")
+    if mapped != _unique_field(prior["awards"], "id", "relatedLots"):
         raise ValueError("Changed award-to-lot mapping needs review")
     return {"ocid": OCID, "release": UPDATE, "regimes": change["tender"]["specialRegime"],
             "published": prior["date"], "amended": change["date"], "award_lots": mapped,
@@ -111,7 +121,7 @@ def _notice(data):
             "before": next(row for row in _measurements(data) if row["id"] == prior["id"]),
             "after": next(row for row in _measurements(data) if row["id"] == UPDATE),
             "observed_later": {"release": later["id"], "published": later["date"],
-                               "dates_signed": {c["awardID"]: c["dateSigned"] for c in later["contracts"]}}}
+                               "dates_signed": _unique_field(later["contracts"], "awardID", "dateSigned")}}
 
 
 def _xml(name, data):

@@ -106,3 +106,62 @@ def test_overlapping_selectors_keep_cdata_once_and_respect_parent_space():
     fields = xml_fields(data, selectors=[path + "/{urn:procurement}note[1]", path])
     assert [(value, meta["kind"]) for value, meta in fields] == [
         ("文書 < A", "xml_text"), (" ", "xml_text"), (" or B", "xml_tail")]
+
+
+@pytest.mark.parametrize("data", [
+    b'<!DOCTYPE root [<!ENTITY value "untrusted">]><root>&value;</root>',
+    b"<root>" + b"<x>" * 128 + b"</x>" * 128 + b"</root>",
+    b"<root>" + b"x" * (8 * 1024**2) + b"</root>",
+], ids=["doctype", "too-deep", "too-large"])
+def test_rejected_xml_cannot_fall_back_to_text(tmp_path, monkeypatch, data):
+    from sr_adapter import pipeline
+
+    path = tmp_path / "input.xml"
+    path.write_bytes(data)
+    monkeypatch.setattr(pipeline, "parse_txt", lambda *_: pytest.fail("reread rejected XML as text"))
+    doc = pipeline.convert(path, "default", llm_ok=False)
+    for blocks in (doc.blocks, list(pipeline.stream_convert(path, "default"))):
+        warning, = blocks
+        assert warning.text == "" and warning.confidence == 0
+        assert warning.attrs["parser_warning"] == "xml parser failed (ValueError)"
+        assert not pipeline.get_escalation_policy().evaluate(blocks, max_confidence=1.0).indices
+
+
+def test_convert_preserves_opaque_paths_and_attribute_names(tmp_path):
+    from sr_adapter import pipeline
+    from sr_adapter.normalize import _normalize_block_py
+
+    data = '<r xmlns:p="urn:a\u0308"><p:e\u0301 e\u0301="Ａ"/><p:é é="Ｂ"/></r>'.encode()
+    path = tmp_path / "names.xml"
+    path.write_bytes(data)
+    raw = parse_xml(path)
+    expected = [(b.attrs["xml_path"], b.attrs["xml_attribute"]) for b in raw]
+    for blocks in (pipeline.convert(path, "default", llm_ok=False).blocks,
+                   list(pipeline.stream_convert(path, "default")), list(map(_normalize_block_py, raw))):
+        assert [b.text for b in blocks] == ["A", "B"]
+        assert [(b.attrs["xml_path"], b.attrs["xml_attribute"]) for b in blocks] == expected
+        for b, value in zip(blocks, ("Ａ", "Ｂ")):
+            selected, = xml_fields(data, selectors=[b.attrs["xml_path"]])
+            assert selected[0] == value
+
+
+def test_xml_utf8_alias_and_provision_budget(monkeypatch):
+    from sr_adapter import legislation, xml_source
+
+    alias = b'<?xml version="1.0" encoding="UTF8"?>' + JP
+    assert xml_fields(alias, selectors=["article-2_3-1-2"]) == xml_fields(JP, selectors=["article-2_3-1-2"])
+    assert xml_fields(alias) == xml_fields(JP)
+    monkeypatch.setattr(xml_source, "MAX_PROJECTION_BYTES", 4096)
+    lead = b"<Sentence>" + b"x" * 2200
+    repeated = JP.replace(b"<Sentence>", lead, 1)
+    one = ["article-2_3-1-1"]
+    assert xml_fields(repeated, selectors=one)
+    both = [*one, "article-2_3-1-2"]
+    monkeypatch.setattr(legislation, "canonical_json", lambda _: pytest.fail("serialized oversized projection"))
+    with pytest.raises(ValueError, match="projection"):
+        legislation.extract_legislation(repeated, selectors=both)
+    with pytest.raises(ValueError, match="projection"):
+        xml_fields(repeated, selectors=both)
+    english = UK.replace(b"Does ", b"x" * 2200, 1)
+    with pytest.raises(ValueError, match="projection"):
+        xml_fields(english, selectors=["section-6-2-a", "section-6-2-b"])

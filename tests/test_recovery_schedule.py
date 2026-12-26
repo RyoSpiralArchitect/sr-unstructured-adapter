@@ -227,3 +227,41 @@ def test_two_actors_cross_precedence_removes_only_the_cyclic_order():
 def test_office_hours_require_valid_boundaries_even_on_closed_days():
     with pytest.raises(ValueError, match="HH:MM"):
         office_windows("2026-06-07", "2026-06-07", zone="UTC", opens="08:70", closes="20:00")
+
+
+def test_retiming_keeps_fixed_exclusivity_and_both_sets_of_protections(monkeypatch):
+    from sr_adapter.recovery_plans import plan_recovery
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from demo_requirement_schedules import request
+
+    def run(key):
+        return dict(id=key, actor_id=key, minutes=15, affects=[key], slot="single", at="2026-01-05T01:00:00Z")
+
+    plan = plan_recovery(
+        [run("a"), run("b")], observed_at="2026-01-05T00:00:00Z", as_of="2026-01-05T08:00:00Z",
+        planning={"requires_any": [["a"]], "protected": ["ledger"]},
+        evaluate=lambda ids, at: {"outcome": "blocked"})
+    case = {"search": plan, "inputs": {"binding": {"planning": {"requires_any": [["b"]],
+        "protected": ["notice"]}}, "block": None, "review": None}}
+    req = request("jp-demo", case, None)
+    assert req["planning"]["protected"] == ["ledger", "notice"]
+    assert req["planning"]["requires_any"] == [["a"], ["b"]]
+    assert all(job["slot"] == "single" for job in req["actions"])
+    assert schedule_recovery(**req)["status"] == "no_solution"
+    for job in req["actions"]:
+        del job["slot"]
+    assert schedule_recovery(**req)["status"] == "minimum"
+
+
+def test_calendar_validation_matches_working_days():
+    from sr_adapter.working_days import working_day_window
+
+    day = "2026-01-05"
+    base = {"valid_from": day, "valid_through": "2026-01-08", "holidays": {"east": []}}
+    for bad in ({"source_sha256": "not-a-digest"}, {"holidays": {" ": []}},
+                {"holidays": {"north": [day, day]}}, {"holidays": {str(i): [] for i in range(65)}}):
+        with pytest.raises(ValueError):
+            office_windows(day, day, zone="UTC", opens="09:00", closes="17:00", holidays={**base, **bad})
+        with pytest.raises(ValueError):
+            working_day_window(day, 1, **{**base, **bad})
