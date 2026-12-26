@@ -71,4 +71,19 @@ include scripts/compare_recovery_coverage.py
 include docs/recovery-planning.md
 include scripts/public_recovery_sources.py
 include scripts/public_recovery_cases.py
-recursive-include examples/public-recovery *.json *.md *.sql
+recursive-include examples/public-recovery *.json *.md *.sql *.txt
+include docs/recovery-requirements.md
+include docs/recovery-scheduling.md
+include docs/portable-databases.md
+include scripts/check_recovery_schedule.py
+include scripts/check_study_sql.py
+include scripts/confirm_requirement_cases.py
+include scripts/demo_recovery_study.py
+include scripts/demo_requirement_extraction.py
+include scripts/demo_requirement_schedules.py
+include scripts/public_rule_choices.py
+include scripts/replay_requirement_study.py
+include scripts/replay_requirements.py
+include scripts/requirement_rubric.py
+include scripts/requirement_sources.py
+include scripts/score_requirements.py

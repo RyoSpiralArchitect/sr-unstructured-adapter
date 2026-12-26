@@ -1,0 +1,22 @@
+{
+  "observed_at": "2026-06-01T00:00:00Z",
+  "as_of": "2026-06-01T01:30:00Z",
+  "eligibility": "reviewed",
+  "planning": {
+    "requires_any": [["desk", "issue"]],
+    "impact_edges": [["register", "file"], ["file", "audit"]]
+  },
+  "actions": [
+    {"id": "approve", "actor_id": "A", "minutes": 30, "affects": ["record"], "valid_for": 26},
+    {"id": "issue", "actor_id": "B", "minutes": 5, "affects": ["file"], "after": ["approve"]},
+    {"id": "desk", "actor_id": "C", "minutes": 45, "affects": ["register"]}
+  ],
+  "availability": {
+    "A": [["2026-06-01T00:00:00Z", "2026-06-01T01:30:00Z"]],
+    "B": [["2026-06-01T00:00:00Z", "2026-06-01T01:30:00Z"]],
+    "C": [["2026-06-01T00:00:00Z", "2026-06-01T01:30:00Z"]]
+  },
+  "scenarios": {
+    "variable": {"minutes": {"approve": [10, 30]}}
+  }
+}

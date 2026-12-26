@@ -11,3 +11,4 @@ src/sr_adapter/knowledge.py text eol=lf
 src/sr_adapter/knowledge_store.py text eol=lf
 src/sr_adapter/tables.py text eol=lf
 scripts/probe_narrative_relations.py text eol=lf
+examples/public-recovery/requirements/*.txt text eol=lf
