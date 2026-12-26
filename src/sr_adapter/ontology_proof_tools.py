@@ -53,6 +53,17 @@ RESTORATION_GUIDANCE = (
 )
 
 
+PLANNING_GUIDANCE = (
+    " For a planned forward search compare the certified frontier, not just the fewest-change plans. "
+    "Minimize changes, elapsed_us (divide by 60000000 for minutes), peak_minutes per actual actor, "
+    "and impact_count of distinct declared targets. total_minutes is diagnostic. Report ties. "
+    "Work, impact propagation and limits are host assumptions, never original policy. "
+    "Only the offered time slots were compared. Both ready_at and as_of must pass, not every instant between. "
+    "Pruned sets were not replayed. If frontier_count exceeds the displayed rows disclose truncation. "
+    "Keep candidates local to each scenario. The observed action is not necessarily the only permitted action."
+)
+
+
 def _compact_search(search):
     """Keep counts for all trials and examples of single changes. The proof retains every trial."""
     trials, plans = search["trials"], search["plans"]
@@ -64,6 +75,11 @@ def _compact_search(search):
                "plan_count": len(plans), "checks": len(trials),
                "counts": [{"cost": cost, "outcome": outcome, "reason": reason, "count": n}
                           for (cost, outcome, reason), n in counts.items()]}
+    if "frontier" in search:
+        visible.update(frontier_count=len(search["frontier"]), frontier=search["frontier"][:16])
+        for row in rows:
+            if "ready_result" in row:
+                row["ready_result"] = {k: v for k, v in row["ready_result"].items() if k != "declaration_sha256"}
     if search["operation"] == "append_approval":
         actions, indices, candidates = [], {}, {}
         for code, proposal in search["candidates"].items():
@@ -136,6 +152,8 @@ class ProofSession:
         self.guidance = PROOF_GUIDANCE if len(restoration) < len(self.names) else ""
         if restoration:
             self.guidance += RESTORATION_GUIDANCE
+            if any("planning" in scenarios[name]["proof"]["restoration"].get("forward", {}) for name in restoration):
+                self.guidance += PLANNING_GUIDANCE
         self.proofs = {}
         self.focused = set()
         self.delivered = set()

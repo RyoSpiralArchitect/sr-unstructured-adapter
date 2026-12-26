@@ -2,7 +2,8 @@
 
 Two separate spaces have unit costs. Omit observed approval cancellations
 from the verified prefix, or append host-proposed approvals to an intact
-history. Neither operation writes data or manufactures a new grant.
+history. Optional planning compares several costs of future approvals.
+Neither operation writes data or manufactures a new grant.
 """
 from collections import defaultdict, deque
 import json
@@ -14,9 +15,18 @@ from .approval_history import (
 from .approval_search import minimum_changes
 from .approval_time import instant, utc
 from .knowledge import sha256
+from .recovery_plans import plan_recovery, validate_planning, validate_work
 from .tables import canonical_json
 
 _MAX_PROPOSALS = 32
+
+
+def _offer(item, spec):
+    if "planning" not in spec:
+        return item, None
+    if type(item) is not dict or "work" not in item:
+        raise ValueError("Every planned approval requires explicit work estimates")
+    return {k: v for k, v in item.items() if k != "work"}, validate_work(item["work"])
 
 
 def validate_restoration(options):
@@ -28,11 +38,14 @@ def validate_restoration(options):
     if "forward" not in options:
         return
     spec = options["forward"]
-    if (type(spec) is not dict or set(spec) != {"as_of", "events"}
+    if (type(spec) is not dict or set(spec) - {"planning"} != {"as_of", "events"}
             or type(spec["events"]) is not list or not 1 <= len(spec["events"]) <= _MAX_PROPOSALS):
         raise ValueError("Supply a forward as_of and 1..32 proposed approval events")
     horizon = instant(spec["as_of"])
-    for item in spec["events"]:
+    if "planning" in spec:
+        validate_planning(spec["planning"])
+    for offer in spec["events"]:
+        item, _ = _offer(offer, spec)
         _, at = validate_event(item, scoped=True)
         if at > horizon:
             raise ValueError("Proposals must fall within the forward horizon")
@@ -134,8 +147,9 @@ def _proposals(policy, spec, observed_at):
     grants = policy["authority_graph"]["grants"]
     bindings = {b["edge_id"]: b for b in policy["bindings"]}
     derived = {policy["validity"][k] for k in ("action_fact", "explicit_fact")}
-    normalized = {}
-    for raw in spec["events"]:
+    normalized, estimates = {}, {}
+    for offer in spec["events"]:
+        raw, work = _offer(offer, spec)
         _, at = validate_event(raw, scoped=True, actions=policy["source_actions"])
         if at <= observed_at:
             raise ValueError("Append only strictly after the observed as_of")
@@ -152,8 +166,12 @@ def _proposals(policy, spec, observed_at):
         if code in normalized:
             raise ValueError("Duplicate proposed approval")
         normalized[code] = item
-    ordered = sorted(normalized.values(), key=lambda e: (instant(e["at"]), scope_key(e["scope"]), canonical_json(e)))
-    return {f"proposal:{i}": item for i, item in enumerate(ordered)}
+        if work is not None:
+            estimates[code] = work
+    ordered = sorted(normalized, key=lambda k: (instant(normalized[k]["at"]), scope_key(normalized[k]["scope"]), k))
+    offers = {f"proposal:{i}": code for i, code in enumerate(ordered)}
+    return ({key: normalized[code] for key, code in offers.items()},
+            {key: estimates[code] for key, code in offers.items() if code in estimates})
 
 
 class RestorationSearch:
@@ -177,11 +195,11 @@ class RestorationSearch:
         def dependencies(proposals):
             return _dependencies(roots, grants, self.histories, self.selected, self.signer, proposals)
 
-        proposed = _proposals(self.policy, self.forward, self.at) if self.forward else {}
+        proposed, work = _proposals(self.policy, self.forward, self.at) if self.forward else ({}, {})
         result = {"profile": "ontology_route_restoration/1", "metric": "event_count", "simulation_only": True,
                   "historical": self._historical(dependencies({}))}
         if proposed:
-            result["forward"] = self._forward(dependencies(proposed), proposed)
+            result["forward"] = self._forward(dependencies(proposed), proposed, work)
         return result
 
     def _trial(self, at, events, proposed=None):
@@ -261,7 +279,7 @@ class RestorationSearch:
         return {"operation": "omit_approval_revocation", "as_of": utc(self.at), "candidates": candidates,
                 **minimum_changes(groups, omit, self.limit)}
 
-    def _forward(self, paths, proposals):
+    def _forward(self, paths, proposals, work):
         proof, spec = self.proof, self.forward
         at = instant(spec["as_of"])
         candidates, groups = {}, defaultdict(list)
@@ -278,9 +296,32 @@ class RestorationSearch:
             }
             groups[_key(item)].append(name)
 
-        def append(names):
-            return self._trial(at, [*self.prefix.values(), *(proposals[name] for name in names)],
+        def append(names, when=at):
+            return self._trial(when, [*self.prefix.values(), *(proposals[name] for name in names)],
                                {_key(proposals[name]): name for name in names})
 
-        return {"operation": "append_approval", "as_of": utc(at), "candidates": candidates,
-                **minimum_changes(list(groups.values()), append, self.limit)}
+        if work:
+            actions = [
+                {"id": name, "slot": f"slot:{i}", "at": proposals[name]["at"],
+                 "actor_id": proposals[name]["signer"]["actor_id"], **work[name]}
+                for i, choices in enumerate(groups.values()) for name in choices
+            ]
+            result = plan_recovery(actions, observed_at=utc(self.at), as_of=utc(at),
+                                   planning=spec["planning"], max_checks=self.limit,
+                                   evaluate=lambda names, ready: _endpoints(append, names, instant(ready), at))
+        else:
+            result = minimum_changes(list(groups.values()), append, self.limit)
+        return {"operation": "append_approval", "as_of": utc(at), "candidates": candidates, **result}
+
+
+def _endpoints(append, names, ready, horizon):
+    """A schedule must open the route when ready and retain it at the horizon."""
+    first = append(names, ready)
+    result = first
+    if ready < horizon and first["outcome"] == "reachable":
+        result = {**append(names, horizon), "ready_result": first, "checked_at": utc(horizon)}
+    else:
+        result = {**first, "checked_at": utc(ready)}
+    if result["outcome"] in ("not_found_within_limit", "contradictory"):
+        result.update(reason=result["outcome"], outcome="blocked")
+    return result

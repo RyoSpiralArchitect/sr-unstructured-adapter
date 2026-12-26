@@ -69,7 +69,7 @@ def add_parser(commands):
             mode.add_argument("--compare-revocation-of", metavar="GRANT_ID",
                               help="Include the same route without one approval cancellation at --as-of (implies --proof)")
             mode.add_argument("--restoration", metavar="OPTIONS", nargs="?", type=Path, const=True,
-                              help="Find minimum changes (implies --proof). Optional JSON file with max_checks or forward")
+                              help="Find minimum changes or compare plans (implies --proof). Optional JSON with max_checks or forward.planning")
             command.add_argument("--facts", type=Path, required=True,
                                  help="JSON map of policy fact names to true, false or null, up to 64 KiB (use - for stdin)")
         if action == "neighbors":
