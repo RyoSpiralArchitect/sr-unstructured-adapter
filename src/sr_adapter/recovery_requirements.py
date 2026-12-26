@@ -73,7 +73,7 @@ def requirement_document(reading, *, layer, origin=None):
 
 
 def _index(spec):
-    if type(spec) is not dict or set(spec) - {"identity"} != {"documents", "terms", "relations", "mode"}:
+    if type(spec) is not dict or set(spec) - {"identity", "scope"} != {"documents", "terms", "relations", "mode"}:
         raise ValueError("Expected documents, terms, relations and mode")
     _mapping(spec["terms"], 512, "terms")
     _mapping(spec["relations"], 64, "relations")
@@ -145,6 +145,36 @@ def _structured(spec, units):
     return {"locator_terms": bound, "locator_roles": roles}
 
 
+def _scope(spec):
+    if "scope" not in spec:
+        return {}
+    scope = spec["scope"]
+    if type(scope) is not dict or set(scope) != {"conditional", "unconditional"}:
+        raise ValueError("Specify conditional and unconditional predicates")
+    used = set()
+    for predicates in scope.values():
+        if (type(predicates) is not list or not predicates or any(
+                type(key) is not str or key not in spec["relations"] for key in predicates)
+                or len(set(predicates) - used) != len(predicates)):
+            raise ValueError("Supply disjoint, distinct known scope predicates")
+        used.update(predicates)
+    return scope
+
+
+def scope_conflicts(claims, *, conditional, unconditional):
+    """Identify potentially unguarded uses of a conditional object in the same source unit.
+
+    This can also be applied to older checked runs without changing their recorded verdicts.
+    Subject IDs can differ (e.g. a condition and a process). Do not cross units.
+    """
+    guards = {}
+    for row in claims:
+        if row["p"] in conditional:
+            guards.setdefault((row["unit"], row["o"]), []).append(row["claim"])
+    return {row["claim"]: sorted(guards[row["unit"], row["o"]]) for row in claims
+            if row["p"] in unconditional and (row["unit"], row["o"]) in guards}
+
+
 def requirement_request(spec):
     """Create a deterministic Responses request. Nothing is sent here.
 
@@ -175,7 +205,19 @@ def requirement_request(spec):
             "Check container relationships in every matching record, even when descriptions repeat. "
             "Never copy a container ID from one field into another role or infer a target from its container."
         )
+    scope = _scope(spec)
+    if scope:
+        instructions += (
+            " Apply scope predicates as declared. When a general rule includes an exception, use the most "
+            "specific available subject for the ordinary case and for the exception separately. Keep "
+            "mandatory, discretionary and exceptional alternatives distinct. If an alternative or replacement "
+            "is only available under an extra condition, emit only the guarded statement. Never also list "
+            "it as an unconditional choice. Keep the entire qualifier on every disjunct. A later bound is "
+            "not an elective deadline. If no term can preserve the condition, record a gap."
+        )
     payload = {"terms": spec["terms"], "relations": spec["relations"], "units": units, **identity}
+    if scope:
+        payload["scope"] = scope
     wire = {
         "model": MODEL, "store": False, "reasoning": {"effort": "medium"}, "max_output_tokens": 8192,
         "text": {"format": {"type": "json_object"}},
@@ -232,6 +274,13 @@ def check_requirements(spec, answer, *, request_id):
         seen.add(identity)
         rows.append({"claim": n, "s": s, "p": p, "o": o, "unit": unit, "quote": quote,
                      "start": start, "end": start + len(quote)})
+    scope = _scope(spec)
+    if scope:
+        conflicts = scope_conflicts(rows, **scope)
+        rows = [r for r in rows if r["claim"] not in conflicts]
+        issues.extend({"claim": n, "error": "possible_scope_loss", "conditional_claims": guard}
+                      for n, guard in conflicts.items())
+        issues.sort(key=lambda issue: issue["claim"])
     return {
         "request_id": request_id, "wire_sha256": request["wire_sha256"], "units": units,
         "claims": rows, "issues": issues, "gaps": gaps, "semantic_review": "pending",

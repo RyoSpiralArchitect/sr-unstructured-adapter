@@ -187,3 +187,26 @@ def test_differences_preserve_edge_direction_quote_scope_and_request_pin(tmp_pat
     assert main(["knowledge", "ontology", "compare-requirements", str(original), str(new),
                  "--left-id", left, "--right-id", right, "--run-id", "a"]) == 0
     assert json.loads(capsys.readouterr().out) == delta
+
+
+def test_only_quarantine_colliding_unconditional_choices_in_the_same_unit(tmp_path):
+    run = fixture()
+    spec = run["spec"]
+    spec["scope"] = {"conditional": ["permits"], "unconditional": ["option"]}
+    spec["relations"] = {**spec["relations"], "permits": "A conditional permission."}
+    spec["documents"][0]["units"].append({"locator": {"different": True}, "text": "No fallback needed."})
+    rows = run["answer"]["claims"]
+    rows += [dict(rows[1], p="permits", s="fix"), dict(rows[1], unit="U002")]
+    run["request_id"] = requirement_request(spec)["request_id"]
+    db = tmp_path / "ledger"
+    pin = write_requirement_archive(db, {"work": run})
+    checked = read_requirement_archive(db, expected_id=pin)["checked"]["work"]
+    assert checked["issues"] == [{"claim": 2, "error": "possible_scope_loss", "conditional_claims": [7]}]
+    assert {c["claim"] for c in checked["claims"]} == {1, 3, 4, 5, 6, 7, 8}
+    with pytest.raises(ValueError, match="distinct"):
+        bind_requirement_work(db, expected_id=pin, run_id="work", accepted=[1, 2, 3, 4, 5, 6],
+                              active_guards=["fix"], offered=["a", "b"], complete=True)
+    for bad in ([], ["typo"], ["option"], ["permits", "permits"]):
+        spec["scope"]["conditional"] = bad
+        with pytest.raises(ValueError):
+            requirement_request(spec)
