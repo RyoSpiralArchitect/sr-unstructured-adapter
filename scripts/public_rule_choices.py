@@ -1,11 +1,12 @@
 """Independent modality and scope challenge on additional provisions of the same public XML."""
 import argparse
-import json
 from pathlib import Path
 
 from requirement_rubric import _reference
 from requirement_sources import UK, WAIT, _origin, src
+from score_requirements import read_submission
 from sr_adapter.knowledge import sha256
+from sr_adapter.ontology_json import loads
 from sr_adapter.recovery_requirements import MODEL, RELATIONS, requirement_document, requirement_request
 from sr_adapter.relation_sources import read_source
 from sr_adapter.requirement_archive import read_requirement_archive, write_requirement_archive
@@ -134,7 +135,7 @@ def freeze(root, *, scoped=False):
     items = {"rubric.json": canonical_json(rubric), "controls.json": canonical_json(controls)}
     for tag, spec in inputs.items():
         req = requirement_request(spec)
-        table = json.loads(req["wire"]["input"][1]["content"])["units"]
+        table = loads(req["wire"]["input"][1]["content"])["units"]
         checked_rubric({"spec": spec}, {"units": table}, rubric[tag])
         items[tag+".spec.json"] = canonical_json(spec)
         items[tag+".request.json"] = canonical_json(req["wire"])
@@ -150,24 +151,17 @@ def assess(root, destination, *, scoped=False):
     if any((source/k).read_bytes() != v for k, v in inputs.items()):
         raise ValueError("Challenge did not use the pinned requests and references")
     runs, controls = {}, {}
-    for key, banned in json.loads(inputs["controls.json"]).items():
-        spec = json.loads(inputs[key+".spec.json"])
+    for key, banned in loads(inputs["controls.json"]).items():
+        spec = loads(inputs[key+".spec.json"])
         req = requirement_request(spec)
-        receipt = json.loads((source/(key+".receipt.json")).read_bytes())
-        body = (source/(key+".answer.json")).read_bytes()
-        if (receipt["model"] != MODEL or receipt["returned_model"] != MODEL or receipt["status"] != "complete"
-                or receipt["http"] != 200 or receipt["outcome"] != "completed" or receipt["tag"] != key
-                or receipt["wire_sha256"] != req["wire_sha256"] or receipt["request_id"] != req["request_id"]
-                or receipt["answer_sha256"] != sha256(body)):
-            raise ValueError("Review the recorded result before interpreting any proposal")
-        answer = json.loads(body)
+        answer, receipt = read_submission(source, key, req)
         runs[key] = dict(spec=spec, answer=answer, request_id=req["request_id"], provenance=receipt)
         proposed = [[r.get(f) for f in ("s", "p", "o")] for r in answer["claims"] if type(r) is dict]
         controls[key] = {" ".join(c): c not in proposed for c in banned}
     db = destination/"requirements.sqlite"
     pin = write_requirement_archive(db, runs)
     archive = read_requirement_archive(db, expected_id=pin)
-    rubric = json.loads(inputs["rubric.json"])
+    rubric = loads(inputs["rubric.json"])
     scores = {k: compare(v, rubric[k]) for k, v in archive["checked"].items()}
     return dict(archive_id=pin, scores=scores, absent=controls)
 

@@ -53,12 +53,16 @@ def test_native_normalizer_normalizes_attrs():
     block = Block(
         type="paragraph",
         text="Heading",
-        attrs={"text": "  Some Value\r\n", "other": "unchanged"},
+        attrs={"text": "  Some Value\r\n", "other": "unchanged",
+               "xml_path": "/{urn:Ａ}e\u0301[1]", "xml_attribute": "e\u0301"},
         confidence=0.9,
     )
     normalized = normalize_block(block)
     assert normalized.attrs["text"] == "Some Value"
     assert normalized.attrs["other"] == "unchanged"
+    assert normalized.attrs == _normalize_block_py(block).attrs
+    assert normalized.attrs["xml_path"] == block.attrs["xml_path"]
+    assert normalized.attrs["xml_attribute"] == block.attrs["xml_attribute"]
 
 
 def test_native_normalizer_batches_large_payloads(monkeypatch):

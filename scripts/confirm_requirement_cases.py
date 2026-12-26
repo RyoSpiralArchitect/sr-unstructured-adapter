@@ -4,7 +4,6 @@ The added records probe equality, ambiguous dashes and missing fields. They
 do not create new rights, scenarios or timings. Source subsets only.
 """
 from io import BytesIO
-import json
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -13,9 +12,12 @@ from requirement_rubric import compare, reference
 from requirement_sources import (
     GUIDE, HEADERS, IDENTITY, WAIT, _fields, experiments, identity_experiments, src,
 )
+from score_requirements import read_submission
 from sr_adapter.knowledge import sha256
+from sr_adapter.ontology_json import loads
 from sr_adapter.recovery_requirements import MODEL, requirement_request
 from sr_adapter.requirement_archive import read_requirement_archive, write_requirement_archive
+from sr_adapter.requirement_review import checked_rubric
 from sr_adapter.tables import canonical_json
 
 EXTRA_ORDER = ["ja-rows", "en-rows"]
@@ -71,8 +73,8 @@ EXTRA_ID = "75e2318498fd419d7256340d55bc2268def0724345dc66e562b2e092c69215a2"
 
 def confirmations(root):
     snapshot = root / "inputs/snapshot"
-    fields = json.loads((root / "inputs/fields.json").read_bytes())
-    extra = json.loads((root / "inputs/confirm-fields.json").read_bytes())
+    fields = loads((root / "inputs/fields.json").read_bytes())
+    extra = loads((root / "inputs/confirm-fields.json").read_bytes())
     if sha256(canonical_json(extra)) != EXTRA_ID:
         raise ValueError("Unexpected extra field projections")
     specs = experiments(snapshot, fields, mode="passage")
@@ -117,7 +119,10 @@ def freeze(root):
     result = {"rubric.json": canonical_json(refs), "abstentions.json": canonical_json(controls)}
     for tag, spec in specs.items():
         result[tag+".spec.json"] = canonical_json(spec)
-        result[tag+".request.json"] = canonical_json(requirement_request(spec)["wire"])
+        wire = requirement_request(spec)["wire"]
+        units = loads(wire["input"][1]["content"])["units"]
+        checked_rubric({"spec": spec}, {"units": units}, refs[tag])
+        result[tag+".request.json"] = canonical_json(wire)
     result["plan.json"] = canonical_json({
         "order": list(specs), "model": MODEL, "automatic_retries": 0, "snapshot": src.SNAPSHOT,
         "mode": "confirmation", "repeated": list(specs)[:-2], "unused": EXTRA_ORDER,
@@ -132,23 +137,18 @@ def assess(root, output):
     frozen = freeze(root)
     if any((folder/k).read_bytes() != data for k, data in frozen.items()):
         raise ValueError("Confirmation inputs were changed")
-    for key, ref in json.loads(frozen["rubric.json"]).items():
-        spec = json.loads(frozen[key+".spec.json"])
+    for key, ref in loads(frozen["rubric.json"]).items():
+        spec = loads(frozen[key+".spec.json"])
         req = requirement_request(spec)
-        body = (folder/(key+".answer.json")).read_bytes()
-        event = json.loads((folder/(key+".receipt.json")).read_bytes())
-        if (event["tag"] != key or event["status"] != "complete" or event["returned_model"] != MODEL
-                or event["wire_sha256"] != req["wire_sha256"] or event["request_id"] != req["request_id"]
-                or event["answer_sha256"] != sha256(body) or event["outcome"] != "completed" or event["http"] != 200):
-            raise ValueError("Invalid confirmation receipt")
+        answer, event = read_submission(folder, key, req)
         name = ("identity." if key == "en-2025" else "passage.") + key
-        runs[name] = dict(spec=spec, answer=json.loads(body), request_id=req["request_id"], provenance=event)
+        runs[name] = dict(spec=spec, answer=answer, request_id=req["request_id"], provenance=event)
         refs[name] = ref
     pin = write_requirement_archive(output/"requirements.sqlite", runs)
     archive = read_requirement_archive(output/"requirements.sqlite", expected_id=pin)
     scores = {k: compare(v, refs[k]) for k, v in archive["checked"].items()}
     held = {}
-    for key, pairs in json.loads(frozen["abstentions.json"]).items():
+    for key, pairs in loads(frozen["abstentions.json"]).items():
         claims = archive["runs"]["passage."+key]["answer"]["claims"]
         held[key] = {s+" "+p: not any(isinstance(c, dict) and (c.get("s"), c.get("p")) == (s, p) for c in claims)
                      for s, p in pairs}
@@ -163,7 +163,7 @@ def check_repeat(root, score, out):
     from sr_adapter.requirement_archive import compare_requirement_runs
 
     prior = root / "evidence"
-    left = json.loads((prior/"score.json").read_bytes())["archive_id"]
+    left = loads((prior/"score.json").read_bytes())["archive_id"]
     db, right = out/"requirements.sqlite", score["archive_id"]
     diff = {}
     for name in score["scores"]:
