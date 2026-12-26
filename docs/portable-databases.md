@@ -17,16 +17,20 @@ even a snapshot with this flag off can contain full text or sensitive data.
 
 Install from this checkout with `pip install '.[delta,duckdb]'`.
 Parquet alone needs the `lakehouse` extra. The following commands start
-from the [scheduling example](recovery-scheduling.md) and its `result.json`.
+from the [requirements example](recovery-requirements.md). Run the first
+shell block and save the sample JSON answer as `candidate.json` in the
+same directory. No provider call is required.
 
 ```sh
-PIN=$(python -c 'import json; print(json.load(open("result.json"))["archive_id"])')
-sr-adapt knowledge database export schedule.sqlite --format delta --out delta > transfer.json
+REQUEST_ID=$(python -c 'import json; print(json.load(open("prepared/receipt.json"))["request_id"])')
+sr-adapt knowledge ontology requirements spec.json --out result --answer candidate.json --request-id "$REQUEST_ID"
+PIN=$(python -c 'import json; print(json.load(open("result/receipt.json"))["archive_id"])')
+sr-adapt knowledge database export result/requirements.sqlite --format delta --out delta > transfer.json
 ID=$(python -c 'import json; print(json.load(open("transfer.json"))["archive_id"])')
 sr-adapt knowledge database verify delta --archive-id "$ID"
 sr-adapt knowledge database duckdb delta --archive-id "$ID" --out local.duckdb
 sr-adapt knowledge database verify-duckdb local.duckdb --archive-id "$ID"
-sr-adapt knowledge ontology inspect-schedule --database local.duckdb --replica-id "$ID" --archive-id "$PIN"
+sr-adapt knowledge ontology inspect-requirements --database local.duckdb --replica-id "$ID" --archive-id "$PIN" --term desk
 sr-adapt knowledge database restore delta --archive-id "$ID" --out restored.sqlite
 sr-adapt knowledge database restore-duckdb local.duckdb --archive-id "$ID" --out restored-again.sqlite
 ```
@@ -36,7 +40,7 @@ Use a fresh output path for every export or restoration. For Parquet use
 
 | Value | What it pins |
 |---|---|
-| `PIN` | The schedule, study or requirement archive inside the database |
+| `PIN` | The schedule or requirement archive inside the database |
 | `ID` | The exact transfer manifest and its file hashes. DuckDB retains its source ID |
 | `database_id` | All typed rows and schemas, independent of storage format and row order |
 | Snapshot and document IDs | Original semantic versions, historical references and source bytes |
@@ -47,7 +51,7 @@ replica of an ontology supports `list`, `search`, `inspect`, `evaluate`,
 `inspect-path`, `inspect-batch`, `graphs`, route and history reads, `ask`
 in copy mode and provider-neutral tool calls. A delivered card and graph
 pair supports `knowledge dataset-query` and `knowledge dataset-trace` with
-the same flag. For studies use `trace-recovery` or `review-requirements`.
+the same flag.
 The source must contain the corresponding table family. Model calls still
 require their original explicit execution step.
 
@@ -66,9 +70,8 @@ SQL table names become a family such as `srd_diagram_edges` with the extra
 get distinct version suffixes. Text, 64-bit integers, binaries, NULLs,
 empty tables and repeated rows retain distinct representations. Text
 columns storing canonical JSON remain text. DuckDB materializes the same
-families plus `sr_portable_manifest`. The [study queries](../examples/public-recovery/requirements/queries.sql)
-work unchanged on SQLite and DuckDB. For Spark, use the prefixed table names
-returned by registration.
+families plus `sr_portable_manifest`. For Spark, use the prefixed table
+names returned by registration.
 
 The `sr_database/1` reader accepts local SR schemas and immutable,
 unpartitioned version-zero Delta logs from this exporter. It checks
@@ -91,7 +94,9 @@ with the actual destination IDs and exact display name.
   "lakehouse_name":"example","schema_name":"dbo"}}
 ```
 
-Fabric uses `Files/<prefix>/<ID>` for staging. An optional
+Fabric stages this example at `Files/sr-adapter/sr-lab/<ID>`. A prefix
+starting with the complete path component `sr-adapter` already includes
+the staging root. Planning, writing and reading use the same path. An optional
 `lakehouse.onelake_endpoint` selects a regional endpoint for storage and
 the generated URI. Attach the intended default lakehouse before running
 the generated Spark cell. Confirm its schema. The cell creates managed

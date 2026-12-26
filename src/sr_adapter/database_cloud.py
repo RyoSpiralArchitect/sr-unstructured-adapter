@@ -32,6 +32,8 @@ def _location(target, archive_id):
         raise ValueError("Use a short relative staging prefix")
     if service == "fabric" and set(target) == {"service", "prefix", "lakehouse"}:
         t = FabricTarget.model_validate(target["lakehouse"])
+        if prefix.split("/", 1)[0] != "sr-adapter":
+            prefix = "sr-adapter/" + prefix
         root = f"Files/{prefix}/{archive_id}"
         host = f"{t.workspace_id}@{urlsplit(t.onelake_endpoint).hostname}/{t.lakehouse_id}"
         return root, f"abfss://{host}/{root}", t.schema_name

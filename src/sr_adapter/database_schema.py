@@ -6,6 +6,7 @@ functions, views or extension import. The row identity includes every blob.
 from collections import defaultdict
 from contextlib import closing
 import hashlib
+import json
 import re
 import sqlite3
 
@@ -54,7 +55,7 @@ def _layout(names, shapes):
     if (not names or set(names) != (names & fixed.keys()) | shapes.keys()
             or ("study_metadata" in names and not all(group.keys() <= names for group in archives))
             or any(names.intersection(group) and not group.keys() <= names for group in archives + catalogs)
-            or (names & {"srr_snapshots", "sro_snapshots"} and "sr_relation_datasets" not in names)):
+            or ((shapes or "srr_snapshots" in names) and "sr_relation_datasets" not in names)):
         raise ValueError("Supply only complete, recognized SR tables")
     ddl = {k: fixed[k] for k in sorted(names - shapes.keys())}
     index = dict(_INDEXES) if "req_claim" in names else {}
@@ -109,6 +110,8 @@ def _verify_ontologies(db, schema):
     from .relation_dataset_store import _hashes
 
     snapshots = {sid for sid, in db.execute("SELECT snapshot_id FROM sro_snapshots")}
+    if snapshots and "sr_relation_datasets" not in schema:
+        raise ValueError("Populated ontology snapshots require dataset metadata")
     active = {(k, n): sid for k, n, sid in db.execute("SELECT * FROM sro_entries")}
     members = set(db.execute("SELECT * FROM sro_members"))
     if (any((k, n, sid) not in members for (k, n), sid in active.items())
@@ -128,6 +131,22 @@ def _verify_ontologies(db, schema):
         backed.add(sid)
     if backed != snapshots or {k for k, in db.execute("SELECT DISTINCT archive_id FROM sro_files")} != archives:
         raise ValueError("Orphaned ontology archive")
+
+
+def _verify_ingestions(db):
+    files = db.execute("SELECT run_id FROM sro_ingestion_files EXCEPT SELECT run_id FROM sro_ingestions")
+    if files.fetchone():
+        raise ValueError("Unbound ingestion file")
+    for run, text, data in db.execute(
+            "SELECT i.run_id,i.receipt,f.data FROM sro_ingestions i LEFT JOIN sro_ingestion_files f "
+            "ON i.run_id=f.run_id AND f.path='source.bin'"):
+        receipt = json.loads(text)
+        # Older ingestion runs can predate source retention. Template-only
+        # runs have always stored the original in the same transaction.
+        if (type(receipt) is not dict or receipt.get("run_id") != run
+                or data is None and receipt.get("status") == "source_only"
+                or data is not None and (type(data) is not bytes or sha256(data) != receipt.get("source_sha256"))):
+            raise ValueError("Archived ingestion source differs from its receipt")
 
 
 def catalog(db):
@@ -154,6 +173,8 @@ def catalog(db):
         _verify_receiver(db)
     if "sro_snapshots" in schema:
         _verify_ontologies(db, schema)
+    if "sro_ingestions" in schema:
+        _verify_ingestions(db)
     # Never bless already-corrupted projections with a fresh transport
     # identity. Verify archive semantics inside the same read transaction.
     from . import recovery_archive, recovery_study, requirement_archive, schedule_archive
@@ -182,6 +203,8 @@ def definitions(manifest):
                         raise ValueError("Unexpected dataset table")
                     shapes[name] = RelationTable(match[2], columns, tuple(shape["primary_key"]), ())
         ddl, indexes, expected = _layout(names, shapes)
+        if "sr_relation_datasets" not in names and manifest.get("sro_snapshots", {}).get("rows"):
+            raise ValueError("Populated ontology snapshots require dataset metadata")
         actual = {k: {f: v for f, v in t.items() if f not in ("rows", "rows_sha256")} for k, t in manifest.items()}
         if canonical_json(expected) != canonical_json(actual):
             raise ValueError("Database layout differs from the local schema")
