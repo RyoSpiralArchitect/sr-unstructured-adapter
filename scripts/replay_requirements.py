@@ -13,7 +13,6 @@ from pathlib import Path
 
 from public_recovery_cases import build_cases, checker
 from public_recovery_sources import load_snapshot
-from requirement_rubric import compare, reference
 from sr_adapter.recovery_analysis import constrain_recovery
 from sr_adapter.recovery_plans import plan_recovery
 from sr_adapter.requirement_archive import read_requirement_archive
@@ -29,6 +28,8 @@ class EvidenceGap(ValueError):
 class Supported:
     """Only the predeclared simulation subset is interpretable by the host."""
     def __init__(self, checked, rubric):
+        from requirement_rubric import compare
+
         report = compare(checked, rubric)
         accepted = {n for ids in report["matched"].values() for n in ids}
         self.edges = {(c["s"], c["p"], c["o"]): c["claim"] for c in checked["claims"] if c["claim"] in accepted}
@@ -147,6 +148,8 @@ def _decision(result):
 
 
 def _rebuild(name, context, resources, archive, db, calendar, stage, *, include_work):
+    from requirement_rubric import compare, reference
+
     # Select the applicable source revision, not the answer for the case.
     if context["jurisdiction"] == "JP":
         public, work = "ja-source", "ja-work"

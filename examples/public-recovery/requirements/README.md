@@ -120,3 +120,75 @@ The linked study includes 52 scheduling variants of the 24 cases and two
 separate expiry controls. Every calendar and resource estimate is part of
 the experiment. See [scheduling](../../../docs/recovery-scheduling.md) and
 [storage](../../../docs/portable-databases.md).
+
+## Measuring the role of review
+
+The reviewed replay above checks extractions against the human reference
+*before* using them. To quantify that choice, run the following additional,
+post-hoc diagnostic. The first command keeps the known scenario inputs,
+calendar, eligibility policy, available actors, offers, estimates and host
+limits. It leaves out the baseline decisions, outcomes, links, reported
+event, time gates derived from the notices and expected tasks. Prediction
+uses the preselected vocabulary and case interpretation, all anchored
+claims and the supplied inputs. The third step reads the control cases.
+
+```sh
+python scripts/probe_requirement_roles.py freeze > host.json
+python scripts/probe_requirement_roles.py predict host.json recorded/evidence/requirements.sqlite \
+  --archive-id "$PLANNING_INPUT_ID" --join --connected > predictions.json
+python scripts/probe_requirement_roles.py compare predictions.json
+```
+
+Use the `planning_input_id` for `evidence/requirements.sqlite`. For
+`confirmation/requirements.sqlite` use `additional_input_ids.repeat`.
+Both are in `recorded/study.json`. Keep the default `--mode combined`
+for the confirmation archive. Remove `--join` to ask for a single reported
+value without distinguishing roles. The extra `--connected` check accepts
+the three intact work instructions on these runs.
+
+| Predictions matching the 24 reference searches | Raw candidates | With the role lookup |
+|---|---:|---:|
+| Quote | 12 | 12 |
+| Passage | 18 | 22 |
+| Selected | 20 | 24 |
+| Same requests repeated | 20 | 24 |
+
+Four cases depend on the event in a single Japanese row. The extra
+`row6 reports A2` makes a single-value lookup ambiguous. The role query
+keeps both statements and uses the direction of the separately grounded
+`trigger` relation. The application still applies a human-authored
+interpretation of these procedures. The 24 scenarios share documents.
+Do not interpret this comparison as a blind evaluation on new material.
+The diagnostic can accept short quotes that fail the reviewed rubric.
+Its results cannot authorize a workflow.
+
+## Removing one citation
+
+Run against the same saved data. This experiment modifies temporary
+copies, including replacing their provenance to mark synthetic changes.
+Each of 117 citations in the six selected runs is omitted in turn. Each
+modified input is tested on all 24 scenarios with the role lookup enabled.
+The script compares to the intact reconstruction, allowing the same case
+to appear under multiple omissions.
+
+```sh
+python scripts/probe_work_omissions.py recorded > omitted.json
+python scripts/probe_work_omissions.py recorded --connected > connected.json
+python scripts/probe_work_omissions.py recorded --connected --repeat recorded > paired.json
+python scripts/probe_work_omissions.py recorded --connected --repeat shared > shared.json
+```
+
+| Out of 2,808 | Held before search | Different search | Different required tasks | Different status | Different plan or frontier |
+|---|---:|---:|---:|---:|---:|
+| No extra check | 308 | 186 | 20 | 2 | 110 |
+| Check connected work | 500 | 102 | 0 | 0 | 56 |
+| Also compare work with the recorded repeat | 650 | 0 | 0 | 0 | 0 |
+| Same work omission in both runs | 500 | 102 | 0 | 0 | 56 |
+
+Holds do not contribute to difference columns. These columns overlap.
+A search fingerprint includes the entire reviewed input and trial details.
+The last column compares the minimum action sets and full Pareto plans,
+including workloads and affected targets. The repeated comparison checks
+only the three operations runs and holds every case using a changed
+instruction. Differences in free-text gaps remain visible in the separate
+comparison report. Agreement alone cannot reveal identical omissions.

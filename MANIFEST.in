@@ -77,6 +77,7 @@ include docs/recovery-scheduling.md
 include docs/portable-databases.md
 include scripts/check_recovery_schedule.py
 include scripts/check_study_sql.py
+include scripts/probe_requirement_roles.py
 include scripts/confirm_requirement_cases.py
 include scripts/demo_recovery_study.py
 include scripts/demo_requirement_extraction.py
@@ -87,3 +88,4 @@ include scripts/replay_requirements.py
 include scripts/requirement_rubric.py
 include scripts/requirement_sources.py
 include scripts/score_requirements.py
+include scripts/probe_work_omissions.py
