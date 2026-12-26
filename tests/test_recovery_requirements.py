@@ -155,4 +155,3 @@ def test_provider_one_attempt_model_pin_and_rejections(tmp_path, mode):
         assert report["status"] == ("needs_review" if mode == "partial" else "complete")
     assert calls == [1]
     assert all(b"SECRET_EXAMPLE" not in p.read_bytes() for p in root.iterdir())
-
