@@ -35,10 +35,28 @@ def _sentences(container):
     return [_text(v) for v in container]
 
 
+def _require_visible(nodes, parents):
+    """Check the selected subtree and its ancestors, never unrelated siblings."""
+    checked = set()
+
+    def check(tag):
+        if any(tag.get(k, "false").strip() not in ("0", "false") for k in ("Hide", "Delete")):
+            raise ValueError("Unavailable legislation passage")
+
+    for node in nodes:
+        for tag in node.iter():
+            check(tag)
+        while node in parents and node not in checked:
+            checked.add(node)
+            node = parents[node]
+            check(node)
+
+
 def _jp(root, selectors):
     main = _one(root.findall("./law_full_text/Law/LawBody/MainProvision"), "main provision")
     title = _text(_one(root.findall("revision_info/law_title"), "law title"))
     revision = _text(_one(root.findall("revision_info/law_revision_id"), "revision"))
+    parents = {child: node for node in root.iter() for child in node}
     passages = {}
     for locator in selectors:
         match = re.fullmatch(r"article-(\d+(?:_\d+)*)-(\d+)(?:-(\d+(?:_\d+)*))?", locator)
@@ -49,18 +67,21 @@ def _jp(root, selectors):
         para = _one(art.findall(f'Paragraph[@Num="{paragraph}"]'), "paragraph")
         lead = _one(para.findall("ParagraphSentence"), "paragraph lead")
         lines = _sentences(lead)
-        label = _text(_one(art.findall("ArticleTitle"), "article title")) + f" 第{paragraph}項"
+        heading = _one(art.findall("ArticleTitle"), "article title")
+        selected = [heading, lead]
+        label = _text(heading) + f" 第{paragraph}項"
         context = []
         if item:
             entry = _one(para.findall(f'Item[@Num="{item}"]'), "item")
             body = _one(entry.findall("ItemSentence"), "item text")
+            selected.append(body)
             context, lines = lines, _sentences(body)
             label += f" 第{item}号"
             parts = entry
         else:
             parts = para
-        if (not lines or (item and not context)
-                or any(tag.get(k) == "true" for tag in (art, para, parts) for k in ("Delete", "Hide"))):
+        _require_visible(selected, parents)
+        if not lines or (item and not context):
             raise ValueError("Unavailable legislation passage")
         passages[locator] = {"label": label, "context": context, "lines": lines,
                              "has_children": any(c.tag == "Item" or c.tag.startswith("Subitem") for c in parts)}
