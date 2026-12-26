@@ -293,7 +293,7 @@ def verify_recovery(search, *, evaluate=None):
     Without a callback, replay the saved domain outcomes to check resources,
     pruning, coverage, ties and digests. Pass an independent evaluator to also
     reproduce the outcomes. For an ontology forward search, the outer proof
-    and its candidate records must be checked against the source separately.
+    and its candidate and withdrawal records need separate source checks.
     Returns the verified standalone search, excluding any ontology wrapper.
     """
     if type(search) is not dict or search.get("profile") != "recovery_planning/1":
@@ -301,6 +301,10 @@ def verify_recovery(search, *, evaluate=None):
     saved = dict(search)
     if saved.get("operation") == "append_approval" and "candidates" in saved:
         del saved["operation"], saved["candidates"]
+        # The route proof adds evidence for upcoming ledger withdrawals
+        # after sealing the resource search, alongside the candidate list.
+        saved.pop("withdrawals", None)
+        saved.pop("prefix_gates", None)
     try:
         actions = [dict(row, id=key) for key, row in saved["schedule"].items()]
         outcomes = {tuple(t["changes"]): {k: v for k, v in t.items() if k not in _RESERVED}

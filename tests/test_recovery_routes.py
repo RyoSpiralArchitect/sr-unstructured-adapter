@@ -9,6 +9,8 @@ from sr_adapter.knowledge import sha256
 from sr_adapter.ontology_answer import read_ontology_answer
 from sr_adapter.ontology_proof import validate_proof
 from sr_adapter.ontology_routes import evaluate_ontology_route, record_ontology_history
+from sr_adapter.recovery_analysis import explain_recovery
+from sr_adapter.recovery_archive import read_recovery_archive, write_recovery_archive
 from sr_adapter.recovery_plans import verify_recovery
 from sr_adapter.tables import canonical_json
 from test_ontology_approval_authority import (
@@ -91,7 +93,7 @@ def test_route_pareto_keeps_a_useful_longer_chain_and_replays_each_plan(workflow
             assert direct["route_state"] == "reachable"
 
 
-def test_earlier_recovery_can_lapse_and_offers_must_keep_exact_actor(book):
+def test_earlier_recovery_can_lapse_and_offers_must_keep_exact_actor(book, tmp_path):
     db, spec = book
     case = _scenario(db, spec, [])
     offers = [_work(_event(spec, signer=PROXY, at=AT), 10, "counter"),
@@ -99,7 +101,18 @@ def test_earlier_recovery_can_lapse_and_offers_must_keep_exact_actor(book):
     proof = _plans(db, case, offers)
     search = proof["restoration"]["forward"]
     assert "withdrawal:bx" in search["withdrawals"]
+    standalone = verify_recovery(search)
+    assert "withdrawals" not in standalone and "withdrawal:bx" in search["withdrawals"]
     (winner,) = search["frontier"]
+    assert explain_recovery(search, winner["changes"])["search_id"] == standalone["search_id"]
+    path = tmp_path / "recovery.sqlite"
+    cases = {"future": {"search": search, "inputs": {}, "evidence": ["proof"]}}
+    identifier = write_recovery_archive(path, cases=cases, evidence={"proof": proof})
+    saved = read_recovery_archive(path, expected_id=identifier)
+    assert saved["cases"]["future"]["search"] == standalone
+    assert saved["evidence"]["proof"] == proof
+    with pytest.raises(ValueError):
+        verify_recovery(dict(standalone, withdrawals={}))
     assert winner["load_minutes"] == {"A": 60}
     proxy, = [t for t in search["trials"] if t["load_minutes"] == {"C": 10}]
     assert proxy["ready_result"]["outcome"] == "reachable"
