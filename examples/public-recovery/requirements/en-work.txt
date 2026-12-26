@@ -1,0 +1,7 @@
+For an open correction, both record repair and review are required. When no correction is open, merely waiting does not create work.
+The fast desk alone covers both record repair and review. The local desk independently covers both record repair and review.
+The records specialist is another way to repair the record. The review specialist is another way to complete review.
+The fast desk touches the register. The local desk touches the file.
+The records specialist touches the record queue. The review specialist touches the review queue.
+Register changes propagate directly to the file and to the audit log.
+The audit log and the filed copy update each other in both directions.
