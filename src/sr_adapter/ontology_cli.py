@@ -50,6 +50,12 @@ def add_parser(commands):
     inspect.add_argument("--claim-no", type=int)
     inspect.add_argument("--offset", type=int, default=0)
     inspect.add_argument("--limit", type=int, default=20)
+    compare = sub.add_parser("compare-requirements", help="Compare claims and quotes from two identical requests")
+    for field in ("left", "right"):
+        compare.add_argument(field, type=Path)
+        compare.add_argument(f"--{field}-id", required=True)
+    compare.add_argument("--run-id", default="extraction")
+    compare.add_argument("--right-run-id")
     for action, help_text in _GRAPH_COMMANDS.items():
         command = sub.add_parser(action, help=help_text)
         command.add_argument("--database", required=True, type=Path)
@@ -199,21 +205,14 @@ def add_parser(commands):
 def _read_json(path, expected, *, limit=64 * 1024):
     """Bound host inputs and reject ambiguous keys at every object depth."""
 
-    def unique_keys(pairs):
-        values = dict(pairs)
-        if len(values) != len(pairs):
-            raise ValueError("JSON keys must occur once")
-        return values
-
-    def invalid_constant(_):
-        raise ValueError("Expected a finite JSON number")
+    from .ontology_json import loads
 
     source = nullcontext(sys.stdin.buffer) if path == Path("-") else path.open("rb")
     with source as stream:
         raw = stream.read(limit + 1)
     if len(raw) > limit:
         raise ValueError("JSON input exceeds the byte limit")
-    value = json.loads(raw, object_pairs_hook=unique_keys, parse_constant=invalid_constant)
+    value = loads(raw)
     if not isinstance(value, expected):
         raise ValueError("Unexpected JSON input type")
     return value
@@ -238,6 +237,11 @@ def handle(args):
     )
     from .ontology_tools import OntologyTools
     command = args.ontology_command
+    if command == "compare-requirements":
+        from .requirement_archive import compare_requirement_runs
+
+        return compare_requirement_runs(args.left, args.right, left_id=args.left_id, right_id=args.right_id,
+                                        run_id=args.run_id, right_run_id=args.right_run_id)
     if command == "schedule-recovery":
         from .recovery_schedule import schedule_recovery
         from .schedule_archive import write_schedule_archive

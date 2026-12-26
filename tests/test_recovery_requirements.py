@@ -13,7 +13,7 @@ from sr_adapter.recovery_requirements import (
 )
 from sr_adapter.relation_sources import read_source
 from sr_adapter.requirement_archive import (
-    inspect_requirement_archive, read_requirement_archive, write_requirement_archive,
+    compare_requirement_runs, inspect_requirement_archive, read_requirement_archive, write_requirement_archive,
 )
 from sr_adapter.requirement_binding import bind_requirement_work
 from sr_adapter.requirement_runtime import propose_requirements
@@ -124,7 +124,7 @@ def test_offline_cli_reopens_full_context(tmp_path, monkeypatch, capsys):
     assert out["total"] == 2 and out["rows"][0]["o"] == "copy"
 
 
-@pytest.mark.parametrize("mode", ["ok", "refusal", "mismatch", "partial"])
+@pytest.mark.parametrize("mode", ["ok", "refusal", "mismatch", "partial", "duplicate"])
 def test_provider_one_attempt_model_pin_and_rejections(tmp_path, mode):
     run = fixture()
     calls = []
@@ -138,13 +138,16 @@ def test_provider_one_attempt_model_pin_and_rejections(tmp_path, mode):
             return httpx.Response(403, text="not permitted")
         if mode == "partial":
             run["answer"]["claims"].append({})
+        text = json.dumps(run["answer"])
+        if mode == "duplicate":
+            text = '{"claims": [],' + text[1:]
         return httpx.Response(200, json={"status": "completed", "model": MODEL if mode != "mismatch" else "other",
             "output": [{"type": "message", "role": "assistant",
-                        "content": [{"type": "output_text", "text": json.dumps(run["answer"])}]}]})
+                        "content": [{"type": "output_text", "text": text}]}]})
 
     root = tmp_path / "out"
     args = dict(transport=httpx.MockTransport(server), execute=True, api_key="SECRET_EXAMPLE")
-    if mode in ("mismatch", "refusal"):
+    if mode in ("mismatch", "refusal", "duplicate"):
         with pytest.raises(ValueError):
             propose_requirements(run["spec"], root, **args)
         assert not (root/"requirements.sqlite").exists()
@@ -155,3 +158,32 @@ def test_provider_one_attempt_model_pin_and_rejections(tmp_path, mode):
         assert report["status"] == ("needs_review" if mode == "partial" else "complete")
     assert calls == [1]
     assert all(b"SECRET_EXAMPLE" not in p.read_bytes() for p in root.iterdir())
+
+
+
+def test_differences_preserve_edge_direction_quote_scope_and_request_pin(tmp_path, capsys):
+    original, new = tmp_path / "first", tmp_path / "second"
+    run = fixture()
+    run["spec"]["mode"] = "quote"
+    run["request_id"] = requirement_request(run["spec"])["request_id"]
+    first, second, third = run["answer"]["claims"][:3]
+    run["answer"]["claims"] = [dict(first, quote="補正時は確認が必要。"), dict(second, quote="甲と乙が代替可能。")]
+    left = write_requirement_archive(original, {"a": run})
+    next_run = deepcopy(run)
+    next_run["answer"]["claims"] = [dict(third, quote="甲と乙が代替可能。"), dict(first, quote="補正時は確認")]
+    changed = deepcopy(next_run)
+    changed["spec"]["documents"][0]["sha256"] = "c" * 64
+    changed["request_id"] = requirement_request(changed["spec"])["request_id"]
+    run["answer"]["claims"].reverse()
+    right = write_requirement_archive(new, {"a": next_run, "same": run, "changed": changed})
+    kwargs = dict(left_id=left, right_id=right, run_id="a")
+    delta = compare_requirement_runs(original, new, **kwargs)
+    assert (delta["left_edges"], delta["right_edges"], delta["common_edges"]) == (2, 2, 1)
+    assert [(c["o"], c["change"]) for c in delta["changes"]] == [
+        ("need", "evidence_changed"), ("a", "missing"), ("b", "added")]
+    assert compare_requirement_runs(original, new, **kwargs, right_run_id="same")["changes"] == []
+    with pytest.raises(ValueError, match="identical"):
+        compare_requirement_runs(original, new, **kwargs, right_run_id="changed")
+    assert main(["knowledge", "ontology", "compare-requirements", str(original), str(new),
+                 "--left-id", left, "--right-id", right, "--run-id", "a"]) == 0
+    assert json.loads(capsys.readouterr().out) == delta
