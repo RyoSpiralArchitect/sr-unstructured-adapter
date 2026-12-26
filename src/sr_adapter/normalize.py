@@ -20,6 +20,11 @@ except Exception:  # pragma: no cover - native module optional
     TextKernelError = TextKernelResult = ensure_text_kernel = None  # type: ignore
 
 
+# XML names, including namespace URIs, must round-trip byte-for-byte
+# after decoding. NFKC can collapse distinct selectors into the same path.
+_OPAQUE_ATTRS = frozenset({"xml_path", "xml_attribute", "xml_selector"})
+
+
 _TYPE_TO_CODE = {
     "paragraph": 0,
     "heading": 1,
@@ -91,7 +96,7 @@ def _normalize_block_py(block: Block) -> Block:
         return clone_model(block)
     text = _normalise_text_py(block.text)
     attrs = {
-        key: _normalise_text_py(value) if isinstance(value, str) else value
+        key: _normalise_text_py(value) if isinstance(value, str) and key not in _OPAQUE_ATTRS else value
         for key, value in block.attrs.items()
     }
     spans = block.spans
@@ -147,7 +152,7 @@ class NativeTextNormalizer:
             payloads.append((text_bytes, type_code, allow_infer, block.confidence))
             payload_sizes.append(len(text_bytes))
             for key, value in list(block.attrs.items()):
-                if isinstance(value, str):
+                if isinstance(value, str) and key not in _OPAQUE_ATTRS:
                     attr_nfkc = unicodedata.normalize("NFKC", value)
                     attr_bytes = attr_nfkc.encode("utf-8")
                     payloads.append((attr_bytes, _TYPE_TO_CODE["other"], False, block.confidence))

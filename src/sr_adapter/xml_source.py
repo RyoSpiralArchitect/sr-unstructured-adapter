@@ -2,10 +2,25 @@
 """Bounded XML reading. Paths are exact identifiers, never XPath expressions."""
 from collections import Counter
 from pathlib import Path
+import re
 from xml.etree import ElementTree as ET
 
 MAX_BYTES = 8 * 1024 * 1024
+MAX_PROJECTION_BYTES = 16 * 1024 * 1024
 _SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+
+
+class ProjectionBudget:
+    """Bound repeated field values and locators before accumulating an output."""
+
+    def __init__(self):
+        self.size = self.fields = 0
+
+    def add(self, strings, *, separators=0):
+        self.fields += 1
+        self.size += separators + sum(len(s.encode("utf-8")) for s in strings)
+        if self.size > MAX_PROJECTION_BYTES or self.fields > 100_000:
+            raise ValueError("XML projection exceeds 16 MiB or 100,000 fields")
 
 
 class _Builder(ET.TreeBuilder):
@@ -34,6 +49,10 @@ def xml_root(data):
     if type(data) is not bytes or not 0 < len(data) <= MAX_BYTES:
         raise ValueError("Supply a nonempty XML document of at most 8 MiB")
     try:
+        # Expat's byte parser treats UTF8 differently from UTF-8. Decode
+        # that alias strictly before invoking the same bounded builder.
+        if re.match(rb"""(?:\xef\xbb\xbf)?<\?xml\s+[^?]*?\bencoding\s*=\s*(['"])utf8\1""", data, re.I):
+            data = data.decode("utf-8-sig")
         return ET.fromstring(data, parser=ET.XMLParser(target=_Builder()))
     except (ET.ParseError, LookupError, UnicodeError) as exc:
         raise ValueError("Invalid XML document or unsupported encoding") from exc
@@ -94,11 +113,9 @@ def xml_fields(data, *, selectors=None):
             return result
     root = xml_root(data)
     wanted, visited = set(selectors or ()), set()
-    result, size = [], 0
+    result, budget = [], ProjectionBudget()
     for value, location in _walk(root, f"/{root.tag}[1]", not wanted, wanted, visited):
-        size += len(value.encode()) + sum(len(v.encode()) for v in location.values())
-        if size > 16 * 1024 * 1024 or len(result) >= 100_000:
-            raise ValueError("XML projection exceeds 16 MiB or 100,000 fields")
+        budget.add((value, *location.values()))
         result.append((value, location))
     if wanted != visited:
         raise ValueError("XML selection did not match every requested path")
