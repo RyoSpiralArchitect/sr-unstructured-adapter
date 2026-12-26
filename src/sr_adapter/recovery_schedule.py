@@ -259,6 +259,60 @@ def _nominal(jobs, windows):
     return spans, durations, {"nominal": durations}
 
 
+def _intersection(left, right):
+    """Intersect sorted sets of inclusive *start* ranges, including isolated starts."""
+    merged = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        a, b = left[i]
+        x, y = right[j]
+        if max(a, x) <= min(b, y):
+            merged.append((max(a, x), min(b, y)))
+        if b <= y:
+            i += 1
+        else:
+            j += 1
+    return merged
+
+
+def _scenarios(jobs, windows, start, horizon, scenarios, select):
+    """Intersect feasible starts per scenario; retain correlated actor loads."""
+    spans, fixed, durations = _nominal(jobs, windows)
+    if type(scenarios) is not dict or not 1 <= len(scenarios) <= 16 or "nominal" in scenarios:
+        raise ValueError("Supply 1..16 named stress scenarios in addition to nominal")
+    if select is not None and _id(select) != "nominal" and select not in scenarios:
+        raise ValueError("Unknown selected scenario")
+    for name, values in scenarios.items():
+        _id(name)
+        if type(values) is not dict or not values or values.keys() - {"minutes", "availability"}:
+            raise ValueError("Use minutes or availability overrides")
+        adjustments = values.get("minutes", {})
+        changes = values.get("availability", {})
+        if (type(adjustments) is not dict or adjustments.keys() - jobs.keys()
+                or type(changes) is not dict or changes.keys() - windows.keys()):
+            raise ValueError("Scenario must refer to offered actions and actors")
+        offices = {**windows, **_windows(start, changes, set(changes), horizon)}
+        times = dict(fixed)
+        for key, pair in adjustments.items():
+            if type(pair) is not list or len(pair) != 2:
+                raise ValueError("Use inclusive [min, max] work minutes")
+            low, high = (_count(n, 525600, positive=True) for n in pair)
+            if low > high:
+                raise ValueError("Duration bounds are reversed")
+            times[key] = (low, high)
+        if select is not None and name != select:
+            continue
+        durations[name] = times
+        for key, job in jobs.items():
+            slots = _starts(job, offices[job["actor"]], times[key][1])
+            spans[key] = slots if select else _intersection(spans[key], slots)
+    if select is not None:
+        durations = {select: durations[select]}
+    bounds = {k: (min(s[k][0] for s in durations.values()), max(s[k][1] for s in durations.values()))
+              for k in jobs}
+    return spans, bounds, durations
+
+
 def _placement(selected, jobs, start, solution, bounds, resources):
     ready, starts = solution
     affected, loads, peak = resources
@@ -353,7 +407,8 @@ def _schedule(request, build):
     return report("minimum" if winners else "no_solution")
 
 
-def schedule_recovery(actions, *, observed_at, as_of, availability, planning, eligibility, max_orders=4096):
+def schedule_recovery(actions, *, observed_at, as_of, availability, planning, eligibility, max_orders=4096,
+                      scenarios=None, select=None):
     """Schedule the host's complete reviewed work requirements.
 
     Each action occupies one actor, within availability, after all its
@@ -361,9 +416,19 @@ def schedule_recovery(actions, *, observed_at, as_of, availability, planning, el
     inclusive. Expiration at the common ready instant is too late. A relative
     lifetime starts on completion. All times are aligned to whole minutes.
     An empty set of requirements allows the empty plan.
+
+    Optional scenarios add named duration intervals and availability
+    overrides. Unless select names a single case, one set of actions,
+    starts and a common release must be safe for nominal and every supplied
+    case. Earlier finishes can also expire earlier. Load is bounded per
+    actor within each scenario, then maximized over the scenarios.
     """
     request = dict(actions=actions, observed_at=observed_at, as_of=as_of, availability=availability,
                    planning=planning, eligibility=eligibility, max_orders=max_orders)
+    if scenarios is not None:
+        request.update(scenarios=scenarios, select=select)
+    elif select is not None:
+        raise ValueError("A single-case selection needs scenarios")
     try:
         raw = canonical_json(request)
         frozen = json.loads(raw)
@@ -373,6 +438,8 @@ def schedule_recovery(actions, *, observed_at, as_of, availability, planning, el
         raise ValueError("Supply at most 2 MiB of lossless JSON scheduling inputs")
 
     def build(jobs, windows, start, horizon):
+        if "scenarios" in frozen:
+            return _scenarios(jobs, windows, start, horizon, frozen["scenarios"], frozen["select"])
         return _nominal(jobs, windows)
 
     return _schedule(frozen, build)

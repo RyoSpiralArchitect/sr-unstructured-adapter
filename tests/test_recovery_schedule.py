@@ -112,3 +112,59 @@ def test_empty_plan_and_reject_partial_definitions():
     for bad in (job("a", 0), job("a", 2, after=["a"]), job("a", 2, earliest=at(2).replace("00Z", "01Z"))):
         with pytest.raises(ValueError):
             run([bad])
+
+
+def _robust(actions, scenarios, *, groups=None, select=None, **opts):
+    return schedule_recovery(actions, observed_at=at(0), as_of=at(90),
+                             availability={j["actor_id"]: [[at(0), at(90)]] for j in actions},
+                             planning={"requires_any": groups or [[j["id"]] for j in actions], **opts},
+                             eligibility="reviewed", scenarios=scenarios, select=select)
+
+
+def test_shorter_approval_can_be_worse_than_its_longest_duration():
+    tasks = [job("a", 30, valid_for=25), job("b", 5, "Y", after=["a"])]
+    assert run(tasks)["status"] == "minimum"
+    stressed = {"variable": {"minutes": {"a": [10, 30]}}}
+    result = _robust(tasks, stressed)
+    assert verify_schedule(result)["status"] == "no_solution"
+    assert result["rejected_orders"] == {"lifetime": 1}
+    tasks[0]["valid_for"] = 26
+    plan, = _robust(tasks, stressed, not_before=at(60))["frontier"]
+    assert plan["ready_at"] == at(60)
+    first = plan["timeline"][0]
+    assert first["start"] == at(25) and first["earliest_finish"] == at(35) and first["latest_finish"] == at(55)
+
+
+def test_stress_compares_shared_and_scenario_specific_alternatives():
+    tasks = [job("a", 10), job("b", 20, "Y")]
+    scenario = {"X-away": {"availability": {"X": []}}, "Y-away": {"availability": {"Y": []}}}
+    groups = [["a", "b"]]
+    assert _robust(tasks, scenario, groups=groups)["status"] == "no_solution"
+    for case, choice in (("X-away", "b"), ("Y-away", "a"), ("nominal", "a")):
+        assert _robust(tasks, scenario, groups=groups, select=case)["frontier"][0]["changes"] == [choice]
+    tasks.append(job("backup", 35, "Z"))
+    groups[0].append("backup")
+    only, = _robust(tasks, scenario, groups=groups)["plans"]
+    assert only["changes"] == ["backup"]
+
+
+def test_duration_calendars_correlate_with_load_and_occupancy():
+    # No case needs 60 worker minutes. A fixed order still reserves a 60-minute horizon.
+    tasks = [job("a", 10), job("b", 10)]
+    stress = {"slow-a": {"minutes": {"a": [30, 30]}}, "slow-b": {"minutes": {"b": [30, 30]}}}
+    plan, = _robust(tasks, stress, max_actor_minutes=40)["frontier"]
+    assert plan["ready_at"] == at(60) and plan["cost"]["peak_minutes"] == 40
+    assert _robust(tasks, stress, max_actor_minutes=39)["status"] == "no_solution"
+    # Intersect feasible starting times. A shorter open window in a fast case need not exclude a common start.
+    stress = {"short": {"minutes": {"a": [10, 10]}, "availability": {"X": [[at(0), at(10)]]}}}
+    assert _robust([job("a", 30)], stress)["frontier"][0]["ready_at"] == at(30)
+
+
+@pytest.mark.parametrize("scenario", [
+    {}, {"nominal": {"minutes": {}}}, {"bad": {"minutes": {"b": [1, 2]}}},
+    {"bad": {"availability": {"Z": []}}}, {"bad": {"minutes": {"a": [True, 5]}}},
+    {"bad": {"minutes": {"a": [10, 5]}}}, {"bad": {"minutes": {"a": [1]}}},
+])
+def test_bad_stress_inputs(scenario):
+    with pytest.raises(ValueError):
+        _robust([job("a", 1)], scenario)
