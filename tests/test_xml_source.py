@@ -98,3 +98,11 @@ def test_saved_selection_replayed_offline(tmp_path, monkeypatch):
         files = dict(con.execute("SELECT path,data FROM sro_files WHERE archive_id=?", (result["archive_id"],)))
     assert any(json.loads(v)["xml_selectors"] == selection for k, v in files.items() if k.endswith("/extraction.json"))
 
+
+def test_overlapping_selectors_keep_cdata_once_and_respect_parent_space():
+    data = ('<r xmlns="urn:procurement" xml:space="preserve">'
+            '<step><![CDATA[文書 < A]]><note> </note> or B</step>skip this<step>other</step></r>').encode("utf-16")
+    path = "/{urn:procurement}r[1]/{urn:procurement}step[1]"
+    fields = xml_fields(data, selectors=[path + "/{urn:procurement}note[1]", path])
+    assert [(value, meta["kind"]) for value, meta in fields] == [
+        ("文書 < A", "xml_text"), (" ", "xml_text"), (" or B", "xml_tail")]
