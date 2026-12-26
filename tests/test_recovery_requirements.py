@@ -124,7 +124,7 @@ def test_offline_cli_reopens_full_context(tmp_path, monkeypatch, capsys):
     assert out["total"] == 2 and out["rows"][0]["o"] == "copy"
 
 
-@pytest.mark.parametrize("mode", ["ok", "refusal", "mismatch", "partial"])
+@pytest.mark.parametrize("mode", ["ok", "refusal", "mismatch", "partial", "duplicate"])
 def test_provider_one_attempt_model_pin_and_rejections(tmp_path, mode):
     run = fixture()
     calls = []
@@ -138,13 +138,16 @@ def test_provider_one_attempt_model_pin_and_rejections(tmp_path, mode):
             return httpx.Response(403, text="not permitted")
         if mode == "partial":
             run["answer"]["claims"].append({})
+        text = json.dumps(run["answer"])
+        if mode == "duplicate":
+            text = '{"claims": [],' + text[1:]
         return httpx.Response(200, json={"status": "completed", "model": MODEL if mode != "mismatch" else "other",
             "output": [{"type": "message", "role": "assistant",
-                        "content": [{"type": "output_text", "text": json.dumps(run["answer"])}]}]})
+                        "content": [{"type": "output_text", "text": text}]}]})
 
     root = tmp_path / "out"
     args = dict(transport=httpx.MockTransport(server), execute=True, api_key="SECRET_EXAMPLE")
-    if mode in ("mismatch", "refusal"):
+    if mode in ("mismatch", "refusal", "duplicate"):
         with pytest.raises(ValueError):
             propose_requirements(run["spec"], root, **args)
         assert not (root/"requirements.sqlite").exists()

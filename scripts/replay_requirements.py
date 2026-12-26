@@ -146,6 +146,15 @@ def _decision(result):
         result["frontier"], key=lambda p: p["changes"])
 
 
+def _matched_work(result, rubric, instruction):
+    from requirement_rubric import compare
+
+    match = compare(result, rubric)
+    if match["missed"] or match["issues"] or match["unlisted"] or match["wrong_unit_claims"]:
+        raise EvidenceGap("instruction not fully supported: " + instruction)
+    return sorted({n for claims in match["matched"].values() for n in claims})
+
+
 def _rebuild(name, context, resources, archive, db, calendar, stage, *, include_work):
     # Select the applicable source revision, not the answer for the case.
     if context["jurisdiction"] == "JP":
@@ -170,15 +179,13 @@ def _rebuild(name, context, resources, archive, db, calendar, stage, *, include_
         return {**trace, "status": "host_instruction_required"}
     instruction = mode + "." + work
     result = archive["checked"][instruction]
-    match = compare(result, reference()[work])
-    if match["missed"] or match["issues"] or match["unlisted"] or match["wrong_unit_claims"]:
-        raise EvidenceGap("instruction not fully supported: " + instruction)
+    accepted = _matched_work(result, reference()[work], instruction)
     schedule = resources["schedule"]
     binding = bind_requirement_work(
         db, expected_id=archive["archive_id"], run_id=instruction,
-        accepted=[r["claim"] for r in result["claims"]], active_guards=guards, offered=list(schedule), complete=True,
+        accepted=accepted, active_guards=guards, offered=list(schedule), complete=True,
     )
-    actions = [dict(id=k, actor_id=r["actor_id"], minutes=r["minutes"], at=r["at"], affects=binding["affects"][k])
+    actions = [dict(r, id=k, affects=binding["affects"][k])
                for k, r in schedule.items()]
     planning = {**binding["planning"], **gates}
     clauses = planning.pop("requires_any", [])
@@ -257,7 +264,8 @@ def main():
     result, plans = replay(db, pin, opts.root/"inputs/snapshot")
     refs = {run: {"archive_id": pin, "run_id": run} for case in plans.values() for run in case["evidence"]}
     opts.out.mkdir(exist_ok=False, parents=True)
-    result["planning_id"] = write_recovery_archive(opts.out/"plans.sqlite", cases=plans, evidence=refs)
+    result["planning_id"] = (write_recovery_archive(opts.out/"plans.sqlite", cases=plans, evidence=refs)
+                             if plans else None)
     (opts.out / "replay.json").write_bytes(canonical_json(result))
     for key, row in result["stages"].items():
         print(key, row["counts"])

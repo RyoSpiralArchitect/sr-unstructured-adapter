@@ -119,3 +119,19 @@ def test_unmodelled_sibling_or_nested_scopes_are_not_flattened():
     columns = JP.replace(b"</ItemSentence>", b"<Column><Sentence>extra</Sentence></Column></ItemSentence>")
     with pytest.raises(ValueError, match="sentence"):
         extract_legislation(columns, selectors=["article-2_3-1-2"])
+
+
+@pytest.mark.parametrize(("tag", "attr"), [(b"MainProvision", b'Hide="1"'), (b"Chapter", b'Hide="true"'),
+                                         (b"Chapter", b'Delete=" true "'), (b"Article", b'Hide="yes"'),
+                                         (b'Item Num="2"', b'Delete="1"'), (b"Sentence", b'Hide="1"')])
+def test_jp_rejects_unavailable_ancestors_and_selected_text(tag, attr):
+    changed = JP.replace(b"<" + tag, b"<" + tag + b" " + attr, 1)
+    with pytest.raises(ValueError, match="Unavailable"):
+        extract_legislation(changed, selectors=["article-2_3-1-2"])
+
+
+def test_jp_hidden_sibling_does_not_hide_a_visible_item():
+    changed = JP.replace(b'<Chapter>', b'<Chapter Hide="false" Delete="0">').replace(
+        b'<Item Num="1">', b'<Item Num="1" Hide="1">')
+    key = "article-2_3-1-2"
+    assert extract_legislation(changed, selectors=[key])["passages"][key]["lines"] == ["乙"]

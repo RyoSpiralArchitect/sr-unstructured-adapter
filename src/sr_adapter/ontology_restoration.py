@@ -8,7 +8,7 @@ Neither operation writes data or manufactures a new grant.
 from collections import defaultdict, deque
 import json
 
-from .approval_authority import scope_key
+from .approval_authority import _visible_grants, scope_key
 from .approval_history import (
     SCOPED_EVENT_FIELDS, HistoryLimit, RejectedAction, _declaration, _replay, validate_event,
 )
@@ -72,10 +72,14 @@ def _roots(proof, selected):
     """Include parallel consumers, even if a different blocked witness was shown."""
     result = proof.result
     roots = {scope_key(selected): None}
-    forward = _distances(result["edges"], result["source_id"], "source_id", "target_id")
-    reverse = _distances(result["edges"], result["target_id"], "target_id", "source_id")
+    # Like the route walker, stop on first arrival. A query returning
+    # to its own starting point still needs a nonempty path.
+    source, target = result["source_id"], result["target_id"]
+    edges = [e for e in result["edges"] if source == target or e["source_id"] != target]
+    forward = _distances(edges, source, "source_id", "target_id")
+    reverse = _distances(edges, target, "target_id", "source_id")
     bound = result["max_hops"]
-    for edge in result["edges"]:
+    for edge in edges:
         spec = proof.consumers.get(edge["id"], {})
         if ("requires" not in spec or spec["principal_id"] != selected["principal_id"]
                 or spec["operation_id"] != selected["operation_id"]
@@ -181,6 +185,7 @@ class RestorationSearch:
         self.policy, self.rules, self.walk = policy, rules, walk
         self.selected, self.signer = replay[0]["scope"], signer
         self.histories = {**replay[2], scope_key(self.selected): replay[0]}
+        self.approvals = replay[3]
         self.at = instant(replay[0]["as_of"])
         self.observed = {_key(event): event for audit in self.histories.values() for event in audit["events"]}
         self.prefix = {key: {k: e[k] for k in SCOPED_EVENT_FIELDS} for key, e in self.observed.items()}
@@ -200,7 +205,29 @@ class RestorationSearch:
                   "historical": self._historical(dependencies({}))}
         if proposed:
             result["forward"] = self._forward(dependencies(proposed), proposed, work)
+            self._prefix_gates(result["forward"])
         return result
+
+    def _prefix_gates(self, forward):
+        """Connect grants starting after observation to earlier decisions.
+
+        Append scenarios require the entire history at observation. No
+        future events can enter this baseline. Each trial has a separate
+        replay that also accounts for its proposed events.
+        """
+        if self.approvals is None:
+            return
+        horizon = instant(forward["as_of"])
+        ledger = self.policy["authority_graph"]["grants"]
+        chains = {parent for key in self.proof.seeds for parent in ledger[key]["chain"]}
+        if not any("approval_requirement" in ledger[k] and self.at < instant(ledger[k]["starts_at"]) <= horizon
+                   for k in chains):
+            return
+        visible = _visible_grants(ledger, chains, horizon, self.approvals)
+        for key, grant in visible.items():
+            if "approval_check" in grant and self.at < instant(grant["starts_at"]) <= horizon:
+                gate = self.proof.gate(grant["approval_check"], seed=True)
+                forward.setdefault("prefix_gates", {})[key] = gate
 
     def _trial(self, at, events, proposed=None):
         proposed = proposed or {}
