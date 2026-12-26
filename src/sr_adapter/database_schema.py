@@ -21,7 +21,7 @@ _KEY = "sr_snapshot_id"
 
 def _registry():
     from . import approval_history, local_ontology, ontology_graphs, ontology_ingest, ontology_reread
-    from . import ontology_routes, recovery_archive, relation_receiver, requirement_archive, schedule_archive
+    from . import ontology_routes, recovery_archive, recovery_study, relation_receiver, requirement_archive, schedule_archive
 
     fixed = {
         **local_ontology._SCHEMA, **ontology_ingest._RUN_SCHEMA, **relation_receiver._SCHEMA,
@@ -37,6 +37,7 @@ def _registry():
                                 "payload_json TEXT NOT NULL, PRIMARY KEY(package_id, kind, record_id))",
     }
     archives = [recovery_archive._TABLES, requirement_archive._TABLES, schedule_archive._TABLES]
+    archives.append(recovery_study._TABLES)
     for tables in archives:
         fixed.update({name: f"CREATE TABLE {name}({sql}) WITHOUT ROWID" for name, sql in tables.items()})
     return fixed, archives, [local_ontology._SCHEMA, ontology_ingest._RUN_SCHEMA, relation_receiver._SCHEMA]
@@ -51,6 +52,7 @@ def _layout(names, shapes):
     """Return validated DDL and table families with a snapshot discriminator."""
     fixed, archives, catalogs = _registry()
     if (not names or set(names) != (names & fixed.keys()) | shapes.keys()
+            or ("study_metadata" in names and not all(group.keys() <= names for group in archives))
             or any(names.intersection(group) and not group.keys() <= names for group in archives + catalogs)
             or (names & {"srr_snapshots", "sro_snapshots"} and "sr_relation_datasets" not in names)):
         raise ValueError("Supply only complete, recognized SR tables")
@@ -154,9 +156,10 @@ def catalog(db):
         _verify_ontologies(db, schema)
     # Never bless already-corrupted projections with a fresh transport
     # identity. Verify archive semantics inside the same read transaction.
-    from . import recovery_archive, requirement_archive, schedule_archive
+    from . import recovery_archive, recovery_study, requirement_archive, schedule_archive
 
-    for archive in (requirement_archive, recovery_archive, schedule_archive):
+    checks = (recovery_study,) if "study_metadata" in schema else (requirement_archive, recovery_archive, schedule_archive)
+    for archive in checks:
         if archive._TABLES.keys() <= schema.keys():
             archive._read(db)
     return tables

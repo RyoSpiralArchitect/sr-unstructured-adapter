@@ -1,0 +1,131 @@
+"""A complete run with disjoint planning / comparison identities and real indexed joins."""
+from contextlib import closing
+from copy import deepcopy
+import json
+import sqlite3
+
+import pytest
+
+from sr_adapter.cli import main
+from sr_adapter.portable_database import export_database, open_replica
+from sr_adapter.recovery_plans import plan_recovery
+from sr_adapter.recovery_schedule import schedule_recovery
+from sr_adapter.recovery_study import read_recovery_study, trace_recovery, write_recovery_study
+from sr_adapter.requirement_archive import write_requirement_archive
+from sr_adapter.requirement_binding import bind_requirement_work
+from sr_adapter.requirement_review import review_requirement_run
+from test_recovery_requirements import fixture
+from test_recovery_schedule import at
+
+
+def rubric(run):
+    return [dict(s=r["s"], p=r["p"], o=r["o"], units=[r["unit"]], cues=["甲"]) for r in run["answer"]["claims"]]
+
+
+@pytest.fixture
+def study(tmp_path):
+    parent = tmp_path/"req"
+    runs = {"policy": fixture("primary"), "work": fixture()}
+    req_id = write_requirement_archive(parent, runs)
+    accepted = bind_requirement_work(parent, expected_id=req_id, run_id="work", complete=True,
+                                     active_guards=["fix"], offered=["a", "b"], accepted=list(range(1, 7)))
+    jobs = [dict(id="a", actor_id="x", minutes=5, affects=["book"]),
+            dict(id="b", actor_id="x", minutes=8, affects=["copy"])]
+    inputs = dict(source_run="policy", source_claims=[1], binding=accepted, guards=["fix"])
+    times = dict(observed_at=at(0), as_of=at(60), planning=accepted["planning"])
+    search = plan_recovery([dict(row, at=at(row["minutes"])) for row in jobs], **times,
+                           evaluate=lambda ids, ready: {"outcome": "reachable" if ids else "blocked"})
+    cases = {"example": dict(search=search, inputs=inputs, evidence=[])}
+    result = schedule_recovery(jobs, **times, eligibility="reviewed", availability={"x": [[at(0), at(60)]]})
+    comparison = fixture("primary")
+    comparison["answer"]["claims"][0]["s"] = "book"
+    return dict(runs=runs, cases=cases, evidence={}, schedules={"schedule": result}, schedule_cases={"schedule": "example"},
+                comparisons={"repeat": comparison},
+                expectations={k: rubric(runs["policy"]) for k in ("policy", "work", "repeat")})
+
+
+def test_trace_reproduces_current_choices_and_source_links(tmp_path, study, capsys):
+    path = tmp_path/"study"
+    pin = write_recovery_study(path, **study)
+    assert write_recovery_study(tmp_path/"again", **study) == pin
+    data = read_recovery_study(path, expected_id=pin)
+    assert data["cases"] == 1 and data["runs"] == 3
+    assert data["scores"]["repeat"]["strict"] == 5
+    assert data["requirement_id"] != data["planning_input_id"]
+    trace = trace_recovery(path, expected_id=pin, schedule="schedule", plan_no=1)
+    assert trace["steps"][0]["action_id"] == "a" and trace["affected"] == ["book", "copy"]
+    assert [c["claim_no"] for c in trace["instruction"]] == [1, 2, 4, 6]
+    assert len(trace["source"]) == 1 and trace["source"][0]["layer"] == "primary"
+    assert all(c["passage"][c["start_cp"]:c["end_cp"]] == c["quote"] for c in trace["instruction"])
+    with pytest.raises(ValueError, match="plan number"):
+        trace_recovery(path, expected_id=pin, schedule="schedule", plan_no=3)
+    with pytest.raises(ValueError, match="identifier"):
+        read_recovery_study(path, expected_id=data["requirement_id"])
+    assert main(["knowledge", "ontology", "inspect-schedule", "--database", str(path),
+                 "--archive-id", data["schedule_id"], "--schedule", "schedule"]) == 0
+    assert json.loads(capsys.readouterr().out)["simulation"] == study["schedules"]["schedule"]
+    pytest.importorskip("pyarrow")
+    replica = tmp_path/"replica"
+    receipt = export_database(path, replica)
+    assert main(["knowledge", "ontology", "trace-recovery", "--database", str(replica),
+                 "--replica-id", receipt["archive_id"], "--archive-id", pin, "--schedule", "schedule",
+                 "--plan-no", "1"]) == 0
+    assert json.loads(capsys.readouterr().out) == trace
+    with open_replica(replica, expected_id=receipt["archive_id"]) as local:
+        assert read_recovery_study(local, expected_id=pin) == data
+
+
+def test_wrong_subject_reopens_passage_without_repair(tmp_path, study, capsys):
+    db = tmp_path/"study"
+    pin = write_recovery_study(db, **study)
+    req_id = read_recovery_study(db, expected_id=pin)["requirement_id"]
+    ref = study["expectations"]["repeat"]
+    dest = tmp_path/"rubric.json"
+    dest.write_text(json.dumps(ref))
+    assert main(["knowledge", "ontology", "review-requirements", str(dest), "--database", str(db),
+                 "--archive-id", req_id, "--run-id", "repeat"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["score"]["strict"] == 5
+    hit, = report["near_misses"]
+    assert hit["field"] == "subject" and hit["expected"]["s"] == "fix" and hit["observed"]["s"] == "book"
+    assert hit["evidence"]["text"] == hit["observed"]["quote"]
+    assert review_requirement_run(db, expected_id=req_id, run_id="repeat", rubric=ref, offset=1)["near_misses"] == []
+    for rows in (ref + [ref[0]], [dict(ref[0], cues=["not present"])], [dict(ref[0], units=["U002"])],
+                 [dict(ref[0], s="unknown")], [dict(ref[0], cues=[""])], [dict(ref[0], cues=[])]):
+        with pytest.raises(ValueError):
+            review_requirement_run(db, expected_id=req_id, run_id="repeat", rubric=rows)
+
+
+@pytest.mark.parametrize("change", ["comparison", "source", "gate", "work", "incomplete", "reference", "coverage"])
+def test_sources_and_gates_must_match_the_reviewed_plan(tmp_path, study, change):
+    inputs = study["cases"]["example"]["inputs"]
+    if change == "comparison":
+        inputs["source_run"] = "repeat"
+    if change == "source":
+        inputs["source_run"] = "work"
+    if change == "work":
+        inputs["binding"]["accepted"] = [1, 2, 3, 4, 5]
+    if change == "incomplete":
+        study["expectations"]["work"].pop()
+    if change == "reference":
+        inputs["source_claims"] = [True]
+    if change in ("gate", "coverage"):
+        request = deepcopy(study["schedules"]["schedule"]["request"])
+        if change == "gate":
+            request["eligibility"] = "undetermined"
+        else:
+            request["planning"]["requires_any"] = [["a"]]
+        study["schedules"]["schedule"] = schedule_recovery(**request)
+    with pytest.raises(ValueError):
+        write_recovery_study(tmp_path/"bad", **study)
+    assert not (tmp_path/"bad").exists()
+
+
+@pytest.mark.parametrize("table", ["study_match", "study_case_claim", "study_difference", "study_schedule"])
+def test_missing_link_is_not_a_new_search(tmp_path, study, table):
+    path = tmp_path/"study"
+    pin = write_recovery_study(path, **study)
+    with closing(sqlite3.connect(path)) as con, con:
+        assert con.execute(f"DELETE FROM {table}").rowcount
+    with pytest.raises(ValueError, match="projection|identifier"):
+        read_recovery_study(path, expected_id=pin)
