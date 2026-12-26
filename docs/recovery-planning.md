@@ -162,3 +162,34 @@ and single-term list definitions. It preserves context and refuses
 unsupported structures such as interleaved UK leads. The working-day
 counter needs explicit coverage through the next working day. Presence
 of all years in a holiday feed cannot establish that every date was supplied.
+
+## Returning a model suggestion
+
+The host can give a model a bounded table of certified costs. Every case
+reference binds the case name, the search and the host-supplied archive
+or proof digest. This distinguishes equal plans from separate cases.
+The table uses whole minutes when all elapsed times are exact minutes
+and microseconds otherwise. Read the column names. Up to 32 cases and
+16 rows per case are shown by default, with truncation reported.
+
+```python
+from sr_adapter.recovery_archive import read_recovery_archive
+from sr_adapter.recovery_context import pack_recovery_context, resolve_recovery_selection
+
+archive = read_recovery_archive("public-demo/recovery.sqlite")
+scope = archive["archive_id"]  # Check against a separately saved ID in a deployment.
+case = "jp-decline"
+search = archive["cases"][case]["search"]
+packet = pack_recovery_context({case: search}, scope_id=scope)
+# Simulate a suggestion. Only the reference and action IDs come from the model.
+chosen = resolve_recovery_selection(
+    search, scope_id=scope, case_id=case,
+    reference=packet["cases"][case]["reference"], changes=["first", "second"],
+)
+assert chosen["plan"]["cost"]["peak_minutes"] == 12
+```
+
+Pass `reported_cost` in the original four-key format with `elapsed_us`
+for an additional equality check. The resolver reads the authoritative
+costs back from the verified search. It never creates an event. Keep
+source citations and domain checks separate from this numeric packet.

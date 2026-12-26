@@ -57,6 +57,8 @@ PLANNING_GUIDANCE = (
     " For a planned forward search compare the certified frontier, not just the fewest-change plans. "
     "Minimize changes, elapsed_us (divide by 60000000 for minutes), peak_minutes per actual actor, "
     "and impact_count of distinct declared targets. total_minutes is diagnostic. Report ties. "
+    "An omitted optional cap imposes no extra limit. Explicitly missing required evidence leaves the "
+    "decision undetermined. Elapsed time includes waiting, even for zero changes. "
     "Work, impact propagation and limits are host assumptions, never original policy. "
     "Only the offered time slots were compared. Both ready_at and as_of must pass, not every instant between. "
     "Pruned sets were not replayed. If frontier_count exceeds the displayed rows disclose truncation. "
