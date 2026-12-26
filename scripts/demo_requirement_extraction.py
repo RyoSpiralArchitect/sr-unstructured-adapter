@@ -6,6 +6,7 @@ from pathlib import Path
 from requirement_rubric import identity_reference, key, reference
 from requirement_sources import experiments, identity_experiments, minimize, src
 from sr_adapter.knowledge import sha256
+from sr_adapter.ontology_json import loads
 from sr_adapter.recovery_requirements import MODEL, requirement_request
 from sr_adapter.tables import canonical_json
 
@@ -43,9 +44,10 @@ def main():
     sources.add_argument("--fields", type=Path, help="Pinned minimised primary fields")
     sources.add_argument("--raw", type=Path, help="Private saved original inputs")
     args = parser.parse_args()
-    fields = minimize(args.raw) if args.raw else json.loads(args.fields.read_bytes())
+    fields = minimize(args.raw) if args.raw else loads(args.fields.read_bytes())
     files = prepare(args.snapshot, fields, mode=args.mode)
     args.output.mkdir(parents=True, exist_ok=False)
+    (args.output / "fields.json").write_bytes(canonical_json(fields))
     for name, data in files.items():
         (args.output / name).write_bytes(data)
     print(sha256(files["plan.json"]), "0 requests sent")

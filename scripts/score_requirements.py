@@ -1,11 +1,12 @@
 """Rebuild each fixed request, archive the submitted answers and score only read-back claims."""
 import argparse
-import json
 from pathlib import Path
 
 from demo_requirement_extraction import prepare
 from requirement_rubric import compare
 from sr_adapter.knowledge import sha256
+from sr_adapter.ontology_json import loads
+from sr_adapter.ontology_question import question_response
 from sr_adapter.recovery_requirements import MODEL, requirement_request
 from sr_adapter.requirement_archive import read_requirement_archive, write_requirement_archive
 from sr_adapter.tables import canonical_json
@@ -13,27 +14,65 @@ from sr_adapter.tables import canonical_json
 MODES = ("quote", "passage", "identity")
 
 
+def read_submission(folder, tag, request):
+    """Check a single CLI execution or the earlier flat experiment export."""
+    tagged = folder / tag
+    flat = [folder / (tag + ext) for ext in (".answer.json", ".receipt.json")]
+    cli = tagged.exists()
+    if cli:
+        if any(p.exists() for p in flat):
+            raise ValueError("Ambiguous extraction layout")
+        answer = (tagged / "answer.json").read_bytes()
+        receipt = loads((tagged / "receipt.json").read_bytes())
+        raw = (tagged / "response.json").read_bytes()
+        envelope = loads(raw)
+        if (type(receipt) is not dict or type(envelope) is not dict or receipt.get("source") != "openai"
+                or type(receipt.get("submitted_requests")) is not int or receipt["submitted_requests"] != 1
+                or receipt.get("http_status") != 200 or receipt.get("response_sha256") != sha256(raw)
+                or (tagged / "request.json").read_bytes() != canonical_json(request["wire"])
+                or envelope.get("model") != MODEL or canonical_json(question_response(envelope)) != answer):
+            raise ValueError("Mismatched CLI extraction")
+    else:
+        answer = flat[0].read_bytes()
+        receipt = loads(flat[1].read_bytes())
+        if (type(receipt) is not dict or receipt.get("tag") != tag or receipt.get("returned_model") != MODEL
+                or receipt.get("http") != 200 or receipt.get("outcome") != "completed"):
+            raise ValueError("Mismatched experiment receipt")
+    if (receipt.get("model") != MODEL or receipt.get("status") != "complete"
+            or receipt.get("answer_sha256") != sha256(answer) or receipt.get("request_id") != request["request_id"]
+            or receipt.get("wire_sha256") != request["wire_sha256"]):
+        raise ValueError("Mismatched or incomplete extraction")
+    usage = receipt.get("usage")
+    if type(usage) is not dict or (cli and type(envelope.get("usage")) is not dict):
+        raise ValueError("Missing extraction usage")
+    for key in ("input_tokens", "output_tokens", "total_tokens"):
+        value = usage.get(key)
+        if type(value) is not int or value < 0 or (cli and envelope["usage"].get(key) != value):
+            raise ValueError("Missing or inconsistent extraction usage")
+    return loads(answer), receipt
+
+
 def read_inputs(root):
     snapshot = root / "inputs/snapshot"
-    fields = json.loads((root / "inputs/fields.json").read_bytes())
+    # Older bundles store the shared selection once. Current CLI preparation
+    # also writes the minimised fields beside each set of frozen requests.
+    shared = root / "inputs/fields.json"
     runs, refs = {}, {}
     for mode in MODES:
         folder = root / "live" / mode
+        saved = folder / "fields.json"
+        fields = loads((saved if saved.exists() else shared).read_bytes())
+        if saved.exists() and shared.exists() and canonical_json(fields) != canonical_json(loads(shared.read_bytes())):
+            raise ValueError("Conflicting public field selections")
         files = prepare(snapshot, fields, mode=mode)
         if any((folder/k).read_bytes() != v for k, v in files.items()):
             raise ValueError(f"Changed request or scoring reference: {mode}")
-        for tag, rubric in json.loads(files["rubric.json"]).items():
+        for tag, rubric in loads(files["rubric.json"]).items():
             name = f"{mode}.{tag}"
-            answer = (folder/(tag+".answer.json")).read_bytes()
-            receipt = json.loads((folder/(tag+".receipt.json")).read_bytes())
-            spec = json.loads(files[tag+".spec.json"])
+            spec = loads(files[tag+".spec.json"])
             request = requirement_request(spec)
-            if (receipt["tag"] != tag or receipt["returned_model"] != MODEL or receipt["model"] != MODEL
-                    or receipt["status"] != "complete" or receipt["http"] != 200 or receipt["outcome"] != "completed"
-                    or receipt["answer_sha256"] != sha256(answer) or receipt["request_id"] != request["request_id"]
-                    or receipt["wire_sha256"] != request["wire_sha256"]):
-                raise ValueError("Mismatched or incomplete extraction")
-            runs[name] = dict(spec=spec, answer=json.loads(answer),
+            answer, receipt = read_submission(folder, tag, request)
+            runs[name] = dict(spec=spec, answer=answer,
                               request_id=request["request_id"], provenance=receipt)
             refs[name] = rubric
     return runs, refs

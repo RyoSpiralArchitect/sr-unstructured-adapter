@@ -1,5 +1,4 @@
 """Explicit single-call CLI boundary for recovery proposals and offline imports."""
-import json
 import os
 from pathlib import Path
 
@@ -7,6 +6,7 @@ import httpx
 
 from .knowledge import sha256
 from .knowledge_store import atomic_json
+from .ontology_json import loads
 from .ontology_question import question_response
 from .recovery_requirements import MODEL, requirement_request
 from .requirement_archive import read_requirement_archive, write_requirement_archive
@@ -32,7 +32,7 @@ def _fetch(root, wire, receipt, key, transport):
                 raise ValueError("Unexpected provider response")
     receipt["response_sha256"] = sha256(data)
     (root / "response.json").write_bytes(data)
-    raw = json.loads(data)
+    raw = loads(data)
     if type(raw) is not dict or raw.get("model") != MODEL:
         raise ValueError("Unexpected model")
     usage = raw.get("usage")

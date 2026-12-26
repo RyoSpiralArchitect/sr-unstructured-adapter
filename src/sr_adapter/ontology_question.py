@@ -402,7 +402,7 @@ def answer_ontology_question(
 
 def question_response(raw):
     """Select one final assistant message while retaining the raw provider envelope."""
-    import json
+    from .ontology_json import loads
 
     if raw.get("status") != "completed" or raw.get("error"):
         raise ValueError("Incomplete model response")
@@ -420,4 +420,4 @@ def question_response(raw):
     parts = selected[0].get("content", [])
     if len(parts) != 1 or parts[0].get("type") != "output_text":
         raise ValueError("Expected JSON output text")
-    return json.loads(parts[0]["text"])
+    return loads(parts[0]["text"])
