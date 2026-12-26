@@ -3,11 +3,9 @@
 A new file is independent of the source ontology ledger. Keep its identifier
 separately. A digest does not authenticate an estimate or a source.
 """
-from contextlib import closing
 import json
-from pathlib import Path
-import sqlite3
 
+from . import archive_sqlite
 from .knowledge import sha256
 from .recovery_plans import _id, verify_recovery
 from .tables import canonical_json
@@ -103,22 +101,7 @@ def write_recovery_archive(path, *, cases, evidence):
     the evidence mapping. An embedded ontology search is unwrapped.
     """
     rows = _project(cases, evidence)
-    path = Path(path).absolute()
-    with path.open("xb"):
-        pass
-    try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
-            db.execute("PRAGMA foreign_keys=ON")
-            db.execute("BEGIN")
-            for name, schema in _TABLES.items():
-                db.execute(f"CREATE TABLE {name}({schema}) WITHOUT ROWID")
-                if rows[name]:
-                    params = ",".join("?" for _ in rows[name][0])
-                    db.executemany(f"INSERT INTO {name} VALUES ({params})", rows[name])
-            db.commit()
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+    archive_sqlite.create(path, _TABLES, rows)
     return rows["metadata"][0][1]
 
 
@@ -129,22 +112,19 @@ def read_recovery_archive(path, *, expected_id=None):
     detect replacement. Replay the original domain evaluator independently
     before drawing conclusions from external evidence.
     """
-    with closing(sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("BEGIN")
-        if (db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
-                or db.execute("PRAGMA foreign_key_check").fetchone() is not None):
-            raise ValueError("Invalid recovery archive structure")
-        evidence = {k: json.loads(value) for k, value in db.execute("SELECT * FROM evidence")}
-        cases = {k: {"inputs": json.loads(inputs), "search": json.loads(search), "evidence": []}
-                 for k, inputs, search in db.execute("SELECT scenario_id, inputs_json, search_json FROM scenario")}
-        for key, ref in db.execute("SELECT * FROM scenario_evidence ORDER BY scenario_id, evidence_id"):
-            cases[key]["evidence"].append(ref)
-        rows = _project(cases, evidence)
-        identifier = rows["metadata"][0][1]
-        if expected_id is not None and identifier != expected_id:
-            raise ValueError("Recovery archive identifier mismatch")
-        for name, table in rows.items():
-            if sorted(db.execute(f"SELECT * FROM {name}")) != table:
-                raise ValueError(f"Recovery archive projection mismatch in {name}")
+    with archive_sqlite.snapshot(path, "recovery") as db:
+        return _read(db, expected_id=expected_id)
+
+
+def _read(db, *, expected_id=None):
+    evidence = {k: json.loads(value) for k, value in db.execute("SELECT * FROM evidence")}
+    cases = {k: {"inputs": json.loads(inputs), "search": json.loads(search), "evidence": []}
+             for k, inputs, search in db.execute("SELECT scenario_id, inputs_json, search_json FROM scenario")}
+    for key, ref in db.execute("SELECT * FROM scenario_evidence ORDER BY scenario_id, evidence_id"):
+        cases[key]["evidence"].append(ref)
+    rows = _project(cases, evidence)
+    identifier = rows["metadata"][0][1]
+    if expected_id is not None and identifier != expected_id:
+        raise ValueError("Recovery archive identifier mismatch")
+    archive_sqlite.check_rows(db, rows, "Recovery archive")
     return {"archive_id": identifier, "profile": _PROFILE, "cases": cases, "evidence": evidence}

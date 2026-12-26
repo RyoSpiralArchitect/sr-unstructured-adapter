@@ -80,6 +80,17 @@ def test_legacy_knowledge_storage_roundtrip(package, tmp_path):
         assert write_sqlite(bundle, copy)["inserted"] == 0
 
 
+def test_export_replays_projection_before_minting_an_identity(tmp_path):
+    db, root = tmp_path / "ledger", tmp_path / "archive"
+    write_requirement_archive(db, {"one": fixture()})
+    with closing(sqlite3.connect(db)) as con, con:
+        con.execute("UPDATE req_claim SET start_cp = start_cp + 1")
+        assert con.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    with pytest.raises(ValueError, match="projection mismatch"):
+        export_database(db, root)
+    assert not (root / "manifest.json").exists()
+
+
 @pytest.mark.parametrize("change", ["drop", "append", "alter", "extra", "link", "schema", "renamed"])
 def test_tampered_files_and_unsupported_schema_never_restored(archive, tmp_path, change):
     root, pin, _ = archive

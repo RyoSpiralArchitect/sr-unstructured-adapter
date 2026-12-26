@@ -10,16 +10,13 @@ import re
 import sqlite3
 
 from .knowledge import sha256
+from .requirement_archive import _INDEXES
 from .relation_dataset import Column, RelationTable
 from .relation_dataset_store import _create_sql
 from .tables import canonical_json
 
 RELATION = re.compile(r"srd_([0-9a-f]{64})_([a-z][a-z0-9_]{0,63})")
 _KEY = "sr_snapshot_id"
-_INDEXES = {
-    "req_subject": "CREATE INDEX req_subject ON req_claim(run_id,subject,predicate,object)",
-    "req_object": "CREATE INDEX req_object ON req_claim(run_id,object,predicate,subject)",
-}
 
 
 def _registry():
@@ -107,6 +104,13 @@ def catalog(db):
     ddl, index, tables = _layout(set(schema), shapes)
     if ddl != schema or index != indexes:
         raise ValueError("Unexpected SR schema or index definition")
+    # Never bless already-corrupted projections with a fresh transport
+    # identity. Verify archive semantics inside the same read transaction.
+    from . import recovery_archive, requirement_archive, schedule_archive
+
+    for archive in (requirement_archive, recovery_archive, schedule_archive):
+        if archive._TABLES.keys() <= schema.keys():
+            archive._read(db)
     return tables
 
 
