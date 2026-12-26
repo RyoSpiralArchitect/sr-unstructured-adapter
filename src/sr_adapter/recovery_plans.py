@@ -5,6 +5,7 @@ effort from a job title, or treats a dependency graph as measured service loss.
 """
 from collections import defaultdict, deque
 from datetime import timedelta
+import json
 import re
 
 from .approval_time import instant, utc
@@ -172,7 +173,15 @@ def _evaluate(check, plan):
     if (type(row) is not dict or row.keys() & _RESERVED
             or row.get("outcome") not in ("reachable", "rejected", "blocked", "undetermined")):
         raise ValueError("A recovery evaluator must return a domain outcome without overwriting costs")
-    return row
+    # Freeze a reused callback buffer and reject keys that JSON coerces to
+    # strings. Otherwise a later call could silently rewrite earlier evidence.
+    try:
+        frozen = json.loads(canonical_json(row))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("Evaluator evidence must be JSON") from exc
+    if row != frozen:
+        raise ValueError("Use JSON lists and string keys for evaluator evidence")
+    return frozen
 
 
 def _search(groups, evaluate, max_checks):
@@ -272,4 +281,34 @@ def plan_recovery(actions, *, observed_at, as_of, evaluate, planning=None, max_c
               "observed_at": utc(start), "as_of": utc(horizon), "objectives": list(OBJECTIVES),
               "planning": options, "schedule": rows, **_search(list(slots.values()), trial, max_checks)}
     return {**result, "search_id": sha256(canonical_json(result))}
+
+
+def verify_recovery(search, *, evaluate=None):
+    """Recompute an entire search and compare it with a saved result.
+
+    Without a callback, replay the saved domain outcomes to check resources,
+    pruning, coverage, ties and digests. Pass an independent evaluator to also
+    reproduce the outcomes. For an ontology forward search, the outer proof
+    and its candidate records must be checked against the source separately.
+    Returns the verified standalone search, excluding any ontology wrapper.
+    """
+    if type(search) is not dict or search.get("profile") != "recovery_planning/1":
+        raise ValueError("Supply a recovery_planning/1 search")
+    saved = dict(search)
+    if saved.get("operation") == "append_approval" and "candidates" in saved:
+        del saved["operation"], saved["candidates"]
+    try:
+        actions = [dict(row, id=key) for key, row in saved["schedule"].items()]
+        outcomes = {tuple(t["changes"]): {k: v for k, v in t.items() if k not in _RESERVED}
+                    for t in saved["trials"]}
+        checked = plan_recovery(
+            actions, observed_at=saved["observed_at"], as_of=saved["as_of"],
+            planning=saved["planning"], max_checks=saved["max_checks"],
+            evaluate=(lambda ids, at: outcomes[ids]) if evaluate is None else evaluate,
+        )
+        if canonical_json(checked) != canonical_json(saved):
+            raise ValueError("Recovery search does not match replay")
+    except (KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise ValueError("Malformed recovery search") from exc
+    return checked
 

@@ -9,6 +9,7 @@ from sr_adapter.knowledge import sha256
 from sr_adapter.ontology_answer import read_ontology_answer
 from sr_adapter.ontology_proof import validate_proof
 from sr_adapter.ontology_routes import evaluate_ontology_route, record_ontology_history
+from sr_adapter.recovery_plans import verify_recovery
 from sr_adapter.tables import canonical_json
 from test_ontology_approval_authority import (
     OWNER, PROXY, REISSUED, WITHDRAWN, _event, _scenario, book as book_fixture,
@@ -49,6 +50,7 @@ def test_route_pareto_keeps_a_useful_longer_chain_and_replays_each_plan(workflow
     before = sha256(db.read_bytes())
     proof = _plans(db, case, offers, **limits)
     forward = proof["restoration"]["forward"]
+    assert verify_recovery(forward)["search_id"] == forward["search_id"]
     assert proof == _plans(db, case, offers[::-1], **limits)
     assert proof["restoration"]["historical"]["minimum_changes"] == 1
     assert forward["minimum_changes"] == 1 and len(forward["plans"]) == 2
