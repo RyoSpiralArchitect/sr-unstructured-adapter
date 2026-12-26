@@ -259,6 +259,34 @@ for an additional equality check. The resolver reads the authoritative
 costs back from the verified search. It never creates an event. Keep
 source citations and domain checks separate from this numeric packet.
 
+### Checking citations in a batch
+
+Use the original searches, scope and source catalogue from the host.
+Only the citation list comes from the model. The host chooses which
+sources and cases, if any, must be cited.
+
+```python
+from sr_adapter.recovery_context import check_recovery_citations
+
+ids = archive["cases"][case]["evidence"]
+ref = packet["cases"][case]["reference"]
+audit = check_recovery_citations(
+    {case: search}, scope_id=scope, source_ids=ids, required_cases=[case],
+    citations=[ids[0], ref[:-1]],
+)
+assert audit["status"] == "review"
+assert audit["missing_cases"] == [case]
+assert audit["unknown"] == [ref[:-1]]
+```
+
+Only admit IDs present in the actual request. For a source-only request
+use an empty mapping of searches. The audit distinguishes source IDs
+from computed case references and flags duplicates, unknown IDs and
+missing requirements. It never guesses a damaged ID. A list with no
+citations and no requirements returns `not_reported`. Matching every ID
+still leaves the link from each claim to its source to be checked.
+Use `resolve_recovery_selection` for a particular plan.
+
 ### Checking an observation independently of plan selection
 
 A correct plan can accompany an incorrect assertion about the source. Pin

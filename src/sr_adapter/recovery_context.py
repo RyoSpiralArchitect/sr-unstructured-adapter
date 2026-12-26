@@ -1,15 +1,21 @@
 """Compact model inputs from verified searches. No dynamic SQL or free-form policy."""
+from collections import Counter
+
 from .knowledge import sha256
-from .recovery_plans import _count, _id, verify_recovery
+from .recovery_plans import _count, _id, _ids, verify_recovery
 from .tables import canonical_json
 
 _MINUTE = 60_000_000
 
 
-def _reference(scope_id, name, search_id):
+def _validate_scope(scope_id):
     if (type(scope_id) is not str or len(scope_id) != 64
             or any(c not in "0123456789abcdef" for c in scope_id)):
         raise ValueError("Bind the request to a pinned archive or proof digest")
+
+
+def _reference(scope_id, name, search_id):
+    _validate_scope(scope_id)
     return sha256(canonical_json(["recovery_context/1", scope_id, _id(name), search_id]))
 
 
@@ -77,6 +83,45 @@ def resolve_recovery_selection(search, *, scope_id, case_id, reference, changes,
                     "simulation_only": True, "plan": row,
                     "offers": [dict(checked["schedule"][k], id=k) for k in row["changes"]]}
     raise ValueError("Selection is outside the certified frontier")
+
+
+def check_recovery_citations(searches, *, scope_id, source_ids, citations,
+                             required_sources=None, required_cases=None):
+    """Check exact citation membership in one host-defined batch.
+
+    Only citations come from the model. Use the original searches, pin and
+    source IDs exposed by the host. Supply an empty mapping if the model
+    received no computed references. This checks a flat citation list, not
+    which passage supports each statement. Never repair a partial ID.
+    """
+    _validate_scope(scope_id)
+    if type(searches) is not dict or len(searches) > 32:
+        raise ValueError("Name at most 32 recovery searches")
+    sources = set(_ids(source_ids, subject="source"))
+    expected_sources = set(_ids([] if required_sources is None else required_sources, subject="source"))
+    expected_cases = set(_ids([] if required_cases is None else required_cases, subject="case"))
+    if expected_sources - sources or expected_cases - searches.keys():
+        raise ValueError("Require only IDs included in the host batch")
+    if (type(citations) is not list or len(citations) > 512
+            or any(type(k) is not str or not 1 <= len(k) <= 256 for k in citations)):
+        raise ValueError("Citations must be a list of up to 512 short strings")
+    refs = {}
+    for name in sorted(_id(k) for k in searches):
+        ref = _reference(scope_id, name, verify_recovery(searches[name])["search_id"])
+        if ref in sources or ref in refs:
+            raise ValueError("Ambiguous recovery citation")
+        refs[ref] = name
+    counts = Counter(citations)
+    matched = {name: ref for ref, name in refs.items() if ref in counts}
+    problems = {
+        "unknown": sorted(counts.keys() - sources - refs.keys()),
+        "duplicates": sorted(k for k, v in counts.items() if v > 1),
+        "missing_sources": sorted(expected_sources - counts.keys()),
+        "missing_cases": sorted(expected_cases - matched.keys()),
+    }
+    status = "review" if any(problems.values()) else ("matched" if citations else "not_reported")
+    return {"scope_id": scope_id, "status": status, "source_ids": sorted(sources & counts.keys()),
+            "case_references": matched, **problems}
 
 
 def _resolve_field(source, path, operation):

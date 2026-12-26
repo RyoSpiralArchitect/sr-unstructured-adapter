@@ -98,3 +98,35 @@ def test_fact_verifier_distinguishes_omission_missing_fields_zero_repeats_and_bo
         write_recovery_archive(
             tmp_path / "bad.db", cases={"x": dict(base, evidence=[])}, evidence={"x": {2: "value"}}
         )
+
+
+def test_source_and_forecast_citations_are_separate_exact_and_scoped():
+    from sr_adapter.recovery_context import check_recovery_citations
+
+    result = run([], {frozenset()})
+    searches = {"y": result, "x": result}
+    packet = pack_recovery_context(searches, scope_id=SCOPE)
+    x, y = (packet["cases"][name]["reference"] for name in "xy")
+    opts = dict(scope_id=SCOPE, source_ids=["section-51", "notice"], required_sources=["section-51"],
+                required_cases=["x", "y"])
+    citations = ["section-51", x, y]
+    audit = check_recovery_citations(searches, **opts, citations=citations)
+    assert audit["status"] == "matched" and audit["case_references"] == {"x": x, "y": y}
+    assert audit["source_ids"] == ["section-51"]
+    malformed = x[:42] + x[43:]
+    trouble = check_recovery_citations(searches, **opts, citations=[y, y, malformed, "verified_forecast_simulation"])
+    assert trouble["status"] == "review" and trouble["missing_cases"] == ["x"]
+    assert trouble["missing_sources"] == ["section-51"]
+    assert trouble["duplicates"] == [y] and trouble["unknown"] == [malformed, "verified_forecast_simulation"]
+    assert trouble["case_references"] == {"y": y}
+    foreign = check_recovery_citations(searches, **dict(opts, scope_id="a" * 64), citations=citations)
+    assert foreign["missing_cases"] == ["x", "y"] and not foreign["case_references"]
+    assert check_recovery_citations({}, scope_id=SCOPE, source_ids=["a"], citations=["a"])["status"] == "matched"
+    assert check_recovery_citations({}, scope_id=SCOPE, source_ids=[], citations=[])["status"] == "not_reported"
+    for edit in ({"source_ids": [x, "section-51"]}, {"scope_id": "wrong"}, {"required_cases": ["z"]},
+                 {"required_sources": ["z"]}, {"source_ids": ["section-51", "section-51"]},
+                 {"citations": [None]}, {"citations": ["x"] * 513}, {"citations": "section-51"}):
+        with pytest.raises(ValueError):
+            check_recovery_citations(searches, **{**opts, "citations": citations, **edit})
+    with pytest.raises(ValueError, match="replay"):
+        check_recovery_citations(dict(searches, x=dict(result, status="limited")), **opts, citations=citations)
