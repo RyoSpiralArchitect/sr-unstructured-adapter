@@ -21,10 +21,10 @@ _KEY = "sr_snapshot_id"
 
 def _registry():
     from . import approval_history, local_ontology, ontology_graphs, ontology_ingest, ontology_reread
-    from . import ontology_routes, recovery_archive, requirement_archive, schedule_archive
+    from . import ontology_routes, recovery_archive, relation_receiver, requirement_archive, schedule_archive
 
     fixed = {
-        **local_ontology._SCHEMA, **ontology_ingest._RUN_SCHEMA,
+        **local_ontology._SCHEMA, **ontology_ingest._RUN_SCHEMA, **relation_receiver._SCHEMA,
         "sro_search_index": local_ontology._SEARCH_INDEX_SQL,
         "sro_reading_reviews": ontology_reread._SCHEMA,
         "sro_graphs": ontology_graphs._GRAPH_INDEX,
@@ -39,7 +39,7 @@ def _registry():
     archives = [recovery_archive._TABLES, requirement_archive._TABLES, schedule_archive._TABLES]
     for tables in archives:
         fixed.update({name: f"CREATE TABLE {name}({sql}) WITHOUT ROWID" for name, sql in tables.items()})
-    return fixed, archives
+    return fixed, archives, [local_ontology._SCHEMA, ontology_ingest._RUN_SCHEMA, relation_receiver._SCHEMA]
 
 
 def _columns(db, name):
@@ -49,9 +49,10 @@ def _columns(db, name):
 
 def _layout(names, shapes):
     """Return validated DDL and table families with a snapshot discriminator."""
-    fixed, archives = _registry()
+    fixed, archives, catalogs = _registry()
     if (not names or set(names) != (names & fixed.keys()) | shapes.keys()
-            or any(names.intersection(group) and not group.keys() <= names for group in archives)):
+            or any(names.intersection(group) and not group.keys() <= names for group in archives + catalogs)
+            or (names & {"srr_snapshots", "sro_snapshots"} and "sr_relation_datasets" not in names)):
         raise ValueError("Supply only complete, recognized SR tables")
     ddl = {k: fixed[k] for k in sorted(names - shapes.keys())}
     index = dict(_INDEXES) if "req_claim" in names else {}
@@ -84,6 +85,49 @@ def _layout(names, shapes):
     return ddl, index, tables
 
 
+def _verify_receiver(db):
+    from .relation_receiver import _collection, _read_delivery
+
+    profiles = {k: _read_delivery(db, k).source.profile for k, in db.execute("SELECT snapshot_id FROM srr_snapshots")}
+    active = {k: (sid, profile) for k, sid, profile in db.execute("SELECT * FROM srr_collections")}
+    members = set(db.execute("SELECT * FROM srr_members"))
+    for name, (snapshot, _) in active.items():
+        _collection(name)
+        if (name, snapshot) not in members:
+            raise ValueError("Unbound receiver activation")
+    if (any(k not in active or profiles.get(sid) != active[k][1] for k, sid in members)
+            or {sid for _, sid in members} != profiles.keys()
+            or {sid for sid, in db.execute("SELECT DISTINCT snapshot_id FROM srr_files")} != profiles.keys()):
+        raise ValueError("Unbound receiver snapshot or profile")
+
+
+def _verify_ontologies(db, schema):
+    from .local_ontology import _read_semantics
+    from .ontology_graphs import _load_graphs
+    from .relation_dataset_store import _hashes
+
+    snapshots = {sid for sid, in db.execute("SELECT snapshot_id FROM sro_snapshots")}
+    active = {(k, n): sid for k, n, sid in db.execute("SELECT * FROM sro_entries")}
+    members = set(db.execute("SELECT * FROM sro_members"))
+    if (any((k, n, sid) not in members for (k, n), sid in active.items())
+            or any((k, n) not in active for k, n, _ in members)
+            or {sid for _, _, sid in members} != snapshots):
+        raise ValueError("Unbound ontology activation or membership")
+    for sid in snapshots:
+        semantics, _ = _read_semantics(db, sid, schemas=schema)
+        _load_graphs(db, semantics)
+    archives, backed = set(), set()
+    for key, sid, kind, descriptor in db.execute("SELECT * FROM sro_archives"):
+        files = dict(db.execute("SELECT path,data FROM sro_files WHERE archive_id=?", (key,)))
+        expected = canonical_json({"kind": kind, "snapshot_id": sid, "files": _hashes(files)})
+        if expected.decode() != descriptor or sha256(expected) != key:
+            raise ValueError("Archived ontology inputs have changed")
+        archives.add(key)
+        backed.add(sid)
+    if backed != snapshots or {k for k, in db.execute("SELECT DISTINCT archive_id FROM sro_files")} != archives:
+        raise ValueError("Orphaned ontology archive")
+
+
 def catalog(db):
     from .local_ontology import _read_dataset
 
@@ -104,6 +148,10 @@ def catalog(db):
     ddl, index, tables = _layout(set(schema), shapes)
     if ddl != schema or index != indexes:
         raise ValueError("Unexpected SR schema or index definition")
+    if "srr_snapshots" in schema:
+        _verify_receiver(db)
+    if "sro_snapshots" in schema:
+        _verify_ontologies(db, schema)
     # Never bless already-corrupted projections with a fresh transport
     # identity. Verify archive semantics inside the same read transaction.
     from . import recovery_archive, requirement_archive, schedule_archive

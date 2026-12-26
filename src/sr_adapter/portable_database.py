@@ -157,7 +157,7 @@ def _receipt(manifest):
         "status": "complete", "archive_id": sha256(canonical_json(manifest)), "database_id": manifest["database_id"],
         "format": manifest["format"], "tables": len(tables), "members": sum(len(t["members"]) for t in tables.values()),
         "rows": sum(t["rows"] for t in tables.values()), "payload_files": len(manifest["files"]),
-        "includes_raw_ledger": "sro_files" in tables or "sro_ingestion_files" in tables or "sro_reading_reviews" in tables,
+        "includes_raw_ledger": bool({"sro_files", "sro_ingestion_files", "sro_reading_reviews", "srr_files"} & tables.keys()),
     }
 
 

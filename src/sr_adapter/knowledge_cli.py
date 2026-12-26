@@ -71,6 +71,8 @@ def add_parser(subparsers):
     trace.add_argument("--database", required=True, type=Path)
     trace.add_argument("--collection", required=True)
     trace.add_argument("--snapshot", help="Source snapshot returned by the original query")
+    for reader in (query, trace):
+        reader.add_argument("--replica-id", help="Pin a Parquet, Delta or standalone DuckDB snapshot")
     sqlite = commands.add_parser("sqlite", help="Atomically insert a verified bundle into SQLite")
     sqlite.add_argument("bundle", type=Path)
     sqlite.add_argument("--database", type=Path, required=True)
@@ -128,6 +130,14 @@ def add_parser(subparsers):
 
 def handle(args):
     try:
+        if (args.knowledge_command in {"dataset-query", "dataset-trace"}
+                and getattr(args, "replica_id", None) is not None):
+            from copy import copy
+            from .portable_database import open_replica
+            with open_replica(args.database, expected_id=args.replica_id) as db:
+                local = copy(args)
+                local.database, local.replica_id = db, None
+                return handle(local)
         if args.knowledge_command == "database":
             from .database_cli import handle as handle_database
             result = handle_database(args)

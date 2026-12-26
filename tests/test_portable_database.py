@@ -19,6 +19,7 @@ from sr_adapter.portable_database import (
 from sr_adapter.requirement_archive import read_requirement_archive, write_requirement_archive
 from sr_adapter.tables import canonical_json
 from test_fabric import FabricFixture, target as target
+from test_fabric_narrative import narrative as narrative
 from test_knowledge_store import FakeADLS
 from test_ontology_graphs import approval as approval, ENTRY
 from test_recovery_requirements import fixture
@@ -226,3 +227,38 @@ def test_cloud_rejects_ambiguous_targets_and_non_delta_databricks(archive):
                  dict(ADLS, service="other"), dict(DATABRICKS, namespace="a.b; drop thing")]:
         with pytest.raises(ValueError):
             staging_plan(root, spec, expected_id=pin)
+
+
+def test_received_history_queries_reopen_source_through_replica(narrative, tmp_path, capsys):
+    from test_relation_receiver import pair, revision
+    from sr_adapter.relation_receiver import SQLiteRelationReceiver, search_received_relations, trace_received_relation
+
+    db = tmp_path/"history"
+    sink = SQLiteRelationReceiver(db)
+    sink.receive(pair(narrative, tmp_path/"first"), collection="test")
+    before = search_received_relations(db, collection="test")
+    sink.receive(revision(narrative, tmp_path/"second"), collection="test", expected_snapshot=before["snapshot_id"])
+    current = search_received_relations(db, collection="test")
+    assert current["active_snapshot_id"] != before["snapshot_id"]
+    old = trace_received_relation(db, collection="test", card_id=before["hits"][0]["card_id"],
+                                  snapshot_id=before["snapshot_id"])
+    replica = tmp_path/"replica"
+    info = export_database(db, replica)
+    assert info["includes_raw_ledger"] and info["members"] > info["tables"]
+    args = ["--database", str(replica), "--collection", "test", "--replica-id", info["archive_id"]]
+    assert main(["knowledge", "dataset-query", *args]) == 0
+    assert json.loads(capsys.readouterr().out) == current
+    assert main(["knowledge", "dataset-trace", old["card"]["card_id"], "--snapshot", before["snapshot_id"], *args]) == 0
+    assert json.loads(capsys.readouterr().out) == old
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("DELETE FROM srr_members WHERE snapshot_id=?", (before["snapshot_id"],))
+    with pytest.raises(ValueError, match="Unbound receiver"):
+        export_database(db, tmp_path/"orphan")
+
+
+def test_archived_input_changes_in_ontology_reject_export(approval, tmp_path):
+    _, db, _, _ = approval
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE sro_files SET data=X'00' WHERE path='manifest.json'")
+    with pytest.raises(ValueError, match="Archived ontology"):
+        export_database(db, tmp_path/"tampered")
