@@ -1131,7 +1131,11 @@ instrument must precede its start. A late intermediate proposal still
 belongs to the dependency graph. Replay rejects combinations that rely on
 it while continuing to check other signers. Later reapproval cannot revive
 the original cancelled prerequisite. A withdrawal between the two cutoffs
-is reported separately in `forward.withdrawals`.
+is reported separately in `forward.withdrawals`. A conditional grant
+starting after observation can depend on an earlier approval. For these
+new gates, `forward.prefix_gates` shows the baseline at the horizon using
+only decisions visible at observation. Proposed changes are evaluated
+inside each trial. A route stops at its first arrival at the target.
 
 Every plan keeps all recorded events. Each addition costs one. Proposals
 for the same scope at the same instant are mutually exclusive. Independent
