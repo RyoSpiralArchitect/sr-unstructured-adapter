@@ -221,9 +221,19 @@ def test_fabric_file_readback_never_creates_or_changes_managed_tables(archive, t
     assert "secret" not in (tmp_path/"failure").read_text()
 
 
+def test_spark_location_preserves_selected_regional_endpoint(archive, target):
+    root, pin, _ = archive
+    endpoint = "https://westus-onelake.dfs.fabric.microsoft.com"
+    config = {"service": "fabric", "prefix": "example",
+              "lakehouse": {**target.model_dump(), "onelake_endpoint": endpoint}}
+    info = staging_plan(root, config, expected_id=pin)
+    assert info["spark_uri"] == (f"abfss://{target.workspace_id}@westus-onelake.dfs.fabric.microsoft.com/"
+                                 f"{target.lakehouse_id}/Files/example/{pin}")
+
+
 def test_cloud_rejects_ambiguous_targets_and_non_delta_databricks(archive):
     root, pin, _ = archive
-    for spec in [DATABRICKS, dict(ADLS, prefix="../path"), dict(ADLS, account="x@host/"),
+    for spec in [DATABRICKS, dict(ADLS, prefix="../path"), dict(ADLS, account="x@host/"), dict(ADLS, filesystem="x--y"),
                  dict(ADLS, service="other"), dict(DATABRICKS, namespace="a.b; drop thing")]:
         with pytest.raises(ValueError):
             staging_plan(root, spec, expected_id=pin)

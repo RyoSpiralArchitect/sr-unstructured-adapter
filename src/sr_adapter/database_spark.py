@@ -21,7 +21,7 @@ def register_snapshot(spark, manifest_text, archive_id, base_uri, *, namespace=N
     manifest = json.loads(manifest_text)
     if manifest["profile"] != "sr_database/1" or manifest["format"] not in ("delta", "parquet"):
         raise ValueError("Unknown SR database profile")
-    if namespace is not None and not re.fullmatch(r"[A-Za-z0-9_]{1,100}(\.[A-Za-z0-9_]{1,100})?", namespace):
+    if namespace is not None and not re.fullmatch(r"[A-Za-z0-9_]{1,128}(\.[A-Za-z0-9_]{1,128})?", namespace):
         raise ValueError("Specify an existing schema or catalog.schema")
     if external and (not namespace or manifest["format"] != "delta"
                      or not re.fullmatch(r"abfss://[a-z0-9-]+@[a-z0-9]+\.dfs\.core\.windows\.net/[a-zA-Z0-9_/-]+",

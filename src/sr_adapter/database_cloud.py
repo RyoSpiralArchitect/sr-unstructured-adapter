@@ -8,6 +8,7 @@ import inspect
 import json
 from pathlib import Path
 import re
+from urllib.parse import urlsplit
 
 from .database_spark import register_snapshot
 from .fabric import FabricTarget
@@ -32,7 +33,7 @@ def _location(target, archive_id):
     if service == "fabric" and set(target) == {"service", "prefix", "lakehouse"}:
         t = FabricTarget.model_validate(target["lakehouse"])
         root = f"Files/{prefix}/{archive_id}"
-        host = f"{t.workspace_id}@onelake.dfs.fabric.microsoft.com/{t.lakehouse_id}"
+        host = f"{t.workspace_id}@{urlsplit(t.onelake_endpoint).hostname}/{t.lakehouse_id}"
         return root, f"abfss://{host}/{root}", t.schema_name
     required = {"service", "prefix", "filesystem", "account"}
     if service == "databricks":
@@ -40,6 +41,7 @@ def _location(target, archive_id):
     if (service not in ("adls", "databricks") or set(target) != required
             or not _match("[a-z0-9]{3,24}", target.get("account"))
             or not _match("[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", target.get("filesystem"))
+            or "--" in target["filesystem"]
             or service == "databricks" and not _match(r"[a-zA-Z0-9_]{1,100}\.[a-zA-Z0-9_]{1,100}", target.get("namespace"))):
         raise ValueError("Invalid ADLS Gen2 or Databricks external table target")
     root = prefix + "/" + archive_id

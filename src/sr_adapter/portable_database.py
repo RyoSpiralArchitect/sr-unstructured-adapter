@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 
 from . import database_schema as schema
 from .knowledge import sha256
+from .ontology_json import loads as strict_loads
 from .tables import canonical_json
 
 _PROFILE = "sr_database/1"
@@ -85,7 +86,7 @@ def _parts(directory, fmt, columns):
         raise ValueError("Expected a version-zero Delta log")
     metadata, parts, protocol = [], [], []
     for line in (directory/_LOG).read_bytes().splitlines():
-        entry = json.loads(line)
+        entry = strict_loads(line)
         if type(entry) is not dict or len(entry) != 1:
             raise ValueError("Invalid Delta transaction")
         kind, row = next(iter(entry.items()))
@@ -111,7 +112,7 @@ def _parts(directory, fmt, columns):
         raise ValueError("Unexpected Delta protocol or active files")
     fields = [{"name": c["name"], "type": _NAMES[c["type"]], "nullable": c["nullable"], "metadata": {}}
               for c in columns]
-    if json.loads(metadata[0]["schemaString"]) != {"type": "struct", "fields": fields}:
+    if strict_loads(metadata[0]["schemaString"]) != {"type": "struct", "fields": fields}:
         raise ValueError("Delta column mismatch")
     return sorted(parts)
 
@@ -124,7 +125,8 @@ def _read(root, name, group, fmt):
     expected = _arrow(group["columns"])
     data = []
     for path in _parts(directory, fmt, group["columns"]):
-        table = pq.ParquetFile(directory/path).read()
+        with pq.ParquetFile(directory/path) as parquet:
+            table = parquet.read()
         if table.schema != expected:
             raise ValueError(f"Schema mismatch in {name}")
         data.append(table)
