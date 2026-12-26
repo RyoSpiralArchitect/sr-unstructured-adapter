@@ -40,7 +40,7 @@ def test_replay_freezes_evidence_and_rechecks_evaluator():
 
 
 def test_archive_checkpoint_and_readback(tmp_path):
-    path = tmp_path / "summary ?#試験.db"
+    path = tmp_path / "summary %#試験.db"
     actions = [act("quick", "A", 30, 20, "core", slot="sign"),
                act("slow", "B", 60, 10, "aux", slot="sign")]
     search = run(actions, {frozenset(["quick"]), frozenset(["slow"])},

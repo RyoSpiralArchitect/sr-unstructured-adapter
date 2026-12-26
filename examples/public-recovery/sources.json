@@ -1,0 +1,93 @@
+{
+  "jp-rules.xml": {
+    "url": "https://laws.e-gov.go.jp/api/2/law_data/322IO0000000165_20260430_508CO0000000150?response_format=xml",
+    "retrieved_utc": "2026-12-26",
+    "licence": "PDL-1.0",
+    "original_sha256": "a600ea3eb31eef1901fd401f24ef5569ede712704b96935d35e3b7663eab4932",
+    "selectors": [
+      "article-99_2-1",
+      "article-99_3-1",
+      "article-99_4-1",
+      "article-99_6-1",
+      "article-102_4-1-7"
+    ]
+  },
+  "jp-award.xlsx": {
+    "url": "https://www.digital.go.jp/assets/contents/node/basic_page/field_ref_resources/45abf2fe-682c-4869-a253-696f73a2f29b/3215bf93/20260803_procurement_proper_public_procurement_list_02.xlsx",
+    "retrieved_utc": "2026-12-26",
+    "licence": "PDL-1.0",
+    "original_sha256": "ba221bba363b4965f2ec5e4f4b0905ba96338355aeb394d9314f8afe087a57f4"
+  },
+  "uk-days.json": {
+    "url": "https://www.gov.uk/bank-holidays.json",
+    "retrieved_utc": "2026-12-26",
+    "licence": "OGL-3.0",
+    "original_sha256": "d699abfad684b428392302cd9f3fd32f3550ff11ede9e6870954e5ea9046dd2c"
+  },
+  "notice.json": {
+    "url": "https://www.find-tender.service.gov.uk/api/1.0/ocdsReleasePackages/ocds-h6vhtk-058c6d",
+    "retrieved_utc": "2026-12-26",
+    "licence": "OGL-3.0",
+    "original_sha256": "47ef18367a03b66ccec3fdfc351cefed08b0cd796cb3435311a6c36d39fbd253"
+  },
+  "day.json": {
+    "url": "https://www.find-tender.service.gov.uk/api/1.0/ocdsReleasePackages?updatedFrom=2025-12-18T00:00:00&updatedTo=2025-12-18T23:59:59&stages=award&limit=100",
+    "retrieved_utc": "2026-12-26",
+    "licence": "OGL-3.0",
+    "original_sha256": "a6cbc6bb230dfd81a1d5038dbbd2f503fce752d29fffbfedf470c250dce848b9"
+  },
+  "hour.json": {
+    "url": "https://www.find-tender.service.gov.uk/api/1.0/ocdsReleasePackages?updatedFrom=2025-12-18T14:00:00&updatedTo=2025-12-18T14:59:59&limit=100",
+    "retrieved_utc": "2026-12-26",
+    "licence": "OGL-3.0",
+    "original_sha256": "571c2575afcb8c6ec5134c6f26098640e7229a8aefc9d2520e2e0997f3561c4c"
+  },
+  "uk-2025-51.xml": {
+    "url": "https://www.legislation.gov.uk/ukpga/2023/54/section/51/2025-12-18/data.xml",
+    "retrieved_utc": "2026-12-26",
+    "licence": "OGL-3.0",
+    "original_sha256": "dd8855d72ca3d2c9f245155cb72ac9a82828b2b2e80e7fe5e4bec6b50c43390a",
+    "selectors": [
+      "section-51-1-a",
+      "section-51-1-b",
+      "section-51-2",
+      "section-51-3-d",
+      "section-51-3-f",
+      "section-51-4",
+      "section-51-5"
+    ]
+  },
+  "uk-2026-51.xml": {
+    "url": "https://www.legislation.gov.uk/ukpga/2023/54/section/51/data.xml",
+    "retrieved_utc": "2026-12-26",
+    "licence": "OGL-3.0",
+    "original_sha256": "f83b94485754af68b8b79a80fa2d86b654757476926ad904ca72b081966348da",
+    "selectors": [
+      "section-51-1-a",
+      "section-51-1-b",
+      "section-51-2",
+      "section-51-3-d",
+      "section-51-3-f",
+      "section-51-4",
+      "section-51-5"
+    ]
+  },
+  "uk-2025-123.xml": {
+    "url": "https://www.legislation.gov.uk/ukpga/2023/54/section/123/2025-12-18/data.xml",
+    "retrieved_utc": "2026-12-26",
+    "licence": "OGL-3.0",
+    "original_sha256": "d64e500c93c5da1e0589ea975e48c39b5b5dcd0166102d396f30f9425910cbef",
+    "selectors": [
+      "term-working-day"
+    ]
+  },
+  "uk-2026-123.xml": {
+    "url": "https://www.legislation.gov.uk/ukpga/2023/54/section/123/data.xml",
+    "retrieved_utc": "2026-12-26",
+    "licence": "OGL-3.0",
+    "original_sha256": "0c672f70d7c65e6893a2b1878666f16832b5b66c574ced50dd3dc930020e4f7d",
+    "selectors": [
+      "term-working-day"
+    ]
+  }
+}
