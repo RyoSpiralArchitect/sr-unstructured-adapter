@@ -25,6 +25,24 @@ def _plans(cases, key):
     return {frozenset(p["changes"]) for p in cases[key]["search"]["frontier"]}
 
 
+def test_coverage_matches_every_reviewed_scenario_and_never_assumes_missing_facts(demo):
+    from compare_recovery_coverage import public_comparison
+
+    rows = public_comparison()
+    assert rows.keys() == demo[-1].keys()
+    for key, row in rows.items():
+        assert row["before_id"] == demo[-1][key]["search"]["search_id"]
+        if not row["assumptions"]:
+            assert row["before_id"] == row["after_id"]
+        if row["status"] == "undetermined":
+            assert not row["assumptions"]
+    assert rows["jp-decline"]["assumptions"]["requires_any"] == [
+        ["desk", "first", "rapid"], ["desk", "rapid", "second"]]
+    assert ["trim-total"] in rows["jp-split"]["assumptions"]["requires_any"]
+    assert rows["uk-amend"]["checks_after"] < rows["uk-amend"]["checks_before"]
+    assert rows["uk-deadline"]["after"] == 1 and rows["uk-deadline"]["checks_after"] == 0
+
+
 def test_japan_guard_scope_caps_combinations_and_named_resources(demo):
     _, _, _, facts, cases = demo
     award = facts["jp-award.xlsx"]

@@ -78,6 +78,7 @@ schedule have distinct outcomes. No evaluator is called for resource failures.
 | `protected` | Forbidden targets, including indirect reach. |
 | `max_impacts` | Bound on the union of affected targets. |
 | `impact_edges` | Up to 512 directed pairs over at most 256 targets including seeds and protected IDs. |
+| `requires_any` | One to 64 distinct lists of alternatives. Each must contain at least one selected action ID. |
 
 The search considers 0–32 offers. For `max_checks` use 1–1024, default
 256. One trial is one compatible subset, including the empty set and
@@ -101,6 +102,66 @@ alternatives. Untested combinations can have resource estimates, never an
 invented domain verdict. `constrain_recovery` reruns a standalone search
 under additional limits. The impact model stays fixed. Filtering a saved
 frontier alone is unsafe when different actors or targets were involved.
+
+### Declaring necessary work
+
+In the example above, one job covers both checks, or the team can split
+the checks. If the host knows that every valid solution must cover both,
+the same requirements can also prune the search before the domain check.
+
+```python
+covered = constrain_recovery(
+    result, evaluate=check,
+    limits={"requires_any": [["central", "A"], ["central", "B"]]},
+)
+assert covered["plans"] == result["plans"]
+assert len(covered["frontier"]) == 2
+assert explain_recovery(covered, ["A"])["missing_requirements"] == [["B", "central"]]
+```
+
+These are hard inputs. A missing alternative changes the question.
+Do not infer mandatory jobs from failed trials, an unresolved source,
+or a successful route that might have a substitute. Omit this option
+when waiting alone might work. Tightening adds requirements and keeps
+the old ones. Each list must contain 1–32 different offered IDs.
+
+The optional traversal processes related slots together and restores
+chronological order for each evaluation. It skips branches that can
+no longer satisfy every group. Disjoint unmet groups lower-bound how
+many more actions are needed. The earliest completion and smallest
+effort allowed by each group lower-bound readiness and peak load.
+Already reached targets lower-bound the final impact. A known feasible
+plan can exclude a branch only if its count is strictly smaller than
+that lower bound and its other costs are no larger. This preserves even
+minimum-count ties that lose on other costs. `coverage` reports the
+number of examined prefixes, uncovered sets and sets dominated before
+testing. These skips contribute to `pruned` alongside trial-level skips.
+Search stops with `limited` if it still has work at 32,768 prefixes or
+needs another trial after `max_checks`. No prefix alone proves authority.
+
+```sh
+python scripts/compare_recovery_coverage.py --public
+python scripts/compare_recovery_coverage.py
+```
+
+The first command compares the [24 public-record examples](../examples/public-recovery/README.md).
+It uses necessary work already specified in 17 cases. The other seven,
+including unresolved sources, keep their original checks. All decisions,
+minimum-count ties and efficient vectors match. Total trials drop from
+252 to 122 and domain calls from 243 to 115. Wall time is workload dependent.
+
+The second command tests one to eight **synthetic** lots with four
+independent offers each. At four lots the ordinary search exhausts
+1,024 trials. With explicit coverage it needs 17. At eight lots, 257
+trials and 14,242 prefix visits suffice for 256 minimum-count plans
+and three efficient plans. Every lot needs one bundled job or two
+specialists. A plan using the rapid option already touches all four
+shared targets. Using it everywhere gives the same peak, earliest time
+and smallest count. Among the remaining plans any mixture with an
+ordinary bundled job loses to using that job everywhere. Splitting
+every check achieves the smallest peak. The script checks these closed
+forms and every minimum-count combination. Other workloads can still
+exceed either limit.
 
 ## Approval routes
 
@@ -133,6 +194,9 @@ This checks two endpoints. It does not assert uninterrupted availability
 between them. `max_checks` counts subsets even when a subset requires
 two evaluations. Every offered action still needs its original authority.
 No estimate creates a grant, changes a signed record or repairs the past.
+For mandatory coverage use the `proposal:N` keys of the exact pinned
+candidate set. Check `candidates` again whenever any proposed event changes.
+Ordinals are local to a scenario. A required signer still needs authority.
 
 Pass the restoration object to `guarded-route --restoration options.json`.
 In a named ontology question the host supplies the same scenarios.
@@ -152,7 +216,8 @@ impact and citation projections. Keep the archive ID separately. Readback
 recomputes costs and pruning from recorded outcomes. To check policy
 decisions, call `verify_recovery(search, evaluate=check)` or replay the
 original ontology scenario against its pinned database. Keep the full
-proof separately when exporting an embedded forward search.
+proof separately when exporting an embedded forward search. The outer
+candidate details and withdrawal citations belong to that proof.
 
 The [public-data examples](../examples/public-recovery/README.md) contain
 source terms, timing assumptions, a Japanese workbook control, English

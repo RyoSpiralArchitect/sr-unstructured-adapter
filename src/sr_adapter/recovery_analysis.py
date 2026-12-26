@@ -24,6 +24,8 @@ def constrain_recovery(search, *, limits, evaluate, max_checks=None):
             raise ValueError("Do not change the impact model when tightening resource limits")
         if key == "protected":
             value = sorted(set(value).union(planning.get(key, [])))
+        elif key == "requires_any":
+            value = [list(c) for c in sorted({tuple(c) for c in planning.get(key, []) + value})]
         elif key == "capacity_minutes":
             old = planning.get(key, {})
             value = {**old, **{actor: min(limit, old.get(actor, limit)) for actor, limit in value.items()}}
@@ -97,6 +99,9 @@ def explain_recovery(search, changes):
         end = min(end, instant(limits["deadline"]))
     release = max(start, instant(limits.get("not_before", saved["observed_at"])))
     row, conflict = _assess(ids, actions, _reach(actions, limits), start, release, end, limits)
+    missing = [c for c in limits.get("requires_any", ()) if set(c).isdisjoint(ids)]
+    if missing and conflict is None:
+        conflict = "uncovered_requirement"
     trial = next((t for t in saved["trials"] if t["changes"] == ids), None)
     comparisons = []
     for plan in saved["frontier"]:
@@ -108,6 +113,7 @@ def explain_recovery(search, changes):
     timeline, overlaps = _timeline(ids, actions)
     return {**row, "search_id": saved["search_id"], "search_status": saved["status"],
             "evaluated": trial is not None, "trial": trial, "resource_conflict": conflict,
+            "missing_requirements": missing,
             "on_frontier": any(plan["changes"] == ids for plan in saved["frontier"]),
             "timeline": timeline, "overlaps": overlaps,
             "release_wait_us": (instant(row["ready_at"]) - latest) // timedelta(microseconds=1),

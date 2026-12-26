@@ -10,11 +10,12 @@ import re
 
 from .approval_time import instant, utc
 from .knowledge import sha256
+from .recovery_coverage import Coverage
 from .tables import canonical_json
 
 OBJECTIVES = ("changes", "elapsed_us", "peak_minutes", "impact_count")
 _LIMITS = {"max_changes", "max_actor_minutes", "max_impacts", "protected", "capacity_minutes",
-           "deadline", "not_before", "impact_edges"}
+           "deadline", "not_before", "impact_edges", "requires_any"}
 _MAX_ITEMS = 32
 _MAX_NODES = 256
 _MAX_MINUTES = 525600
@@ -33,12 +34,12 @@ def _count(value, maximum, *, positive=False):
     return value
 
 
-def _ids(items):
+def _ids(items, *, subject="impact"):
     if type(items) is not list or len(items) > _MAX_NODES:
-        raise ValueError("Supply a list of up to 256 impact IDs")
+        raise ValueError(f"Supply a list of up to 256 {subject} IDs")
     unique = {_id(key) for key in items}
     if len(unique) != len(items):
-        raise ValueError("Duplicate impact ID")
+        raise ValueError(f"Duplicate {subject} ID")
     return sorted(unique)
 
 
@@ -67,6 +68,14 @@ def validate_planning(options):
         result["capacity_minutes"] = {_id(k): _count(v, _MAX_ITEMS * _MAX_MINUTES) for k, v in limits.items()}
     if "protected" in options:
         result["protected"] = _ids(options["protected"])
+    if "requires_any" in options:
+        clauses = options["requires_any"]
+        if type(clauses) is not list or not 1 <= len(clauses) <= 64:
+            raise ValueError("Require 1..64 coverage clauses")
+        unique = {tuple(_ids(group, subject="action")) for group in clauses}
+        if len(unique) != len(clauses) or () in unique or any(len(c) > _MAX_ITEMS for c in unique):
+            raise ValueError("Coverage clauses must be distinct nonempty lists of 1..32 action IDs")
+        result["requires_any"] = [list(c) for c in sorted(unique)]
     if "impact_edges" in options:
         edges = options["impact_edges"]
         if type(edges) is not list or len(edges) > 512:
@@ -188,14 +197,16 @@ def _evaluate(check, plan):
     return frozen
 
 
-def _search(groups, evaluate, max_checks):
-    """Traverse increasing cardinality. Each subtree has a disjoint suffix.
+def _search(groups, evaluate, max_checks, coverage=None):
+    """Traverse disjoint suffixes, using cardinality order by default.
 
     Adding another fixed action never improves a cost coordinate and strictly
     increases changes. A feasible subset dominates all its supersets, even
     when their route outcomes are non-monotone. Resource conflicts also
     persist. A negative domain result by itself never prunes a branch.
     """
+    if coverage:
+        groups = coverage.groups
     suffix = [1] * (len(groups) + 1)
     for i in reversed(range(len(groups))):
         suffix[i] = suffix[i + 1] * (1 + len(groups[i]))
@@ -203,29 +214,48 @@ def _search(groups, evaluate, max_checks):
     pending = deque([((), 0)])
     uncertain = False
     skipped = 0
-    while pending and len(trials) < max_checks:
-        keys, offset = pending.popleft()
+
+    def extend(keys, offset, needed):
+        extra = [((*keys, key), i + 1) for i in range(offset, len(groups)) for key in groups[i]]
+        if coverage:
+            extra.sort(key=lambda child: child[0][-1] not in needed)
+            extra.reverse()
+        pending.extend(extra)
+
+    while pending:
+        if coverage and coverage.visited >= coverage.state_limit:
+            break
+        keys, offset = pending.pop() if coverage else pending.popleft()
+        if coverage:
+            removed, needed = coverage.branch(keys, offset, suffix[offset], frontier, minimum)
+            skipped += removed
+            if removed:
+                if needed:
+                    extend(keys, offset, needed)
+                continue
+        if len(trials) == max_checks:
+            pending.append((keys, offset))
+            break
         row = evaluate(keys)
         trials.append(row)
         outcome = row["outcome"]
         uncertain |= outcome == "undetermined"
         if outcome == "reachable":
-            if not minimum or len(keys) == len(minimum[0]):
+            if not minimum or len(keys) < len(minimum[0]):
+                minimum = [row["changes"]]
+            elif len(keys) == len(minimum[0]):
                 minimum.append(row["changes"])
             if not any(_dominates(other, row) for other in frontier):
                 frontier = [other for other in frontier if not _dominates(row, other)]
                 frontier.append(row)
-        # A smaller or equal-sized feasible plan can also dominate the
-        # strict supersets of a failing plan. Always test this level itself
-        # to retain all minimum-count ties and exact resource diagnostics.
+        # Even if this trial failed, an existing solution no worse on all
+        # four costs dominates every strict superset of this selection.
         if outcome in ("infeasible", "reachable") or any(
                 all(w["cost"][k] <= row["cost"][k] for k in OBJECTIVES) for w in frontier):
             row["pruned"] = suffix[offset] - 1
             skipped += row["pruned"]
             continue
-        for i in range(offset, len(groups)):
-            for key in groups[i]:
-                pending.append(((*keys, key), i + 1))
+        extend(keys, offset, set())
 
     if pending:
         status = "limited"
@@ -236,6 +266,7 @@ def _search(groups, evaluate, max_checks):
     complete = status == "minimum"
     return {
         "status": status, "max_checks": max_checks, "compatible_sets": suffix[0],
+        **({"coverage": coverage.stats()} if coverage else {}),
         "pruned": skipped, "unchecked": suffix[0] - skipped - len(trials),
         "trials": trials, "minimum_changes": len(minimum[0]) if complete else None,
         "plans": minimum if complete else [],
@@ -256,6 +287,8 @@ def plan_recovery(actions, *, observed_at, as_of, evaluate, planning=None, max_c
     maximum assigned minutes for one actor and distinct potentially affected
     targets. Equal vectors retain distinct plans. No weights are assumed.
     Only status minimum certifies plans, including the empty one.
+    Optional requires_any specifies groups of alternatives. At least
+    one action from each group is mandatory, independent of the callback.
     """
     start, horizon = instant(observed_at), instant(as_of)
     if horizon <= start or not callable(evaluate):
@@ -281,9 +314,14 @@ def plan_recovery(actions, *, observed_at, as_of, evaluate, planning=None, max_c
             return {**row, "outcome": "infeasible", "reason": conflict}
         return {**row, **_evaluate(evaluate, row)}
 
+    groups = list(slots.values())
+    coverage = None
+    if "requires_any" in options:
+        work = {k: (instant(v["at"]), v["minutes"]) for k, v in rows.items()}
+        coverage = Coverage(options["requires_any"], groups, work, impacts, start, release, end)
     result = {"profile": "recovery_planning/1", "simulation_only": True,
               "observed_at": utc(start), "as_of": utc(horizon), "objectives": list(OBJECTIVES),
-              "planning": options, "schedule": rows, **_search(list(slots.values()), trial, max_checks)}
+              "planning": options, "schedule": rows, **_search(groups, trial, max_checks, coverage)}
     return {**result, "search_id": sha256(canonical_json(result))}
 
 
@@ -293,7 +331,7 @@ def verify_recovery(search, *, evaluate=None):
     Without a callback, replay the saved domain outcomes to check resources,
     pruning, coverage, ties and digests. Pass an independent evaluator to also
     reproduce the outcomes. For an ontology forward search, the outer proof
-    and its candidate records must be checked against the source separately.
+    and its candidate and withdrawal records need separate source checks.
     Returns the verified standalone search, excluding any ontology wrapper.
     """
     if type(search) is not dict or search.get("profile") != "recovery_planning/1":
@@ -301,6 +339,9 @@ def verify_recovery(search, *, evaluate=None):
     saved = dict(search)
     if saved.get("operation") == "append_approval" and "candidates" in saved:
         del saved["operation"], saved["candidates"]
+        # The route proof adds evidence for upcoming ledger withdrawals
+        # after sealing the resource search, alongside the candidate list.
+        saved.pop("withdrawals", None)
     try:
         actions = [dict(row, id=key) for key, row in saved["schedule"].items()]
         outcomes = {tuple(t["changes"]): {k: v for k, v in t.items() if k not in _RESERVED}

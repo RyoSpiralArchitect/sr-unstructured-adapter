@@ -117,11 +117,17 @@ def test_unknown_metadata_is_not_free_and_callback_cannot_write_costs():
         run([action], set(), max_checks=True)
 
 
-def test_exhaustive_independent_oracle_with_nonmonotone_truth_table():
+@pytest.mark.parametrize("covered", [False, True])
+def test_exhaustive_independent_oracle_with_nonmonotone_truth_table(covered):
     rng = random.Random(31349)
+    requirements = random.Random(7928)
     for _ in range(60):
         # Alternatives in the same slot may be scheduled very far apart.
         slots = [0, 1, 2, 1, 3, 4, 5, 0]
+        clauses = set()
+        if covered:
+            for _ in range(requirements.randint(1, 6)):
+                clauses.add(tuple(sorted(requirements.sample("01234567", requirements.randint(1, 6)))))
         end = [rng.randint(5, 105) for _ in slots]
         actors = [rng.choice("ABC") for _ in slots]
         minutes = [rng.randint(1, 23) for _ in slots]
@@ -138,6 +144,8 @@ def test_exhaustive_independent_oracle_with_nonmonotone_truth_table():
                     continue
                 plan = frozenset(str(i) for i in indices)
                 feasible.add(plan)
+                if any(plan.isdisjoint(clause) for clause in clauses):
+                    continue
                 load = {k: 0 for k in "ABC"}
                 busy, affected = set(), set()
                 for i in indices:
@@ -154,8 +162,11 @@ def test_exhaustive_independent_oracle_with_nonmonotone_truth_table():
         def efficient(v):
             return not any(w != v and all(i <= j for i, j in zip(w, v)) for w in vectors.values())
 
-        result = run(offers, feasible, planning={"max_actor_minutes": 32, "impact_edges": [["p", "q"], ["r", "p"]],
-                                                 "not_before": "2026-01-08T09:15:00Z"})
+        limits = {"max_actor_minutes": 32, "impact_edges": [["p", "q"], ["r", "p"]],
+                  "not_before": "2026-01-08T09:15:00Z"}
+        if covered:
+            limits["requires_any"] = [list(c) for c in sorted(clauses)]
+        result = run(offers, feasible, planning=limits)
         assert result["unchecked"] == 0 and result["compatible_sets"] == compatible
         assert len(result["trials"]) + result["pruned"] == compatible
         best = min(map(len, vectors), default=None)
