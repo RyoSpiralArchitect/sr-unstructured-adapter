@@ -102,4 +102,3 @@ def working_day_window(start, count, *, holidays, valid_from, valid_through, sou
     return {"calendar_id": sha256(canonical_json(identity)), "source_sha256": source_sha256,
             "start": start, "working_days": counted,
             "last_working_day": counted[-1], "next_working_day": day.isoformat(), "skipped": skipped}
-

@@ -164,4 +164,3 @@ def test_exhaustive_independent_oracle_with_nonmonotone_truth_table():
         output = {frozenset(r["changes"]): tuple(r["cost"][k] for k in result["objectives"])
                   for r in result["frontier"]}
         assert output == {p: v for p, v in vectors.items() if efficient(v)}
-

@@ -97,6 +97,10 @@ def _actions(items, start, end):
             raise ValueError("Recovery actions must finish after observation and within the horizon")
         row = {"at": utc(when), "actor_id": _id(raw["actor_id"]),
                **validate_work({k: raw[k] for k in ("minutes", "affects")})}
+        try:
+            when - timedelta(minutes=row["minutes"])
+        except OverflowError as exc:
+            raise ValueError("Work starts outside the supported UTC range") from exc
         if "slot" in raw:
             row["slot"] = _id(raw["slot"])
         records[key] = row
@@ -311,4 +315,3 @@ def verify_recovery(search, *, evaluate=None):
     except (KeyError, TypeError, AttributeError, RecursionError) as exc:
         raise ValueError("Malformed recovery search") from exc
     return checked
-

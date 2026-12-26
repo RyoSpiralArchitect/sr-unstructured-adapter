@@ -141,4 +141,3 @@ def test_frontier_in_named_question_is_auditable_and_truncated_only_in_projectio
     proof = json.loads((destination / "route-proofs.json").read_bytes())["cancel"]
     assert len(proof["restoration"]["forward"]["frontier"]) == 18
     assert read_ontology_answer(destination)["citations"]
-

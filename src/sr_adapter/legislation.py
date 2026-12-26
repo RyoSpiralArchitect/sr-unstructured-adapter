@@ -150,4 +150,3 @@ def extract_legislation(data, *, selectors):
         raise ValueError("Unsupported legislation document")
     result.update(source_sha256=sha256(data), profile="legislation_passages/1")
     return {**result, "selection_id": sha256(canonical_json(result))}
-
