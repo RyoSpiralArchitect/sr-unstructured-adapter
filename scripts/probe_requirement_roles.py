@@ -66,13 +66,15 @@ class Observed(Supported):
         return value
 
 
-def _case(archive, job, calendar, mode, join, connected):
+def _case(archive, job, calendar, mode, join, connected, work_holds):
     c = job["context"]
     jp, amend = c["jurisdiction"] == "JP", "release_change" in c
     name = "ja-source" if jp else "en-2025" if amend else "en-" + c["publication_day"][:4]
     base = "passage" if mode == "combined" else mode
     source = ("identity" if mode == "combined" and name == "en-2025" else base) + "." + name
     work = base + "." + ("ja-work" if jp else "en-lot" if amend else "en-work")
+    if work in work_holds:
+        return {"work": work, "hold": work_holds[work]}
     for run, layer in ((source, "primary"), (work, "operations")):
         checked = archive["checked"][run]
         if checked["issues"] or any(u["layer"] != layer for u in checked["units"].values()):
@@ -100,16 +102,21 @@ def _case(archive, job, calendar, mode, join, connected):
             "source_claims": sorted(obs.used), "required": mapping["required"], "review": review, "block": block}
 
 
-def predict(host, database, archive_id, mode, join, *, connected=False):
+def predict(host, database, archive_id, mode, join, *, connected=False, work_holds=None):
     if not archive_id or sha256(canonical_json(host)) != HOST:
         raise ValueError("Pin the extraction archive and use the frozen host contexts")
     if mode not in ("quote", "passage", "combined") or type(join) is not bool or type(connected) is not bool:
         raise ValueError("Expected an extraction cohort and an explicit role choice")
     archive = read_requirement_archive(database, expected_id=archive_id)
+    if work_holds is None:
+        work_holds = {}
+    if (type(work_holds) is not dict or work_holds.keys() - archive["checked"].keys()
+            or any(type(reason) is not str or not reason for reason in work_holds.values())):
+        raise ValueError("Supply a reason for each held work run in the archive")
     cases = {}
     for name, job in host["cases"].items():
         try:
-            cases[name] = _case(archive, job, host["calendar"], mode, join, connected)
+            cases[name] = _case(archive, job, host["calendar"], mode, join, connected, work_holds)
         except ValueError as exc:
             cases[name] = {"hold": str(exc)}
     return dict(archive_id=archive_id, host_id=HOST, mode=mode, join=join, connected=connected,

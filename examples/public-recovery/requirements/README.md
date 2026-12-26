@@ -203,9 +203,14 @@ python scripts/probe_work_omissions.py recorded --connected --repeat shared > sh
 | Same work omission in both runs | 500 | 102 | 0 | 0 | 56 |
 
 Holds do not contribute to difference columns. These columns overlap.
-A search fingerprint includes the entire reviewed input and trial details.
+The search ID covers the submitted offers, planning options and recorded
+trial results. It does not directly include required tasks or effects
+supplied to the evaluator. In the intact selected run, all 24 searches
+matched the reference including review and block flags. Required task
+sets matched in 23 of 24 cases. See `jp-first` above.
 The last column compares the minimum action sets and full Pareto plans,
 including workloads and affected targets. The repeated comparison checks
-only the three operations runs and holds every case using a changed
+only the three operations runs. The script checks for disagreements
+before calling the planner and skips every case using a changed
 instruction. Differences in free-text gaps remain visible in the separate
 comparison report. Agreement alone cannot reveal identical omissions.

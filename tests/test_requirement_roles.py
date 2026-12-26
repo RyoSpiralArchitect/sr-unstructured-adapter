@@ -220,7 +220,45 @@ def test_single_and_shared_omissions_preserve_original_rows(tmp_path, monkeypatc
     case = dict(work="a", status="minimum", required=["fix"], review=None, block=None,
                 search_id="original", plans=[["desk"]], frontier=[])
     changed = dict(case, search_id="other", plans=[["fast"]])
-    result = compare_cases({"x": case}, {"x": changed}, None)
+    result = compare_cases({"x": case}, {"x": changed})
     assert result["visible"] == ["x"] and result["status"] == []
-    held = compare_cases({"x": case}, {"x": changed}, "a")
+    with pytest.raises(ValueError, match="held case"):
+        compare_cases({"x": case}, {"x": dict(changed, hold="late")})
+    held = compare_cases({"x": case}, {"x": {"work": "a", "hold": "repeat"}})
     assert held["held"] == ["x"] and held["visible"] == held["search"] == []
+
+
+def test_work_disagreement_skips_only_the_affected_search(tmp_path, monkeypatch):
+    from pathlib import Path
+    from test_recovery_requirements import fixture
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/"scripts"))
+    import probe_requirement_roles as probe
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A held work run must never enter the search")
+
+    monkeypatch.setattr(probe, "plan_recovery", unexpected)
+    # Only Japanese cases can reach a primary record when we lift the
+    # corresponding hold. The other two cohorts must stay held.
+    db = tmp_path/"work"
+    holds = {"passage." + name: "repeat mismatch" for name in ("ja-work", "en-work", "en-lot")}
+    runs = {key: fixture() for key in holds}
+    runs["passage.ja-source"] = fixture("primary")
+    pin = write_requirement_archive(db, runs)
+    host = probe.freeze()
+    held = probe.predict(host, db, pin, "combined", True, work_holds=holds)["cases"]
+    assert len(held) == 24
+    assert {v["work"] for v in held.values()} == holds.keys()
+    assert all(v == {"hold": "repeat mismatch", "work": v["work"]} for v in held.values())
+    with pytest.raises(ValueError, match="held work"):
+        probe.predict(host, db, pin, "combined", True, work_holds={"wrong": "repeat"})
+    def primary(obs, context):
+        assert context["jurisdiction"] == "JP"
+        raise probe.EvidenceGap("reached primary")
+
+    monkeypatch.setattr(probe, "_ja", primary)
+    del holds["passage.ja-work"]
+    partial = probe.predict(host, db, pin, "combined", True, work_holds=holds)["cases"]
+    assert {k for k, v in partial.items() if v["hold"] == "reached primary"} == {
+        k for k, v in held.items() if v["work"] == "passage.ja-work"}

@@ -157,7 +157,7 @@ def _matched_work(result, rubric, instruction):
 
 
 def _rebuild(name, context, resources, archive, db, calendar, stage, *, include_work):
-    from requirement_rubric import compare, reference
+    from requirement_rubric import reference
 
     # Select the applicable source revision, not the answer for the case.
     if context["jurisdiction"] == "JP":

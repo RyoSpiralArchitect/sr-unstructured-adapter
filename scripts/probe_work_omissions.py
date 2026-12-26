@@ -33,11 +33,13 @@ def _different(left, right, name, pin, other):
     return bool(report["changes"] or any(report["issues"]))
 
 
-def compare_cases(baseline, results, hold_run):
+def compare_cases(baseline, results):
     flags = {k: [] for k in ("held", "search", "status", "required", "plans", "frontier", "visible")}
     for key, old in baseline.items():
         new = results[key]
-        if "hold" in new or old["work"] == hold_run:
+        if "hold" in new:
+            if "search_id" in new:
+                raise ValueError("A held case must not contain a search result")
             flags["held"].append(key)
             continue
         if any(new[k] != old[k] for k in ("search_id", "block", "review")):
@@ -74,22 +76,22 @@ def run(base, *, connected=False, repeat="off"):
             for no, claim in enumerate(runs[name]["answer"]["claims"], 1):
                 db = Path(temp)/"omit.sqlite"
                 key = _omit(runs, name, claim, pin, db)
-                new = predict(host, db, key, "combined", True, connected=connected)
-                hold = None
+                work_holds = {}
                 if repeat != "off" and name in WORK:
                     right, right_id = other, other_id
                     if repeat == "shared":
                         right = Path(temp)/"repeat.sqlite"
                         right_id = _omit({name: control[name]}, name, claim, other_id, right)
                     if _different(db, right, name, key, right_id):
-                        hold = name
+                        work_holds[name] = "Work extraction disagrees with repeat"
                     if repeat == "shared":
                         right.unlink()
+                new = predict(host, db, key, "combined", True, connected=connected, work_holds=work_holds)
                 db.unlink()
-                flags = compare_cases(initial["cases"], new["cases"], hold)
+                flags = compare_cases(initial["cases"], new["cases"])
                 rows.append({"run_id": name, "claim": no, "unit": claim["unit"],
                              "triple": [claim[k] for k in ("s", "p", "o")], "synthetic_archive_id": key,
-                             "work_disagreement": hold is not None, "cases": flags})
+                             "work_disagreement": name in work_holds, "cases": flags})
     counts = {k: sum(len(row["cases"][k]) for row in rows) for k in rows[0]["cases"]}
     return {"simulation_only": True, "parent": pin, "connected": connected, "repeat": repeat,
             "omissions": len(rows), "tested": len(rows)*len(host["cases"]), "counts": counts, "results": rows}
