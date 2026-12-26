@@ -34,9 +34,26 @@ counterexample. It binds structured field roles while leaving impact scope
 to the description. It is a targeted follow-up after examining errors.
 
 The private experiment output can be replayed without sending another
-request. Under `trial/live/MODE` each completed request needs a canonical
-`TAG.answer.json` and `TAG.receipt.json` with the request, response and usage
-metadata checked by `score_requirements.py`.
+request. The preparation commands keep the minimised `fields.json` in each
+mode directory. Earlier bundles can still use `trial/inputs/fields.json`.
+
+For each tag in a mode's `plan.json`, the scorer reads the single-execution
+CLI directory `trial/live/MODE/TAG/`. For example, after inspecting the
+request, this optional command sends **one live request** and requires a
+new output directory.
+
+```sh
+sr-adapt knowledge ontology requirements trial/live/passage/ja-work.spec.json \
+  --out trial/live/passage/ja-work --execute
+```
+
+The scorer verifies the request bytes, response, answer, usage and receipt.
+Keep the raw provider envelope private. It also supports the original
+flat experiment export with `TAG.answer.json` and `TAG.receipt.json`.
+Use one layout per tag. Local imports cannot stand in for model receipts.
+The following scoring and replay commands are offline. If all cases are
+held, `replay.json` records the reasons and a null `planning_id`, and
+no empty plan archive is created.
 
 ```sh
 python scripts/score_requirements.py trial trial/evidence

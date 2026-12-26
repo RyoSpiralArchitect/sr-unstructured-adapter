@@ -204,13 +204,18 @@ def test_adls_manifest_last_replay_fetch_and_conflict(archive, tmp_path):
     assert not (tmp_path/"broken/manifest.json").exists()
 
 
-def test_fabric_file_readback_never_creates_or_changes_managed_tables(archive, target, tmp_path):
+@pytest.mark.parametrize("prefix", ["sr-adapter/demo", "sr-lab", "sr-adapter", "sr-adapter-v2"])
+def test_fabric_file_readback_never_creates_or_changes_managed_tables(archive, target, tmp_path, prefix):
     root, pin, _ = archive
     mock = FabricFixture(target)
-    config = {"service": "fabric", "lakehouse": target.model_dump(), "prefix": "sr-adapter/demo"}
+    config = {"service": "fabric", "lakehouse": target.model_dump(), "prefix": prefix}
+    folder = prefix if prefix.split("/")[0] == "sr-adapter" else f"sr-adapter/{prefix}"
+    expected = f"Files/{folder}/{pin}"
+    assert staging_plan(root, config, expected_id=pin)["staging_path"] == expected
     first = stage_database(root, config, expected_id=pin, receipt=tmp_path/"log", **mock.kwargs)
     assert first["status"] == "committed" and first["catalog"] == "not_registered" and not mock.loads
-    assert all(path.startswith("Files/sr-adapter/") for path in mock.files)
+    assert first["staging_path"] == expected
+    assert all(path.startswith(expected + "/") for path in mock.files)
     assert "fixture-secret" not in (tmp_path/"log").read_text()
     assert fetch_database(config, tmp_path/"test", expected_id=pin, **mock.kwargs)["archive_id"] == pin
     mock.fail_upload = True
@@ -228,7 +233,7 @@ def test_spark_location_preserves_selected_regional_endpoint(archive, target):
               "lakehouse": {**target.model_dump(), "onelake_endpoint": endpoint}}
     info = staging_plan(root, config, expected_id=pin)
     assert info["spark_uri"] == (f"abfss://{target.workspace_id}@westus-onelake.dfs.fabric.microsoft.com/"
-                                 f"{target.lakehouse_id}/Files/example/{pin}")
+                                 f"{target.lakehouse_id}/Files/sr-adapter/example/{pin}")
 
 
 def test_cloud_rejects_ambiguous_targets_and_non_delta_databricks(archive):
@@ -272,3 +277,56 @@ def test_archived_input_changes_in_ontology_reject_export(approval, tmp_path):
         conn.execute("UPDATE sro_files SET data=X'00' WHERE path='manifest.json'")
     with pytest.raises(ValueError, match="Archived ontology"):
         export_database(db, tmp_path/"tampered")
+
+
+@pytest.mark.parametrize("outcome", ["source_only", "prepared", "failed", "unknown"])
+def test_initial_ingestion_before_first_snapshot_round_trips(tmp_path, outcome):
+    from sr_adapter.ontology_ingest import ingest_ontology_source, ontology_ingestion_status
+
+    path, db = tmp_path / "data.csv", tmp_path / "unbound.sqlite"
+    path.write_bytes(b"A,B\n" if outcome == "source_only" else b"A,B\na,b\n")
+
+    def fail(*args, **kwargs):
+        if outcome == "unknown":
+            raise ValueError("Stopped")
+        if outcome == "failed":
+            return {"status": "completed", "model": "gpt-6-luna", "output": []}
+        pytest.fail("No model call expected")
+
+    report = ingest_ontology_source(path, db, execute=outcome != "prepared", complete=fail, adapter_id="fixture")
+    assert report["status"] == outcome
+    run = report["run_id"]
+    before = ontology_ingestion_status(db, run)
+    root = tmp_path/"replica"
+    transfer = export_database(db, root)
+    with open_replica(root, expected_id=transfer["archive_id"]) as restored:
+        assert ontology_ingestion_status(restored, run) == before
+        with closing(sqlite3.connect(restored)) as conn:
+            assert conn.execute("SELECT data FROM sro_ingestion_files WHERE path='source.bin'").fetchone() == (
+                path.read_bytes(),)
+            assert conn.execute("SELECT count(*) FROM sro_snapshots").fetchone() == (0,)
+
+
+def test_populated_ontology_cannot_omit_relation_metadata(approval, tmp_path):
+    _, db, *_ = approval
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("DROP TABLE sr_relation_datasets")
+    with pytest.raises(ValueError):
+        export_database(db, tmp_path/"broken")
+
+
+@pytest.mark.parametrize("tamper", [
+    "UPDATE sro_ingestion_files SET data=X'00'",
+    "DELETE FROM sro_ingestion_files",
+    "UPDATE sro_ingestion_files SET run_id='wrong'",
+])
+def test_template_source_is_verified_before_portable_export(tmp_path, tamper):
+    from sr_adapter.ontology_ingest import ingest_ontology_source
+
+    path, db = tmp_path / "template.csv", tmp_path / "template.sqlite"
+    path.write_bytes(b"A,B\n")
+    assert ingest_ontology_source(path, db)["status"] == "source_only"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(tamper)
+    with pytest.raises(ValueError, match="ingestion"):
+        export_database(db, tmp_path/"broken")

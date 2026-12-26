@@ -14,7 +14,7 @@ from .approval_time import instant, utc
 from .knowledge import sha256
 from .recovery_plans import OBJECTIVES, _count, _dominates, _id, _ids, _reach, validate_planning, validate_work
 from .tables import canonical_json
-from .working_days import _date
+from .working_days import _closed_dates, _date
 
 _MINUTE = timedelta(minutes=1)
 _PROFILE = "recovery_schedule/1"
@@ -72,16 +72,29 @@ def office_windows(first, last, *, zone, opens, closes, weekdays=None, holidays=
         if (type(holidays) is not dict or set(holidays) - {"source_sha256"} != {"holidays", "valid_from", "valid_through"}
                 or _date(holidays["valid_from"]) > start or _date(holidays["valid_through"]) < end):
             raise ValueError("Holiday calendar does not cover the office range")
-        regions = holidays["holidays"]
-        if type(regions) is not dict or not regions or any(type(ds) is not list for ds in regions.values()):
-            raise ValueError("Expected nonempty regional coverage")
-        closed = {_date(d) for dates in regions.values() for d in dates}
+        regions = _closed_dates(holidays["holidays"], holidays.get("source_sha256"))
+        closed = set().union(*regions.values())
     result = []
     for offset in range((end - start).days+1):
         day = start + timedelta(days=offset)
         if day.weekday() in days and day not in closed:
             result.append([_civil(day, opens, office), _civil(day, closes, office)])
     return result
+
+
+def retiming_limits(planning, work):
+    """Combine the host's reviewed limits with all binding constraints."""
+    limits = validate_planning(planning)
+    binding = validate_planning(work)
+    if binding.keys() - {"requires_any", "protected", "impact_edges"}:
+        raise ValueError("Unexpected work constraints")
+    for key, values in binding.items():
+        combined = limits.get(key, []) + values
+        if key == "protected":
+            limits[key] = sorted(set(combined))
+        else:
+            limits[key] = [list(row) for row in sorted({tuple(v) for v in combined})]
+    return validate_planning(limits)
 
 
 def _minute(value):

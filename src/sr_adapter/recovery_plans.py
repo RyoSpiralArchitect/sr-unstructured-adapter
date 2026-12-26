@@ -342,6 +342,7 @@ def verify_recovery(search, *, evaluate=None):
         # The route proof adds evidence for upcoming ledger withdrawals
         # after sealing the resource search, alongside the candidate list.
         saved.pop("withdrawals", None)
+        saved.pop("prefix_gates", None)
     try:
         actions = [dict(row, id=key) for key, row in saved["schedule"].items()]
         outcomes = {tuple(t["changes"]): {k: v for k, v in t.items() if k not in _RESERVED}

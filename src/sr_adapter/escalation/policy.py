@@ -84,6 +84,8 @@ class EscalationPolicyEngine:
         candidates: List[SelectionCandidate] = []
         semantic_forced: List[int] = []
         for idx, block in enumerate(blocks):
+            if not block.text and block.attrs.get("parser_warning"):
+                continue
             if enforce_types and block.type not in allow_set:
                 continue
 

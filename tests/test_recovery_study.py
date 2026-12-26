@@ -151,3 +151,77 @@ def test_same_search_does_not_hide_a_difference_in_reference_needs(tmp_path, stu
     del rules["effects"]["b"]
     with pytest.raises(ValueError, match="coverage"):
         write_recovery_study(tmp_path/"bad", **study)
+
+
+def _parent(study, *, slot=None, **limits):
+    case = study["cases"]["example"]
+    offers = [dict(v, id=k, **({"slot": slot} if slot else {})) for k, v in case["search"]["schedule"].items()]
+    case["search"] = plan_recovery(offers, observed_at=at(0), as_of=at(60),
+        planning={**case["inputs"]["binding"]["planning"], **limits},
+        evaluate=lambda ids, ready: {"outcome": "reachable" if ids else "blocked"})
+    return case
+
+
+@pytest.mark.parametrize("gate", [{"not_before": at(50)}, {"deadline": at(3)}, {"unsupported": "x"}])
+def test_unenforced_gate_must_not_appear_in_trace(tmp_path, study, gate):
+    study["cases"]["example"]["inputs"]["gates"] = gate
+    with pytest.raises(ValueError, match="gates|planning options"):
+        write_recovery_study(tmp_path/"bad", **study)
+    assert not (tmp_path/"bad").exists()
+
+
+def test_link_preserves_the_reviewed_and_binding_coverage(tmp_path, study):
+    case = _parent(study, requires_any=[["b"]])
+    assert case["search"]["plans"] == [["b"]]
+    assert study["schedules"]["schedule"]["plans"][0]["changes"] == ["a"]
+    with pytest.raises(ValueError, match="Schedule differs"):
+        write_recovery_study(tmp_path/"bad", **study)
+    request = deepcopy(study["schedules"]["schedule"]["request"])
+    request["planning"]["requires_any"].append(["b"])
+    study["schedules"]["schedule"] = schedule_recovery(**request)
+    assert write_recovery_study(tmp_path/"ok", **study)
+
+
+def test_schedule_keeps_parent_slot_even_with_unchanged_coverage(tmp_path, study):
+    _parent(study, slot="either")
+    with pytest.raises(ValueError, match="Schedule differs"):
+        write_recovery_study(tmp_path/"bad", **study)
+
+
+def test_retiming_cannot_turn_two_exclusive_offers_into_one_solution(tmp_path, study):
+    case = _parent(study, slot="either", requires_any=[["a"], ["b"]])
+    assert case["search"]["status"] == "no_solution"
+    request = deepcopy(study["schedules"]["schedule"]["request"])
+    request["planning"]["requires_any"] += [["a"], ["b"]]
+    study["schedules"]["schedule"] = schedule_recovery(**request)
+    assert study["schedules"]["schedule"]["status"] == "minimum"
+    with pytest.raises(ValueError, match="Schedule differs"):
+        write_recovery_study(tmp_path/"bad", **study)
+    for action in request["actions"]:
+        action["slot"] = "either"
+    study["schedules"]["schedule"] = schedule_recovery(**request)
+    assert study["schedules"]["schedule"]["status"] == "no_solution"
+    assert write_recovery_study(tmp_path/"ok", **study)
+
+
+def test_schedule_cannot_drop_additional_host_protection(tmp_path, study):
+    work = study["runs"]["work"]
+    work["answer"]["claims"].append(dict(s="fix", p="protects", o="book", unit="U001"))
+    study["expectations"]["work"] = rubric(work)
+    parent = tmp_path/"protected"
+    req_id = write_requirement_archive(parent, study["runs"])
+    binding = bind_requirement_work(parent, expected_id=req_id, run_id="work", complete=True,
+                                     active_guards=["fix"], offered=["a", "b"], accepted=list(range(1, 8)))
+    study["cases"]["example"]["inputs"]["binding"] = binding
+    case = _parent(study, protected=["book", "copy"])
+    assert case["search"]["status"] == "no_solution"
+    request = deepcopy(study["schedules"]["schedule"]["request"])
+    request["planning"] = binding["planning"]
+    study["schedules"]["schedule"] = schedule_recovery(**request)
+    assert study["schedules"]["schedule"]["status"] == "minimum"
+    with pytest.raises(ValueError, match="Schedule differs"):
+        write_recovery_study(tmp_path/"bad", **study)
+    request["planning"] = case["search"]["planning"]
+    study["schedules"]["schedule"] = schedule_recovery(**request)
+    assert study["schedules"]["schedule"]["status"] == "no_solution"
+    assert write_recovery_study(tmp_path/"ok", **study)

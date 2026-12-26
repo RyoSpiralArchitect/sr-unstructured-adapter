@@ -190,6 +190,9 @@ def check_recovery_facts(path, *, archive_id, case_id, fields, reported):
             status = "matched"
         else:
             status = "mismatch"
-        details[name] = {**spec, "expected": expected, "reported": claim, "status": status}
+        # Paths and reported lists contain only validated scalar values.
+        # A caller may reuse both containers for the next case.
+        details[name] = {**spec, "path": spec["path"].copy(), "expected": expected,
+                         "reported": claim.copy() if type(claim) is list else claim, "status": status}
     return {"archive_id": archive_id, "case_id": case_id, "fields": details,
             "status": "matched" if all(d["status"] == "matched" for d in details.values()) else "review"}
