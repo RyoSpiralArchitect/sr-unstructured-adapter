@@ -1,0 +1,114 @@
+"""Minute-exact schedules for reviewed constraints. All timings are simulations."""
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+
+import pytest
+
+from sr_adapter.recovery_schedule import office_windows, schedule_recovery, verify_schedule
+
+
+def at(n):
+    return (datetime(2026, 6, 1, tzinfo=timezone.utc) + timedelta(minutes=n)).isoformat().replace("+00:00", "Z")
+
+
+def job(key, minutes, actor="X", **opts):
+    return dict(id=key, actor_id=actor, minutes=minutes, affects=[key], **opts)
+
+
+def run(actions, *, guards=None, end=120, availability=None, eligibility="reviewed", max_orders=50, **limits):
+    return schedule_recovery(
+        actions, observed_at=at(0), as_of=at(end), planning={"requires_any": guards or [[r["id"]] for r in actions],
+                                                             **limits},
+        availability=availability if availability is not None else {r["actor_id"]: [[at(0), at(end)]] for r in actions},
+        eligibility=eligibility, max_orders=max_orders,
+    )
+
+
+def test_conflict_resolved_without_defeating_protected_target():
+    jobs = [job("rapid", 28, "P", earliest=at(2)), job("desk", 18, "D", earliest=at(77)),
+            job("a", 12, earliest=at(26)), job("b", 10, earliest=at(35))]
+    groups = [["rapid", "desk", "a"], ["rapid", "desk", "b"]]
+    limits = dict(guards=groups, impact_edges=[["desk", "file"], ["rapid", "other"], ["other", "fwd"]])
+    result = verify_schedule(run(jobs, **limits))
+    pair = next(p for p in result["frontier"] if p["changes"] == ["a", "b"])
+    assert pair["ready_at"] == at(48) and pair["timeline"][1]["start"] == at(38)
+    assert pair["actor_minutes"]["nominal"] == {"X": 22}
+    assert len(result["plans"]) == 2
+    result = run(jobs, **limits, protected=["file", "fwd"])
+    assert result["minimum_changes"] == 2
+    assert run(jobs, **limits, protected=["file", "fwd"], deadline=at(47))["status"] == "no_solution"
+    jobs[3]["actor_id"] = "Y"
+    pair, = run(jobs, **limits, protected=["file", "fwd"])["plans"]
+    assert pair["ready_at"] == at(45) and pair["cost"]["peak_minutes"] == 12
+
+
+def test_later_approval_required_and_exact_expiry_fails():
+    a = job("approval", 10, valid_for=10)
+    b = job("issue", 5, "Y", after=["approval"])
+    result = run([a, b], guards=[["issue"]], not_before=at(60))
+    plan, = result["plans"]
+    assert plan["timeline"][0]["start"] == at(41)
+    assert plan["timeline"][0]["latest_finish"] == at(51)
+    assert plan["ready_at"] == at(60)
+    assert run([{**a, "finish_by": at(50)}, b], not_before=at(60))["status"] == "no_solution"
+    assert run([{**a, "expires_at": at(60)}, b], not_before=at(60))["status"] == "no_solution"
+    impossible = run([{**a, "valid_for": 5}, b])
+    assert impossible["rejected_orders"] == {"lifetime": 1}
+    assert run([{**a, "valid_for": 6}, b])["status"] == "minimum"
+
+
+def test_shift_boundaries_delayed_for_a_break_and_precedence():
+    # The first slot for a is useless because b cannot start before minute 45.
+    windows = {"X": [[at(0), at(15)], [at(43), at(50)], [at(50), at(70)]], "Y": [[at(45), at(80)]]}
+    a, b = job("a", 10, valid_for=7), job("b", 5, "Y", after=["a"])
+    plan, = run([a, b], availability=windows)["frontier"]
+    assert plan["ready_at"] == at(58)
+    assert [j["start"] for j in plan["timeline"]] == [at(43), at(53)]
+    assert run([dict(a, after=["b"]), b], availability=windows)["status"] == "no_solution"
+    assert run([a, b], availability=dict(windows, Y=[]))["status"] == "no_solution"
+
+
+def test_earliest_actor_order_and_partial_results_are_not_certified():
+    a, b = job("a", 12), job("b", 10, finish_by=at(11))
+    exact = run([a, b])
+    assert [s["id"] for s in exact["plans"][0]["timeline"]] == ["b", "a"]
+    assert exact["order_checks"] == 2
+    partial = run([a, b], max_orders=1)
+    assert (partial["status"], partial["plans"], partial["frontier"]) == ("limited", [], [])
+    other = run([a, b], guards=[["a", "b"]], max_orders=1)
+    assert other["status"] == "limited" and other["minimum_changes"] is None
+    assert run([a, b], eligibility="undetermined")["status"] == "undetermined"
+    assert run([a, b], eligibility="blocked")["order_checks"] == 0
+    assert run([{**a, "slot": "one"}, {**b, "slot": "one"}])["status"] == "no_solution"
+    exact["frontier"][0]["ready_at"] = at(0)
+    with pytest.raises(ValueError, match="replay"):
+        verify_schedule(exact)
+
+
+def test_calendar_union_and_dst():
+    data = json.loads((Path(__file__).resolve().parents[1]/"examples/public-recovery/facts.json").read_bytes())
+    opts = dict(zone="Europe/London", opens="09:00", closes="17:00", holidays=data["uk-days.json"])
+    assert office_windows("2027-01-01", "2027-01-05", **opts) == [
+        ["2027-01-05T09:00:00Z", "2027-01-05T17:00:00Z"]]
+    assert office_windows("2026-06-01", "2026-06-01", **opts)[0][0] == "2026-06-01T08:00:00Z"
+    for day in ("2026-03-29", "2026-10-25"):
+        with pytest.raises(ValueError, match="unambiguous"):
+            office_windows(day, day, zone="Europe/London", opens="01:30", closes="03:00", weekdays=[6])
+    with pytest.raises(ValueError, match="cover"):
+        office_windows("1990-01-01", "1990-01-02", **opts)
+
+
+def test_empty_plan_and_reject_partial_definitions():
+    kwargs = dict(observed_at=at(0), as_of=at(30), availability={}, planning={"not_before": at(5)},
+                  eligibility="reviewed")
+    row, = schedule_recovery([], **kwargs)["frontier"]
+    assert row["changes"] == [] and row["ready_at"] == at(5)
+    assert schedule_recovery([], **{**kwargs, "planning": {"not_before": at(31)}})["status"] == "no_solution"
+    for kw in ({"availability": {}}, {"availability": {"X": [[at(3), at(3)]]}}, {"capacity_minutes": {"Y": 2}},
+               {"guards": [["b"]]}, {"eligibility": True}, {"max_orders": 0}):
+        with pytest.raises(ValueError):
+            run([job("a", 10)], **kw)
+    for bad in (job("a", 0), job("a", 2, after=["a"]), job("a", 2, earliest=at(2).replace("00Z", "01Z"))):
+        with pytest.raises(ValueError):
+            run([bad])
