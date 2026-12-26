@@ -417,3 +417,43 @@ def test_eight_level_demo_verifies_omissions_and_preserves_the_original_db(tmp_p
     assert {len(past["candidates"][i]["via"]) for i in (left, right)} == {4, 8}
     assert all(trial["outcome"] == "blocked" for trial in past["trials"][:-1])
     assert report["gamma"]["separate_ledger"]["trials"] == 1024
+
+
+def test_future_grant_recovers_prefix_dependencies_but_not_future_history(workflow):
+    db, policy, _, scenario, events = workflow
+    earlier = "2026-01-06T12:00:00Z"
+    extra = "Board -->|撤回 seal 2026-01-08T00:00:00Z| H\n"
+    proposed = _next([events[3]], BEFORE)
+    control = _proof(db, scenario(policy(), events[:3], as_of=earlier), forward=proposed)
+    assert control["restoration"]["forward"]["status"] == "minimum"
+    key = policy(LEDGER.rstrip()[:-3] + extra + "```\n")
+    result = _proof(db, scenario(key, events[:3], as_of=earlier), forward=proposed)
+    forward = result["restoration"]["forward"]
+    assert forward["status"] == "no_solution"
+    assert forward["withdrawals"] == {"withdrawal:seal": "2026-01-08T00:00:00Z"}
+    assert {"withdrawal:seal", "grant:seal", "grant:go", "grant:rd"} <= result["sources"].keys()
+    assert "withdrawn_at" not in result["grants"]["seal"]
+    assert result["gates"]["bx"]["reason"] == "not_started"
+    assert forward["prefix_gates"]["bx"]["reason"] == "approval_lapsed"
+    # The same supporting event recorded only after the observed cutoff
+    # must never leak into the proposal or into its supporting sources.
+    cutoff = "2026-01-05T12:00:00Z"
+    short = _proof(db, scenario(key, events[:2], as_of=cutoff), forward=proposed)
+    assert "withdrawal:seal" not in short["sources"]
+    with pytest.raises(ValueError, match="entire recorded history"):
+        _proof(db, scenario(key, events[:3], as_of=cutoff), forward=proposed)
+
+
+def test_dependency_candidates_stop_at_first_arrival():
+    from types import SimpleNamespace
+    from sr_adapter.ontology_restoration import _roots
+
+    edges = [dict(id=a+b, source_id=a, target_id=b) for a, b in (("B", "N"), ("N", "K"), ("K", "N"))]
+    proof = SimpleNamespace(
+        result=dict(edges=edges, source_id="B", target_id="N", max_hops=3),
+        consumers={edge["id"]: dict(principal_id="A", operation_id="loan",
+                                    requires={"all": [dict(principal_id=edge["id"], operation_id="review")]})
+                   for edge in edges})
+    assert _roots(proof, LOAN) == {("A", "X", "loan"): None, ("BN", "X", "review"): "BN"}
+    proof.result.update(source_id="N", max_hops=2)
+    assert set(_roots(proof, LOAN).values()) == {None, "NK", "KN"}
