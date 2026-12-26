@@ -14,6 +14,8 @@ def add_parser(subparsers):
     commands = parser.add_subparsers(dest="knowledge_command", required=True)
     from .ontology_cli import add_parser as add_ontology_parser
     add_ontology_parser(commands)
+    from .database_cli import add_parser as add_database_parser
+    add_database_parser(commands)
     extract = commands.add_parser("extract", help="Extract ruled PDF tables using an explicit ontology mapping")
     extract.add_argument("source", type=Path)
     extract.add_argument("--mapping", required=True, type=Path)
@@ -126,7 +128,10 @@ def add_parser(subparsers):
 
 def handle(args):
     try:
-        if args.knowledge_command == "ontology":
+        if args.knowledge_command == "database":
+            from .database_cli import handle as handle_database
+            result = handle_database(args)
+        elif args.knowledge_command == "ontology":
             from .ontology_cli import handle as handle_ontology
             result = handle_ontology(args)
         elif args.knowledge_command == "extract":

@@ -19,11 +19,14 @@ dependencies = [
     "python-dotenv>=1.0",
     "sentry-sdk>=1.39",
     "tomli>=2; python_version < '3.11'",
+    "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
 tables = ["pdfplumber>=0.11,<0.12"]
 lakehouse = ["pyarrow>=18"]
+delta = ["pyarrow>=18", "deltalake>=1,<2"]
+duckdb = ["pyarrow>=18", "duckdb>=1.2,<2"]
 ontology = ["pyarrow>=18"]
 ocr = ["pypdfium2>=5.0,<6"]
 azure = ["azure-storage-file-datalake>=12.16,<13", "azure-identity>=1.17,<2"]

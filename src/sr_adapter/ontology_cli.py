@@ -200,6 +200,10 @@ def add_parser(commands):
     show.add_argument("--database", type=Path, help="Original ontology database when exporting a source")
     show.add_argument("--source-out", type=Path, help="Export the selected citation's archived source to a new file")
     show.add_argument("--json", action="store_true", help="Emit the answer and citations as JSON")
+    for name in ("list", "search", "inspect", "inspect-path", "evaluate", "inspect-batch", "graphs",
+                 "inspect-graph", "neighbors", "route", "inspect-policy", "inspect-history", "guarded-route",
+                 "ask", "show-answer", "tools", "call", "status", "inspect-requirements"):
+        sub.choices[name].add_argument("--replica-id", help="Read --database as a pinned Parquet/Delta folder or DuckDB replica")
 
 
 def _read_json(path, expected, *, limit=64 * 1024):
@@ -228,6 +232,16 @@ def _graph_kwargs(args):
 
 
 def handle(args):
+    if getattr(args, "replica_id", None) is not None:
+        from copy import copy
+        from .portable_database import open_replica
+
+        if not args.database or getattr(args, "snapshot_mode", None) == "wal":
+            raise ValueError("Use a replica path and copy mode for local readback")
+        with open_replica(args.database, expected_id=args.replica_id) as db:
+            local = copy(args)
+            local.database, local.replica_id = db, None
+            return handle(local)
     from .local_ontology import (
         build_ontology_search_index,
         import_ontology,
