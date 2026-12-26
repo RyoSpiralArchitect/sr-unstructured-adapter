@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from public_recovery_sources import load_snapshot
 from sr_adapter.approval_time import instant, utc
 from sr_adapter.recovery_archive import read_recovery_archive
-from sr_adapter.recovery_schedule import office_windows, schedule_recovery
+from sr_adapter.recovery_schedule import office_windows, retiming_limits, schedule_recovery
 from sr_adapter.schedule_archive import read_schedule_archive, write_schedule_archive
 from sr_adapter.tables import canonical_json
 
@@ -23,12 +23,13 @@ def request(name, case, calendar):
     windows = office_windows(*dates, zone=zone, opens="09:00", closes="17:00", holidays=None if jp else calendar)
     # No earlier starts than the original offers. Permit delays, including at a release gate.
     jobs = [dict(id=k, actor_id=j["actor_id"], minutes=j["minutes"], affects=j["affects"],
-                 earliest=utc(instant(j["at"]) - timedelta(minutes=j["minutes"])))
+                 earliest=utc(instant(j["at"]) - timedelta(minutes=j["minutes"])),
+                 **({"slot": j["slot"]} if "slot" in j else {}))
             for k, j in search["schedule"].items()]
     return {
         "actions": jobs, "observed_at": start, "as_of": end,
         "availability": {j["actor_id"]: windows for j in jobs},
-        "planning": {**search["planning"], **inputs["binding"]["planning"]},
+        "planning": retiming_limits(search["planning"], inputs["binding"]["planning"]),
         "eligibility": "undetermined" if inputs["review"] else "blocked" if inputs["block"] else "reviewed",
     }
 

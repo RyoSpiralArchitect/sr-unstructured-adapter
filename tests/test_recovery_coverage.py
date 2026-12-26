@@ -55,6 +55,12 @@ def test_coverage_contradiction_can_be_replayed_without_any_domain_calls(tmp_pat
     answer = run(offers, {frozenset("a")}, planning={"requires_any": [["a"], ["b"]]})
     assert answer["status"] == "no_solution" and not answer["trials"]
     assert answer["coverage"]["uncovered"] == answer["pruned"] == answer["compatible_sets"] == 3
+    from sr_adapter.ontology_proof_tools import _compact_search
+
+    view = _compact_search(dict(answer, operation="append_approval", candidates={}))
+    assert not view["empty_set_trial"] and view["checks"] == view["trials_shown"] == 0
+    baseline = run(offers, {frozenset()})
+    assert _compact_search(dict(baseline, operation="append_approval", candidates={}))["empty_set_trial"]
     db = tmp_path / "results.sqlite"
     key = write_recovery_archive(db, cases={"c": dict(search=answer, inputs={}, evidence=[])}, evidence={})
     assert read_recovery_archive(db, expected_id=key)["cases"]["c"]["search"] == answer

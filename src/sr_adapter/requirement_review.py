@@ -2,7 +2,7 @@
 from collections import Counter, defaultdict
 
 from .recovery_plans import _id
-from .recovery_requirements import _bounded, _copy
+from .recovery_requirements import _bounded, _copy, _roles_match, _structured
 
 
 def checked_rubric(run, checked, items):
@@ -10,6 +10,7 @@ def checked_rubric(run, checked, items):
     items = _copy(items, 2 * 1024 * 1024)
     if type(items) is not list or len(items) > 2048:
         raise ValueError("Supply a list of up to 2048 expected statements")
+    bindings = _structured(run["spec"], checked["units"])
     known = set()
     for item in items:
         if type(item) is not dict or set(item) != {"s", "p", "o", "units", "cues"}:
@@ -27,6 +28,8 @@ def checked_rubric(run, checked, items):
         for unit in units:
             if unit not in checked["units"] or any(c not in checked["units"][unit]["text"] for c in cues):
                 raise ValueError("Expected cues must occur in each allowed source unit")
+            if not _roles_match(bindings, unit, item):
+                raise ValueError("Expected statement conflicts with a locator role")
     return items
 
 

@@ -529,9 +529,9 @@ def _registered_streamer(parser: ParserFunc, key: str):
 
 def _parse_fallback(path: Path, key: str, error: Exception) -> List[Block]:
     warning = f"{key} parser failed ({type(error).__name__})"
-    if key in {"pdf", "image", "docx", "xlsx", "pptx"}:
-        # Binary bytes are not extracted text. Preserve an observable failure
-        # instead of manufacturing paragraphs from a damaged container.
+    if key in {"pdf", "image", "docx", "xlsx", "pptx", "xml"}:
+        # A plain-text retry would bypass XML limits or expose raw bytes
+        # from a failed container. Keep only the diagnostic.
         return [Block(type="other", source=str(path), confidence=0.0,
                       attrs={"parser_warning": warning})]
     return [clone_model(block, attrs={**block.attrs, "parser_warning": warning})

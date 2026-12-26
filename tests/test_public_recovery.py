@@ -153,3 +153,32 @@ def test_compare_exact_notice_count_and_scope_against_public_evidence(demo, tmp_
     assert result["status"] == "review"
     assert result["fields"]["carrier_count"]["expected"] == 3
     assert result["fields"]["target"]["status"] == "matched"
+
+
+def test_notice_rejects_many_contracts_per_projected_award_and_duplicate_awards(demo):
+    _, _, sources, facts, _ = demo
+    pinned = facts["notice.json"]
+    awards = [{"id": key, "relatedLots": lots} for key, lots in pinned["award_lots"].items()]
+    contracts = [{"awardID": key, "dateSigned": value, "id": key}
+                 for key, value in pinned["observed_later"]["dates_signed"].items()]
+    common = {"tag": [], "ocid": sources.OCID, "date": pinned["published"]}
+    prior = dict(common, id="078613-2025", awards=awards)
+    change = dict(common, id=sources.UPDATE, awards=awards, tender={"specialRegime": []})
+    later = dict(common, id="030046-2026", contracts=contracts)
+
+    def project():
+        package = {"license": "https://" + sources.OGL, "releases": [prior, change, later]}
+        return sources._notice(json.dumps(package).encode())
+
+    assert project()["observed_later"]["dates_signed"] == pinned["observed_later"]["dates_signed"]
+    other = dict(contracts[-1], id="4", dateSigned="2026-03-29T09:00:00Z")
+    for repeated in ([other, *contracts], [*contracts, other], [*contracts, contracts[-1]]):
+        later["contracts"] = repeated
+        with pytest.raises(ValueError, match="awardID"):
+            project()
+    later["contracts"] = contracts
+    for release in (prior, change):
+        release["awards"] = [*awards, awards[0]]
+        with pytest.raises(ValueError, match="Duplicate"):
+            project()
+        release["awards"] = awards

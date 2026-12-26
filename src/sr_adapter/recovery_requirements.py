@@ -145,6 +145,12 @@ def _structured(spec, units):
     return {"locator_terms": bound, "locator_roles": roles}
 
 
+def _roles_match(bindings, unit, row):
+    required = bindings.get("locator_roles", {}).get(row["p"], {})
+    terms = bindings.get("locator_terms", {}).get(unit, {})
+    return all(row[role] == terms.get(field) for role, field in required.items())
+
+
 def _scope(spec):
     if "scope" not in spec:
         return {}
@@ -256,9 +262,7 @@ def check_requirements(spec, answer, *, request_id):
         if unit not in units or s not in spec["terms"] or o not in spec["terms"] or p not in spec["relations"]:
             issues.append({"claim": n, "error": "unbound"})
             continue
-        required = bindings.get("locator_roles", {}).get(p, {})
-        terms = bindings.get("locator_terms", {}).get(unit, {})
-        if any(row[role] != terms.get(field) for role, field in required.items()):
+        if not _roles_match(bindings, unit, row):
             issues.append({"claim": n, "error": "wrong_locator_role"})
             continue
         text = units[unit]["text"]

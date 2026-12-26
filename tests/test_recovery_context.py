@@ -85,7 +85,14 @@ def test_fact_verifier_distinguishes_omission_missing_fields_zero_repeats_and_bo
     assert check({"n": 1}, component="valid", op="value")["status"] == "review"
     assert check({"n": 0}, component="missing")["fields"]["n"]["status"] == "unavailable"
     assert check({})["fields"]["n"]["status"] == "not_reported"
-    assert check({"n": ["1", "1", "3"]}, op="value")["status"] == "matched"
+    report = {"n": ["1", "1", "3"]}
+    fields = {"n": {"evidence_id": "a", "path": ["rows"], "operation": "value"}}
+    audit = check_recovery_facts(path, archive_id=pin, case_id="x", fields=fields, reported=report)
+    assert audit["status"] == "matched"
+    report["n"].append("4")
+    fields["n"]["path"][0] = "empty"
+    assert audit["fields"]["n"]["reported"] == ["1", "1", "3"]
+    assert audit["fields"]["n"]["path"] == ["rows"]
     with pytest.raises(ValueError, match="outside"):
         check({"n": 1}, key="b")
     for override in ({"component": True}, {"archive": None}, {"component": -1}, {"op": "sql"}):
