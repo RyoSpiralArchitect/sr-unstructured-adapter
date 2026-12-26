@@ -119,3 +119,19 @@ def test_denominators_and_archive_digests(demo, tmp_path):
         sources._xml("jp-rules.xml", b"<law/>")
     with pytest.raises(ValueError, match="OGL"):
         sources._releases(b'{"license":"unknown"}')
+
+
+def test_compare_exact_notice_count_and_scope_against_public_evidence(demo, tmp_path):
+    from sr_adapter.recovery_context import check_recovery_facts
+
+    script, _, _, _, _ = demo
+    report = script.run(tmp_path / "public")
+    fields = {
+        name: {"evidence_id": "notice.json:084418-2025", "path": ["facts", "amendment", leaf], "operation": op}
+        for name, leaf, op in [("carrier_count", "carriers", "count"), ("target", "target_lot", "value")]
+    }
+    result = check_recovery_facts(tmp_path / "public/recovery.sqlite", archive_id=report["archive_id"],
+                                  case_id="uk-amend", fields=fields, reported={"carrier_count": 4, "target": "3"})
+    assert result["status"] == "review"
+    assert result["fields"]["carrier_count"]["expected"] == 3
+    assert result["fields"]["target"]["status"] == "matched"

@@ -56,3 +56,45 @@ def test_unknown_status_ties_truncation_and_exact_subminute_units():
         resolve_recovery_selection(
             unknown, scope_id=SCOPE, case_id="unknown", reference=entry["reference"], changes=[]
         )
+
+
+def test_fact_verifier_distinguishes_omission_missing_fields_zero_repeats_and_booleans(tmp_path):
+    from sr_adapter.recovery_archive import write_recovery_archive
+    from sr_adapter.recovery_context import check_recovery_facts
+
+    path = tmp_path / "archive.sqlite"
+    base = {"search": run([], {frozenset()}), "inputs": {}}
+    pin = write_recovery_archive(
+        path,
+        cases={"x": dict(base, evidence=["a"]), "y": dict(base, evidence=["b"])},
+        evidence={"a": {"rows": ["1", "1", "3"], "empty": [], "valid": True}, "b": {"rows": ["4"]}},
+    )
+
+    def check(report, key="a", component="rows", op="count", **opts):
+        return check_recovery_facts(
+            path,
+            archive_id=opts.get("archive", pin),
+            case_id="x",
+            fields={"n": {"evidence_id": key, "path": [component], "operation": op}},
+            reported=report,
+        )
+
+    assert check({"n": 3})["status"] == "matched"
+    assert check({"n": 4})["fields"]["n"]["status"] == "mismatch"
+    assert check({"n": 0}, component="empty")["status"] == "matched"
+    assert check({"n": 1}, component="valid", op="value")["status"] == "review"
+    assert check({"n": 0}, component="missing")["fields"]["n"]["status"] == "unavailable"
+    assert check({})["fields"]["n"]["status"] == "not_reported"
+    assert check({"n": ["1", "1", "3"]}, op="value")["status"] == "matched"
+    with pytest.raises(ValueError, match="outside"):
+        check({"n": 1}, key="b")
+    for override in ({"component": True}, {"archive": None}, {"component": -1}, {"op": "sql"}):
+        with pytest.raises(ValueError):
+            check({"n": 0}, **override)
+    for report in ({"k": 1}, {"n": {"path": []}}, {"n": [False] * 65}):
+        with pytest.raises(ValueError):
+            check(report)
+    with pytest.raises(ValueError, match="string keys"):
+        write_recovery_archive(
+            tmp_path / "bad.db", cases={"x": dict(base, evidence=[])}, evidence={"x": {2: "value"}}
+        )

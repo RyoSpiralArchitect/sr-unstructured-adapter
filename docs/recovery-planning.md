@@ -193,3 +193,32 @@ Pass `reported_cost` in the original four-key format with `elapsed_us`
 for an additional equality check. The resolver reads the authoritative
 costs back from the verified search. It never creates an event. Keep
 source citations and domain checks separate from this numeric packet.
+
+### Checking an observation independently of plan selection
+
+A correct plan can accompany an incorrect assertion about the source. Pin
+the archive, select a case and declare the field paths on the host. Only
+`reported` comes from the model.
+
+```python
+from sr_adapter.recovery_context import check_recovery_facts
+
+check = check_recovery_facts(
+    "public-demo/recovery.sqlite", archive_id=scope, case_id="uk-amend",
+    fields={"carrier_count": {
+        "evidence_id": "notice.json:084418-2025",
+        "path": ["facts", "amendment", "carriers"], "operation": "count",
+    }},
+    reported={"carrier_count": 4},
+)
+assert check["status"] == "review"
+assert check["fields"]["carrier_count"]["expected"] == 3
+```
+
+Use `value` for small strings, integers, booleans or lists of these.
+`count` counts entries in an array including repeated values. An empty
+array counts as zero. Paths use literal keys and nonnegative indices.
+Missing or unsupported source values remain `unavailable`. An omitted
+model claim is `not_reported`. A conflicting typed value is a `mismatch`.
+Only a complete match returns `matched`. This checks the pinned evidence
+projection, including any field selection the host made before export.

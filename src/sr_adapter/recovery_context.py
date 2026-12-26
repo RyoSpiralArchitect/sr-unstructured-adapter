@@ -77,3 +77,74 @@ def resolve_recovery_selection(search, *, scope_id, case_id, reference, changes,
                     "simulation_only": True, "plan": row,
                     "offers": [dict(checked["schedule"][k], id=k) for k in row["changes"]]}
     raise ValueError("Selection is outside the certified frontier")
+
+
+def _resolve_field(source, path, operation):
+    """Follow literal paths through a selected evidence record. Never interpret SQL."""
+    if type(path) is not list or not 1 <= len(path) <= 16:
+        raise ValueError("Use 1..16 literal path components")
+    value = source
+    for key in path:
+        if type(key) is str and 0 < len(key) <= 128:
+            value = value.get(key) if type(value) is dict else None
+        elif type(key) is int and 0 <= key <= 65535:
+            value = value[key] if type(value) is list and key < len(value) else None
+        else:
+            raise ValueError("Use object keys or nonnegative array indexes")
+    if operation == "count":
+        return len(value) if type(value) is list else None
+    if operation != "value":
+        raise ValueError("Choose value or count")
+    if type(value) in (int, str, bool) and len(canonical_json(value)) <= 1024:
+        return value
+    if (type(value) is list and len(value) <= 64 and all(type(v) in (int, str, bool) for v in value)
+            and len(canonical_json(value)) <= 4096):
+        return value
+    return None
+
+
+def check_recovery_facts(path, *, archive_id, case_id, fields, reported):
+    """Compare reported claims with the host's named fields in a pinned archive.
+
+    Only reported is model supplied. Keep source identity, case and path
+    selection host-controlled. Array counts count entries, including repeats.
+    Missing evidence cannot establish zero. This does not verify a source's
+    truth, interpret free text or authenticate the supplied archive ID.
+    """
+    from .recovery_archive import read_recovery_archive
+
+    if type(fields) is not dict or not 1 <= len(fields) <= 32 or type(reported) is not dict:
+        raise ValueError("Supply 1..32 field specifications and a report")
+    names = sorted(_id(k) for k in fields)
+    if len(reported) > 32 or reported.keys() - fields.keys():
+        raise ValueError("Unrequested fact in the model report")
+    for value in reported.values():
+        if value is not None and _resolve_field([value], [0], "value") is None:
+            raise ValueError("Expected small scalar facts or lists of scalar IDs")
+    if type(archive_id) is not str or not archive_id:
+        raise ValueError("Supply a pinned archive ID")
+    store = read_recovery_archive(path, expected_id=archive_id)
+    if _id(case_id) not in store["cases"]:
+        raise ValueError("Unknown case")
+    available = store["cases"][case_id]["evidence"]
+    details = {}
+    for name in names:
+        spec = fields[name]
+        if type(spec) is not dict or set(spec) != {"evidence_id", "path", "operation"}:
+            raise ValueError("Each requested fact needs evidence_id, path and operation")
+        key = _id(spec["evidence_id"])
+        if key not in available:
+            raise ValueError("Evidence is outside the selected case")
+        expected = _resolve_field(store["evidence"][key], spec["path"], spec["operation"])
+        claim = reported.get(name)
+        if expected is None:
+            status = "unavailable"
+        elif name not in reported:
+            status = "not_reported"
+        elif type(claim) is type(expected) and canonical_json(claim) == canonical_json(expected):
+            status = "matched"
+        else:
+            status = "mismatch"
+        details[name] = {**spec, "expected": expected, "reported": claim, "status": status}
+    return {"archive_id": archive_id, "case_id": case_id, "fields": details,
+            "status": "matched" if all(d["status"] == "matched" for d in details.values()) else "review"}

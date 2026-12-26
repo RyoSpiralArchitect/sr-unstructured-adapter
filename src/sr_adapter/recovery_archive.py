@@ -44,6 +44,16 @@ def _json(value):
     return canonical_json(value).decode("utf-8")
 
 
+def _record(value):
+    try:
+        text = _json(value)
+        if json.loads(text) != value:
+            raise ValueError("Lossy JSON conversion")
+        return text
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("Archive records require JSON objects with string keys") from exc
+
+
 def _project(cases, evidence):
     """Produce the same ordered rows for both export and verification."""
     if type(cases) is not dict or not cases or type(evidence) is not dict:
@@ -52,7 +62,7 @@ def _project(cases, evidence):
     for key, record in evidence.items():
         if type(record) is not dict or not record:
             raise ValueError("Evidence must be a non-empty JSON object")
-        rows["evidence"].append((_id(key), _json(record)))
+        rows["evidence"].append((_id(key), _record(record)))
     for key, case in cases.items():
         _id(key)
         if (type(case) is not dict or set(case) != {"search", "inputs", "evidence"}
@@ -64,7 +74,7 @@ def _project(cases, evidence):
         rows["scenario_evidence"].extend((key, k) for k in linked)
         s = verify_recovery(case["search"])
         rows["scenario"].append((key, s["status"], s["minimum_changes"], s["compatible_sets"], s["pruned"],
-                                 s["unchecked"], s["search_id"], _json(case["inputs"]), _json(s)))
+                                 s["unchecked"], s["search_id"], _record(case["inputs"]), _json(s)))
         for action, offer in s["schedule"].items():
             rows["offer"].append((key, action, offer["actor_id"], offer["at"], offer["minutes"],
                                   offer.get("slot"), _json(offer["affects"])))
