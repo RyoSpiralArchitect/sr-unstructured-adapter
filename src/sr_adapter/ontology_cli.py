@@ -65,8 +65,11 @@ def add_parser(commands):
                                      help="Compare without the approval cancellation at --as-of for --depends-on-grant-id")
         if action == "guarded-route":
             command.add_argument("--proof", action="store_true", help="Assemble a scoped approval proof in SQLite")
-            command.add_argument("--compare-revocation-of", metavar="GRANT_ID",
-                                 help="Include the same route without one approval cancellation at --as-of (implies --proof)")
+            mode = command.add_mutually_exclusive_group()
+            mode.add_argument("--compare-revocation-of", metavar="GRANT_ID",
+                              help="Include the same route without one approval cancellation at --as-of (implies --proof)")
+            mode.add_argument("--restoration", metavar="OPTIONS", nargs="?", type=Path, const=True,
+                              help="Find minimum changes (implies --proof). Optional JSON file with max_checks or forward")
             command.add_argument("--facts", type=Path, required=True,
                                  help="JSON map of policy fact names to true, false or null, up to 64 KiB (use - for stdin)")
         if action == "neighbors":
@@ -243,6 +246,8 @@ def handle(args):
         proof = {} if args.proof else None
         if args.compare_revocation_of is not None:
             proof = {"compare_revocation_of": args.compare_revocation_of}
+        if args.restoration is not None:
+            proof = {"restoration": {} if args.restoration is True else _read_json(args.restoration, dict)}
         return evaluate_ontology_route(args.database, collection=args.collection, policy_id=args.policy_id,
                                        source_id=args.source_id, target_id=args.target_id, max_hops=args.max_hops,
                                        facts=_read_json(args.facts, dict), history_id=args.history_id,

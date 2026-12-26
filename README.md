@@ -64,6 +64,13 @@ lines and rules. Run `python scripts/demo_route_proofs.py --out proof-demo`
 for eight levels of approval and three cases where identical loss counts
 give different issuance outcomes.
 
+[Minimum changes to an approval route](docs/local-ontology.md#minimum-changes-to-an-approval-route)
+trace a decision back to the cancelled approvals that support it. Compare
+past cancellations with a separate set of possible new approvals, including
+equally small alternatives. Run `python scripts/demo_route_restoration.py
+--out restoration-demo --with-reissue` offline to test a second ledger with
+new conditional grants. The search keeps the original history intact.
+
 The [cross-format probe](docs/cross-format-ontology-2026-11-03.md) covers conflicting
 synthetic PDF/DOCX/image sources, source-local unknown roles and lossless context
 packing. Raw ingestion defaults to source-agnostic proposal v5 with `gpt-6-luna`.

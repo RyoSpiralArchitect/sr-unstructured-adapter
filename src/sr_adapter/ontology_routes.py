@@ -29,6 +29,7 @@ from .local_ontology import (
 from .ontology_context import MAX_RAW_BYTES
 from .ontology_graphs import inspect_ontology_graph
 from .ontology_proof import build_route_proof, compare_replay, validate_proof
+from .ontology_restoration import RestorationSearch
 from .route_consistency import refine_route
 from .route_transitions import edge_state, transition_route
 from .rule_passages import passages, pdf_layout_fold
@@ -458,6 +459,8 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
 
     A comparison names a grant, never replacement facts or a different history.
     Both walks start with the same host inputs, then derive their own approval facts.
+    Use proof={"restoration": {}} to discover minimum approval revocation omissions.
+    An optional forward scenario searches host-declared, append-only alternatives.
     """
     with _reader(database, _connect=_connect) as connection:
         policy, graph, rules, linked = _read_policy(connection, database, collection, policy_id)
@@ -474,7 +477,8 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
         if policy["profile"] in _TIMED:
             if history_id is None or as_of is None:
                 raise ValueError("A timed policy requires both history_id and as_of")
-            replay = read_history(connection, policy, rules, history_id, as_of, approval_scope)
+            append = proof is not None and "forward" in proof.get("restoration", {})
+            replay = read_history(connection, policy, rules, history_id, as_of, approval_scope, require_complete=append)
         elif history_id is not None or as_of is not None:
             raise ValueError("Only timed approval policies support history_id and as_of")
 
@@ -488,7 +492,12 @@ def evaluate_ontology_route(database, *, collection="default", policy_id, source
         if "compare_revocation_of" in proof:
             alternative, impact = compare_replay(policy, rules, replay, proof["compare_revocation_of"])
             control = walk(alternative)
-        return build_route_proof(connection, result, facts, signer, control, impact, policy=policy, replay=replay)
+        restore = None
+        if "restoration" in proof:
+            restore = RestorationSearch(options=proof["restoration"], policy=policy, rules=rules,
+                                        replay=replay, signer=signer, walk=walk)
+        return build_route_proof(connection, result, facts, signer, control, impact, policy=policy, replay=replay,
+                                 restore=restore)
 
 
 def _walk(policy, graph, rules, linked, source_id, target_id, facts, max_hops, replay, signer):

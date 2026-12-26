@@ -1064,6 +1064,127 @@ rejects conflicting copies. Wire files preserve the original response.
 inspections (including the selected line or article) for both provider and
 offline answers. It displays the cited passages offline. A linked citation still requires human review for semantic support.
 
+#### Minimum changes to an approval route
+
+Use a scoped, dated scenario with `proof={"restoration": {}}` to ask what
+would have to change for the pinned source to reach the pinned target.
+The host chooses the two endpoints, facts, scope, policy, history, time,
+optional signer and hop bound. There is no need to name a suspect grant.
+The caller receives the observed proof and a separate
+`ontology_route_restoration/1` result, all covered by the same proof ID.
+These are read-only simulations. They confer no authority.
+
+Run the four synthetic cases with the `ontology` and `evaluation` extras.
+The optional second ledger declares **additional** grants before the
+search. It lives in a separate database.
+
+```sh
+python scripts/demo_route_restoration.py --out restoration-demo --with-reissue
+```
+
+```python
+import json
+from pathlib import Path
+from sr_adapter.ontology_routes import evaluate_ontology_route
+
+root = Path("restoration-demo")
+case = json.loads((root / "restoration/scenarios.json").read_bytes())["gamma"]
+proof = evaluate_ontology_route(root / "routes.sqlite", **case)
+search = proof["restoration"]
+past = search["historical"]
+print(past["status"], past["minimum_changes"], past["plans"])
+for candidate in past["plans"][0]:
+    row = past["candidates"][candidate]
+    print(proof["events"][candidate]["at"], row["cancellation"])
+    print([step["conditional_grant"] for step in row["via"]])
+print(search["forward"]["status"])
+```
+
+The CLI equivalent is `guarded-route --restoration` or
+`guarded-route --restoration options.json`. The optional file contains
+the inner options object, for example `{"max_checks": 32}`. Omit
+`--compare-revocation-of` when searching. Named question scenarios use
+the same `proof` field as Python. A model can only select a configured
+name and collection. It cannot introduce a signer, proposal or cutoff.
+
+**Historical search.** Each change omits one exact simulated approval
+revocation from the visible prefix at the original cutoff. The search
+starts with the selected scope and eligible coapproval scopes on possible
+routes within the hop bound, including parallel consumers. It walks back
+through signing grants, delegated parents and their conditional approvals.
+All alternatives of an `any` gate are eligible. Each candidate provides one
+structural path in `via` from the goal to the prerequisite. A path only
+explains discovery. The search tests the effect on the entire route.
+The SQLite proof retains the original events, parent chains, gates and
+source addresses. Literal ledger withdrawals, expired terms, unselected
+objects and missing facts are outside the edit set.
+
+**Forward search.** Add `forward` to the options to test a second question.
+Supply `as_of` for a later evaluation time and `events` with 1–32 complete
+proposed execution or deeming events in the same format as a scoped
+history. Each needs an exact scope, actor and grant, a bound action arrow
+and external guard facts. A proposal must fall strictly after the observed
+cutoff and at or before the new cutoff. The original declaration must end
+by the observed cutoff. A proposal can use an independent signer or a new
+instrument already declared in the pinned ledger. Approving a new
+instrument must precede its start. A late intermediate proposal still
+belongs to the dependency graph. Replay rejects combinations that rely on
+it while continuing to check other signers. Later reapproval cannot revive
+the original cancelled prerequisite. A withdrawal between the two cutoffs
+is reported separately in `forward.withdrawals`. A conditional grant
+starting after observation can depend on an earlier approval. For these
+new gates, `forward.prefix_gates` shows the baseline at the horizon using
+only decisions visible at observation. Proposed changes are evaluated
+inside each trial. A route stops at its first arrival at the target.
+
+Every plan keeps all recorded events. Each addition costs one. Proposals
+for the same scope at the same instant are mutually exclusive. Independent
+scopes can act simultaneously. The empty set is evaluated at the new time
+too, so waiting can change the result. No plan can add a grant, assume
+unspecified guard facts or change the selected policy. A proposed execution
+is a scenario input, never evidence of an actual decision.
+
+**Minimality.** The search tries compatible subsets in increasing event
+count. For each trial it replays guards, signatures, prior decisions and
+expiry across the whole timeline, then reruns the route with the same
+initial facts. A rejected history is distinct from a valid history with
+a blocked route. A successful trial links the exact approval decision,
+route arrows and a digest of the simulated declaration. The digest can be
+checked by recording that declaration in a disposable copy. No alternate
+history is saved by the search.
+
+| Status | Interpretation within the selected event set, horizon and hop bound |
+|---|---|
+| `minimum` | Every cheaper compatible set failed. `plans` contains all ties. `[[]]` means zero changes. |
+| `no_solution` | All compatible sets were tested. None opened the route. |
+| `limited` | The check budget ended before a cost level could be completed. |
+| `undetermined` | A review hold, unknown input or evaluation limit prevents certification. |
+
+Only `minimum` supplies a numeric `minimum_changes`. The default
+`max_checks` is 256 per search, including the empty set. Hosts can set
+1–1024. The existing 256-event history limit includes other scopes.
+Exceeding it marks a trial undetermined and preserves all original events.
+A question spends one tool operation per named evaluation. Each
+original-source read costs another operation, even on a repeated reference.
+The model sees counts and up to 16 trials and 16 tied plans per search.
+The full proof preserves every evaluated trial and all certified ties.
+
+| Fixture | Normal issue on Jan 20 | Fewest hypothetical omissions | Jan 21 with the original ledger | Additional approvals on a separate ledger |
+|---|---|---|---|---:|
+| `eight` | Blocked | 1, cancellation of P8's approval for `grant-g7r0` | None of 18 sets works | 9 |
+| `alpha` | Blocked | 1, cancellation of P4's approval for `grant-g3r0` | None of 18 sets works | 9 |
+| `beta` | Reachable | 0, issue-time gate | Already reachable | 0 |
+| `gamma` | Blocked | 2, J on Jan 19 and P8 on Jan 20 | None of 36 sets works | 10 |
+
+The omission counts refer to **cancellations of those approvals**. The
+original-ledger proposals repeat the cancelled approval actions and offer
+each of eight X signers at Jan 21 00:00 UTC. The separate ledger assumes
+nine fresh grants for the principals, ten in `gamma` including J. Its
+signed steps run until 17:00 UTC. The demo checks the selected events in
+that second database with a plain route readback. The last column counts
+approval events only under those extra assumptions. The original trial
+database and its X and Y records stay unchanged.
+
 #### Asking about named scenarios
 
 ```sh

@@ -1,8 +1,8 @@
 """Read-only proofs for simulated, source-pinned approval routes.
 
 Replay validates the history and temporal rules before SQLite assembles the
-support graph. Only a host-selected cancellation admits downstream branches.
-A proof describes the simulation. Its references are not inspected citations.
+support graph. The host opts into either a downstream impact comparison or
+a reverse search. Only inspection of the referenced sources earns citations.
 """
 
 from .approval_authority import (
@@ -11,12 +11,15 @@ from .approval_authority import (
 from .approval_history import without_revocation
 from .approval_time import instant
 from .knowledge import sha256
+from .ontology_restoration import validate_restoration
 from .tables import canonical_json
 
 
 def validate_proof(options):
+    if type(options) is dict and set(options) == {"restoration"}:
+        return validate_restoration(options["restoration"])
     if type(options) is not dict or set(options) - {"compare_revocation_of"}:
-        raise ValueError("Supply proof={} or one compare_revocation_of grant ID")
+        raise ValueError("Supply proof={}, one compare_revocation_of grant ID or restoration options")
     if options:
         _identifier(options["compare_revocation_of"])
 
@@ -80,6 +83,17 @@ def _check(value):
 
 def _ref(graph, claim_id):
     return {k: graph[k] for k in ("collection", "name", "snapshot_id")} | {"kind": "claim", "id": claim_id}
+
+
+def _cancellation(event, root, grants):
+    grant = grants.get(root, {})
+    return {
+        "kind": "approval_revocation", "origin": "simulated_history",
+        "actor_id": event["signer"]["actor_id"], "acting_for": event["scope"]["principal_id"],
+        "approval_object_id": event["scope"]["object_id"], "operation_id": event["scope"]["operation_id"],
+        "prerequisite_for_grant": root, "grant_holder": grant.get("actor_id"),
+        "ledger_withdrawal": "withdrawal:" + root if "withdrawal" in grant else None,
+    }
 
 
 class _Proof:
@@ -223,14 +237,7 @@ class _Proof:
         event = impact["revocation"]
         revocation = self.event(event, event["scope"])
         self.focus[self.events[revocation]["arrow"]] = None
-        grant = result["grants"][root]
-        cancellation = {
-            "kind": "approval_revocation", "origin": "simulated_history",
-            "actor_id": event["signer"]["actor_id"], "acting_for": event["scope"]["principal_id"],
-            "approval_object_id": event["scope"]["object_id"], "operation_id": event["scope"]["operation_id"],
-            "prerequisite_for_grant": root, "grant_holder": grant["actor_id"],
-            "ledger_withdrawal": "withdrawal:" + root if "withdrawal" in grant else None,
-        }
+        cancellation = _cancellation(event, root, result["grants"])
         groups = {}
         for grant in impact["grants"]:
             key = grant["without_revocation"], grant["observed"]
@@ -268,9 +275,7 @@ class _Proof:
             if "withdrawal" in grant:
                 item = grant["withdrawal"]
                 rows[key]["withdrawn_at"] = item["at"]
-                self.sources["withdrawal:" + key] = _ref(authority, item["source"]["claim_id"])
-                self.lines["withdrawal:" + key] = item["source"]["line"]
-                self.focus["withdrawal:" + key] = None
+                self.withdrawal(key, item)
             if "approval_check" in grant:
                 check = grant["approval_check"]
                 gates[key] = self.gate(check)
@@ -288,8 +293,15 @@ class _Proof:
                             self.focus[self.rule(original["rule_index"])] = None
         return rows, gates
 
+    def withdrawal(self, key, item):
+        code = "withdrawal:" + key
+        self.sources[code] = _ref(self.result["authority"]["graph"], item["source"]["claim_id"])
+        self.lines[code] = item["source"]["line"]
+        self.focus[code] = None
+        return code
 
-def build_route_proof(connection, result, inputs, signer, control, impact, *, policy, replay):
+
+def build_route_proof(connection, result, inputs, signer, control, impact, *, policy, replay, restore=None):
     """Construct a content-addressed certificate without writing to the database."""
     proof = _Proof(result, (replay[0], *replay[2].values()))
     authority, history = result["authority"], result["approval_history"]
@@ -312,6 +324,8 @@ def build_route_proof(connection, result, inputs, signer, control, impact, *, po
     if impact is not None:
         body["impact"] = proof.impact(impact, control)
         grants = grants | impact["grants"]
+    if restore is not None:
+        body["restoration"] = restore.build(proof)
     # A downstream decision may itself read a prior decision signed by
     # someone outside the impact set. Project only genuinely needed chains.
     missing = proof.seeds - grants.keys()
@@ -320,6 +334,19 @@ def build_route_proof(connection, result, inputs, signer, control, impact, *, po
         needed = {parent for key in missing for parent in ledger[key]["chain"]}
         grants = grants | _visible_grants(ledger, needed, instant(history["as_of"]), replay[3])
     rows, gates = proof.ledger(connection, grants)
+    if restore is not None:
+        for code, item in body["restoration"]["historical"]["candidates"].items():
+            root = item["via"][-1]["conditional_grant"] if item["via"] else None
+            item["cancellation"] = _cancellation(proof.events[code], root, grants)
+    forward = body.get("restoration", {}).get("forward")
+    if forward:
+        # A later ledger withdrawal can affect an explicitly requested
+        # horizon. Do not backfill that fact into the observed grant rows.
+        horizon = instant(forward["as_of"])
+        for key in rows:
+            item = policy["authority_graph"]["grants"][key].get("withdrawal")
+            if item and "withdrawn_at" not in rows[key] and instant(item["at"]) <= horizon:
+                forward.setdefault("withdrawals", {})[proof.withdrawal(key, item)] = item["at"]
     for event in proof.events.values():
         if (event["signer"]["grant_id"] not in rows or event["arrow"] not in proof.sources
                 or proof.arrows[event["arrow"]].get("rule") not in proof.sources):
@@ -331,8 +358,13 @@ def build_route_proof(connection, result, inputs, signer, control, impact, *, po
         for field in ("rule", "requirement_rule"):
             if field in arrow:
                 focus[arrow[field]] = None
+    if restore is not None:
+        focus[rule] = None
     if "decision" in body["approval"]:
         decision = proof.events[body["approval"]["decision"]]
+        if restore is not None:
+            focus[decision["arrow"]] = None
+            focus[proof.arrows[decision["arrow"]]["rule"]] = None
         focus["grant:" + decision["signer"]["grant_id"]] = None
         focus[decision["arrow"]] = None
         failed = body["approval"]["authority_at_query"].get("failed_grant_id")
@@ -351,6 +383,13 @@ def build_route_proof(connection, result, inputs, signer, control, impact, *, po
     if impact is not None:
         actor = proof.events[body["impact"]["revocation"]]["signer"]
         focus["grant:" + actor["grant_id"]] = None
+    if forward:
+        for plan in forward["plans"]:
+            for code in plan:
+                action = forward["candidates"][code]
+                focus["grant:" + action["signer"]["grant_id"]] = None
+                focus[action["arrow"]] = None
+                focus[proof.arrows[action["arrow"]]["rule"]] = None
     for event in proof.events.values():
         arrow = event["arrow"]
         focus[arrow] = None
