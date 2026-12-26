@@ -38,6 +38,7 @@ from .parsers import (
     parse_toml,
     parse_txt,
     parse_xlsx,
+    parse_xml,
     parse_yaml,
     stream_image,
     stream_pdf,
@@ -63,6 +64,8 @@ class ParserRegistry:
             "text/plain": "text",
             "text/markdown": "md",
             "text/html": "html",
+            "text/xml": "xml",
+            "application/xml": "xml",
             "text/csv": "csv",
             "text/tab-separated-values": "csv",
             "application/json": "json",
@@ -125,6 +128,7 @@ REGISTRY = ParserRegistry()
 REGISTRY.register("text", parse_txt, also=("txt",))
 REGISTRY.register("md", parse_md, also=("markdown",))
 REGISTRY.register("html", parse_html)
+REGISTRY.register("xml", parse_xml)
 REGISTRY.register("csv", parse_csv)
 REGISTRY.register("json", parse_json)
 REGISTRY.register("jsonl", parse_jsonl)

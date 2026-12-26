@@ -37,8 +37,9 @@ model candidates, with the original request/response retained for replay.
 model reuse in **one SQLite file**. Run
 `sr-adapt knowledge ontology ingest policy.docx --database ontology.sqlite --model gpt-6-luna --execute`
 to read the source, propose semantics and register its evidence/version. TXT,
-Markdown, CSV/TSV, DOCX, PPTX, embedded-text PDF and images are supported within
-documented bounds. Add `--ocr auto` for scanned/mixed PDFs or local image OCR;
+Markdown, CSV/TSV, XLSX, [XML](docs/local-ontology.md#xml-sources), DOCX, PPTX,
+embedded-text PDF and images are supported within documented bounds.
+Add `--ocr auto` for scanned/mixed PDFs or local image OCR;
 page images and reading positions stay in the DB and accompany the semantic request.
 Provider-neutral read-only tools discover vocabulary and inspect
 whole claims from the database alone, without a cloud store or original folder.

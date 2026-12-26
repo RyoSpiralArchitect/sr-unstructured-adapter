@@ -4,10 +4,10 @@ These are explicit locators, not a translation or a legal interpretation.
 Text runs retain their document order, including provisos and list lead-ins.
 """
 import re
-from xml.etree import ElementTree
 
 from .knowledge import sha256
 from .tables import canonical_json
+from .xml_source import xml_root
 
 _UK = "{http://www.legislation.gov.uk/namespaces/legislation}"
 _DC = "{http://purl.org/dc/elements/1.1/}"
@@ -136,12 +136,11 @@ def extract_legislation(data, *, selectors):
             or len(set(selectors)) != len(selectors)):
         raise ValueError("Use 1..128 unique passage locators")
     text = data.decode("utf-8-sig")
-    if "\0" in text or re.search(r"<!\s*(?:DOCTYPE|ENTITY)", text, re.I):
+    encoding = re.match(r"""<\?xml\s+[^?]*?encoding\s*=\s*['"]([^'"]+)""", text, re.I)
+    if (encoding and encoding[1].lower() not in {"utf-8", "utf8"}) or "\0" in text or re.search(
+            r"<!\s*(?:DOCTYPE|ENTITY)", text, re.I):
         raise ValueError("Only plain legislation XML without DTDs is supported")
-    try:
-        root = ElementTree.fromstring(text)
-    except ElementTree.ParseError as exc:
-        raise ValueError("Invalid legislation XML") from exc
+    root = xml_root(data)
     if root.tag == "law_data_response":
         result = _jp(root, sorted(selectors))
     elif root.tag == _UK+"Legislation":

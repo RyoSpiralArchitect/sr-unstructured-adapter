@@ -158,13 +158,8 @@ def _rtf_to_text(blob: str) -> str:
 
 
 def _pretty_xml_text(root: ET.Element) -> str:
-    try:
-        from xml.dom import minidom
-
-        pretty = minidom.parseString(ET.tostring(root, encoding="utf-8")).toprettyxml(indent="  ")
-        return "\n".join(line for line in pretty.splitlines() if line.strip())
-    except Exception:
-        return _normalize_newlines(ET.tostring(root, encoding="unicode"))
+    # Inserting indentation here changes mixed content and xml:space.
+    return _normalize_newlines(ET.tostring(root, encoding="unicode"))
 
 
 def _prepare_image_for_ocr(image: Image.Image) -> Tuple[Image.Image, Image.Image, bool]:
@@ -373,26 +368,12 @@ def _read_html(path: Path) -> Tuple[str, Dict[str, Any]]:
 
 
 def _read_xml(path: Path) -> Tuple[str, Dict[str, Any]]:
-    meta: Dict[str, Any] = {"xml_valid": False}
-    try:
-        tree = ET.parse(str(path))
-        root = tree.getroot()
-        meta.update(
-            {
-                "xml_valid": True,
-                "xml_root": root.tag,
-                "xml_child_count": sum(1 for _ in root),
-                "xml_element_count": sum(1 for _ in root.iter()),
-            }
-        )
-        pretty = _pretty_xml_text(root)
-        return pretty, meta
-    except ET.ParseError as exc:
-        meta["xml_error"] = str(exc)
-    except Exception as exc:
-        meta["xml_error"] = f"{type(exc).__name__}: {exc}"
-    raw = path.read_text(encoding="utf-8", errors="ignore")
-    return _normalize_newlines(raw), meta
+    from .xml_source import read_xml_bytes, xml_root
+
+    root = xml_root(read_xml_bytes(path))
+    meta = dict(xml_valid=True, xml_root=root.tag, xml_child_count=len(root),
+                xml_element_count=sum(1 for _ in root.iter()))
+    return _pretty_xml_text(root), meta
 
 
 def _read_pdf(path: Path) -> Tuple[str, Dict[str, Any]]:
