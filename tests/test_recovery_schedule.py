@@ -168,3 +168,32 @@ def test_duration_calendars_correlate_with_load_and_occupancy():
 def test_bad_stress_inputs(scenario):
     with pytest.raises(ValueError):
         _robust([job("a", 1)], scenario)
+
+
+def test_archive_and_cli_connect_plan_to_timing_and_scenario_load(tmp_path, capsys):
+    from contextlib import closing
+    import sqlite3
+
+    from sr_adapter.cli import main
+    from sr_adapter.schedule_archive import read_schedule_archive
+
+    sample = _robust([job("a", 15)], {"slow": {"minutes": {"a": [10, 30]}}})
+    path, db = tmp_path/"request.json", tmp_path/"planned.sqlite"
+    path.write_text(json.dumps(sample["request"]))
+    assert main(["knowledge", "ontology", "schedule-recovery", str(path), "--database", str(db)]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert sample == output["simulation"]
+    assert read_schedule_archive(db, expected_id=output["archive_id"])["schedules"] == {"recovery": sample}
+    with closing(sqlite3.connect(db)) as con, con:
+        assert dict(con.execute("SELECT scenario,minutes FROM sched_load")) == {"nominal": 15, "slow": 30}
+        con.execute("UPDATE sched_step SET latest_finish=earliest_finish")
+    with pytest.raises(ValueError, match="mismatch"):
+        read_schedule_archive(db)
+
+
+def test_small_independent_oracle(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from check_recovery_schedule import check
+
+    result = check(n=100)
+    assert result["differences"] == 0 and result["feasible"] and result["infeasible"]
