@@ -8,6 +8,7 @@ import json
 from . import archive_sqlite, recovery_archive, requirement_archive, schedule_archive
 from .knowledge import sha256
 from .recovery_plans import _id, _ids, validate_planning, verify_recovery
+from .recovery_schedule import retiming_limits
 from .requirement_binding import _bind
 from .requirement_review import checked_rubric, compare, key, near_misses
 from .tables import canonical_json
@@ -68,6 +69,9 @@ def _case_links(cases, checked, primary, input_id, rows):
         if (type(binding) is not dict or _id(source) not in primary or _id(binding.get("run_id")) not in primary
                 or "guards" not in inputs or "source_claims" not in inputs):
             raise ValueError("Supply a source run and reviewed binding in the planning cohort")
+        gates = validate_planning(inputs.get("gates", {}))
+        if any(search["planning"].get(k) != v for k, v in gates.items()):
+            raise ValueError("Recorded gates differ from the reviewed search")
         work = binding["run_id"]
         verified = _bind(checked, input_id, work, binding.get("accepted"), inputs["guards"], list(search["schedule"]))
         if (canonical_json(verified) != canonical_json(binding) or
@@ -95,14 +99,16 @@ def _schedule_links(cases, schedules, schedule_cases, rows):
         case, req = cases[parent], schedules[name]["request"]
         search, inputs = case["search"], case["inputs"]
         eligibility = "undetermined" if inputs.get("review") else "blocked" if inputs.get("block") else "reviewed"
-        limits = validate_planning({**search["planning"], **inputs["binding"]["planning"]})
+        limits = retiming_limits(search["planning"], inputs["binding"]["planning"])
         actual = validate_planning(req["planning"])
-        jobs = {j["id"]: (j["actor_id"], j["minutes"], j["affects"]) for j in req["actions"]}
-        reference = {k: (v["actor_id"], v["minutes"], v["affects"]) for k, v in search["schedule"].items()}
+        jobs = {j["id"]: (j["actor_id"], j["minutes"], j["affects"], j.get("slot")) for j in req["actions"]}
+        reference = {k: (v["actor_id"], v["minutes"], v["affects"], v.get("slot"))
+                     for k, v in search["schedule"].items()}
         # Calendars may add constraints, never drop a verified one.
         if (jobs != reference or req["eligibility"] != eligibility
                 or any(req[f] != search[f] for f in ("observed_at", "as_of"))
-                or any(actual.get(k) != v for k, v in limits.items() if k != "protected")
+                or any(actual.get(k) != v for k, v in limits.items() if k not in ("protected", "requires_any"))
+                or any(group not in actual.get("requires_any", []) for group in limits.get("requires_any", []))
                 or not set(limits.get("protected", [])) <= set(actual.get("protected", []))):
             raise ValueError("Schedule differs from reviewed work, gates or eligibility")
         rows["study_schedule"].append((name, parent))

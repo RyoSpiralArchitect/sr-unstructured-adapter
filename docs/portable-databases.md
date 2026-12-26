@@ -40,7 +40,7 @@ Use a fresh output path for every export or restoration. For Parquet use
 
 | Value | What it pins |
 |---|---|
-| `PIN` | The schedule or requirement archive inside the database |
+| `PIN` | The schedule, study or requirement archive inside the database |
 | `ID` | The exact transfer manifest and its file hashes. DuckDB retains its source ID |
 | `database_id` | All typed rows and schemas, independent of storage format and row order |
 | Snapshot and document IDs | Original semantic versions, historical references and source bytes |
@@ -51,7 +51,7 @@ replica of an ontology supports `list`, `search`, `inspect`, `evaluate`,
 `inspect-path`, `inspect-batch`, `graphs`, route and history reads, `ask`
 in copy mode and provider-neutral tool calls. A delivered card and graph
 pair supports `knowledge dataset-query` and `knowledge dataset-trace` with
-the same flag.
+the same flag. For studies use `trace-recovery` or `review-requirements`.
 The source must contain the corresponding table family. Model calls still
 require their original explicit execution step.
 
@@ -70,8 +70,9 @@ SQL table names become a family such as `srd_diagram_edges` with the extra
 get distinct version suffixes. Text, 64-bit integers, binaries, NULLs,
 empty tables and repeated rows retain distinct representations. Text
 columns storing canonical JSON remain text. DuckDB materializes the same
-families plus `sr_portable_manifest`. For Spark, use the prefixed table
-names returned by registration.
+families plus `sr_portable_manifest`. The [study queries](../examples/public-recovery/requirements/queries.sql)
+work unchanged on SQLite and DuckDB. For Spark, use the prefixed table names
+returned by registration.
 
 The `sr_database/1` reader accepts local SR schemas and immutable,
 unpartitioned version-zero Delta logs from this exporter. It checks

@@ -141,7 +141,15 @@ the original input identity intact. Comparison statements cannot authorize
 a plan. Optional controls contain an independently created reference search,
 its assumptions and the scenario context. Search identity, applicable work,
 alternative coverage, impacts and time gates are compared separately.
-`read_recovery_study` checks these projections in a single read transaction.
+
+A declared gate such as `inputs.gates.not_before` has to match the search
+after time normalization. When retiming a study, use
+`retiming_limits(search["planning"], binding["planning"])`. Keep every
+original exclusion slot on its action. A calendar can add protected
+targets or mandatory groups, but it must retain every protected target
+and every group from both inputs. Keep the original clauses even when
+adding a more restrictive one. `read_recovery_study` checks these
+projections in a single read transaction.
 
 Inside the combined database, use the study ID for `trace-recovery`, its
 `requirement_id` for evidence readers and its `schedule_id` for
