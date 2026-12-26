@@ -80,6 +80,13 @@ def test_same_value_disjoint_roles_and_no_scope_fallback():
     output = check_requirements(spec, answer, request_id=wire["request_id"])
     assert len(output["claims"]) == 1
     assert [r["error"] for r in output["issues"]] == ["wrong_locator_role"] * 4
+    from sr_adapter.requirement_review import checked_rubric
+
+    valid = dict(s="a-1", p="affects", o="r-1", units=["U001"], cues=["same"])
+    assert checked_rubric({"spec": spec}, output, [valid]) == [valid]
+    for mismatch in (dict(s="a-2"), dict(o="a-1"), dict(units=["U001", "U002"]), dict(units=["U003"])):
+        with pytest.raises(ValueError, match="role"):
+            checked_rubric({"spec": spec}, output, [{**valid, **mismatch}])
     altered = deepcopy(spec)
     altered["documents"][0]["sha256"] = "1"*64
     changed = requirement_request(altered)

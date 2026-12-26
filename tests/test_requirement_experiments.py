@@ -102,3 +102,37 @@ def test_all_cases_held_leave_a_report_without_empty_sqlite(tmp_path, monkeypatc
     assert report["planning_id"] is None and not (out / "plans.sqlite").exists()
     for stage in report["stages"].values():
         assert len(stage["cases"]) == 24 and all(v["hold"] for v in stage["cases"].values())
+
+
+@pytest.mark.parametrize("cohort", ["choices", "confirmation"])
+@pytest.mark.parametrize("invalid", ["answer", "receipt", "model"])
+def test_negative_controls_cannot_pass_on_ambiguous_or_misidentified_results(tmp_path, monkeypatch, cohort, invalid):
+    import confirm_requirement_cases
+    import public_rule_choices
+
+    runner = public_rule_choices if cohort == "choices" else confirm_requirement_cases
+    run = fixture()
+    request = requirement_request(run["spec"])
+    key = "test"
+    frozen = {"controls.json": b'{"test":[]}', "rubric.json": b'{"test":[]}',
+              "test.spec.json": canonical_json(run["spec"])}
+    folder = tmp_path / "live" / cohort
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(runner, "freeze", lambda *a, **kw: frozen)
+    for name, data in frozen.items():
+        (folder/name).write_bytes(data)
+    answer = canonical_json(run["answer"])
+    if invalid == "answer":
+        answer = answer[:-1] + b',"claims":[]}'
+    receipt = canonical_json(dict(tag=key, model="other" if invalid == "model" else MODEL, returned_model=MODEL,
+                                  status="complete", http=200, outcome="completed",
+                                  request_id=request["request_id"], wire_sha256=request["wire_sha256"],
+                                  usage=dict(input_tokens=2, output_tokens=3, total_tokens=5),
+                                  answer_sha256=sha256(answer)))
+    if invalid == "receipt":
+        receipt = b'{"model":"other",' + receipt[1:]
+    (folder/"test.answer.json").write_bytes(answer)
+    (folder/"test.receipt.json").write_bytes(receipt)
+    with pytest.raises(ValueError, match="incomplete" if invalid == "model" else "once"):
+        runner.assess(tmp_path, tmp_path)
+    assert not (tmp_path/"requirements.sqlite").exists()
