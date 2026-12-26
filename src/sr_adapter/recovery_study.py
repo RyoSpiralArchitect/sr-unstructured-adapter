@@ -7,7 +7,7 @@ import json
 
 from . import archive_sqlite, recovery_archive, requirement_archive, schedule_archive
 from .knowledge import sha256
-from .recovery_plans import _id, validate_planning
+from .recovery_plans import _id, _ids, validate_planning, verify_recovery
 from .requirement_binding import _bind
 from .requirement_review import checked_rubric, compare, key, near_misses
 from .tables import canonical_json
@@ -33,6 +33,12 @@ _TABLES = {
         FOREIGN KEY(run_id,claim_no) REFERENCES req_claim""",
     "study_schedule": """name TEXT PRIMARY KEY REFERENCES sched_search,
         scenario_id TEXT NOT NULL REFERENCES scenario""",
+    "study_control": """scenario_id TEXT PRIMARY KEY REFERENCES scenario, reference_json TEXT NOT NULL,
+        reference_search_id TEXT NOT NULL, applicable INTEGER NOT NULL, same_search INTEGER NOT NULL,
+        same_needs INTEGER NOT NULL, same_options INTEGER NOT NULL, same_impact INTEGER NOT NULL,
+        same_gates INTEGER NOT NULL""",
+    "study_condition": """scenario_id TEXT REFERENCES study_control, predicate TEXT, subject TEXT, object TEXT,
+        expected INTEGER NOT NULL, observed INTEGER NOT NULL, PRIMARY KEY(scenario_id,predicate,subject,object)""",
 }
 
 
@@ -102,7 +108,53 @@ def _schedule_links(cases, schedules, schedule_cases, rows):
         rows["study_schedule"].append((name, parent))
 
 
-def _project(runs, checked, comparison_ids, expectations, cases, schedules, schedule_cases, pins):
+def _conditions(search, rules):
+    """Project independent reference and observed fields, including suppressed work."""
+    actions, planning = search["schedule"], search["planning"]
+    effects = rules.get("effects")
+    if type(effects) is not dict or effects.keys() != actions.keys():
+        raise ValueError("Supply task coverage for each offered action")
+    yield from (("requires", "case", need) for need in _ids(rules.get("required")))
+    for action, job in actions.items():
+        yield from (("option", need, action) for need in _ids(effects[action]))
+        yield from (("affects", action, target) for target in job["affects"])
+    yield from (("propagates", a, b) for a, b in planning.get("impact_edges", []))
+    yield from (("protects", "case", target) for target in planning.get("protected", []))
+    for field, owner in (("review", rules), ("block", rules), ("not_before", planning), ("deadline", planning)):
+        if owner.get(field) is not None:
+            if type(owner[field]) is not str or not owner[field]:
+                raise ValueError("Use a nonempty condition description")
+            yield field, "case", owner[field]
+
+
+def _controls(rows, cases, controls):
+    if type(controls) is not dict or (controls and cases.keys() != controls.keys()):
+        raise ValueError("Use one independent reference per scenario or omit all controls")
+    for name, control in controls.items():
+        if (type(control) is not dict or set(control) != {"assumptions", "context", "search"}
+                or type(control["context"]) is not dict or type(control["assumptions"]) is not dict
+                or set(control["assumptions"]) != {"required", "effects", "review", "block"}):
+            raise ValueError("Supply reference assumptions, context and search")
+        reference = verify_recovery(control["search"])
+        rules = control["assumptions"]
+        case = cases[name]
+        inputs = case["inputs"]
+        expected = set(_conditions(reference, rules))
+        observed = set(_conditions(case["search"], {**inputs["binding"],
+                                                     "review": inputs.get("review"), "block": inputs.get("block")}))
+        for fact in expected | observed:
+            rows["study_condition"].append((name, *fact, int(fact in expected), int(fact in observed)))
+        changed = {p for p, _, _ in expected ^ observed}
+        rows["study_control"].append((
+            name, recovery_archive._record(control), reference["search_id"],
+            int(rules["review"] is None and rules["block"] is None),
+            int(reference["search_id"] == case["search"]["search_id"]),
+            int("requires" not in changed), int("option" not in changed),
+            int(changed.isdisjoint({"affects", "propagates", "protects"})),
+            int(changed.isdisjoint({"block", "review", "not_before", "deadline"}))))
+
+
+def _project(runs, checked, comparison_ids, expectations, cases, schedules, schedule_cases, pins, controls):
     rows = {name: [] for name in _TABLES}
     primary = {k: v for k, v in runs.items() if k not in comparison_ids}
     input_id = requirement_archive._project(primary)[0]["req_metadata"][0][1]
@@ -111,6 +163,7 @@ def _project(runs, checked, comparison_ids, expectations, cases, schedules, sche
     scores = _match(rows, runs, checked, expectations)
     _case_links(cases, checked, primary, input_id, rows)
     _schedule_links(cases, schedules, schedule_cases, rows)
+    _controls(rows, cases, controls)
     for group in rows.values():
         group.sort()
     links = (pins[0], input_id, *pins[1:])
@@ -118,7 +171,8 @@ def _project(runs, checked, comparison_ids, expectations, cases, schedules, sche
     return rows, scores
 
 
-def write_recovery_study(path, *, runs, expectations, cases, evidence, schedules, schedule_cases, comparisons=None):
+def write_recovery_study(path, *, runs, expectations, cases, evidence, schedules, schedule_cases,
+                         comparisons=None, controls=None):
     """Create a fresh study. Keep original run IDs and pin supplemental proposals separately."""
     if comparisons is None:
         comparisons = {}
@@ -129,7 +183,8 @@ def write_recovery_study(path, *, runs, expectations, cases, evidence, schedules
     plans = recovery_archive._project(cases, evidence)
     calendar = schedule_archive._project(schedules)
     pins = req["req_metadata"][0][1], plans["metadata"][0][1], calendar["sched_metadata"][0][1]
-    links, _ = _project(merged, checked, comparisons, expectations, cases, schedules, schedule_cases, pins)
+    links, _ = _project(merged, checked, comparisons, expectations, cases, schedules, schedule_cases, pins,
+                        {} if controls is None else controls)
     tables = {**requirement_archive._TABLES, **recovery_archive._TABLES, **schedule_archive._TABLES, **_TABLES}
     archive_sqlite.create(path, tables, {**req, **plans, **calendar, **links}, requirement_archive._INDEXES.values())
     return links["study_metadata"][0][1]
@@ -145,15 +200,17 @@ def _read(db, *, expected_id=None):
     for name, _, s, p, o, units, cues, _ in db.execute("SELECT * FROM study_expected ORDER BY run_id, reference_no"):
         expectations[name].append(dict(s=s, p=p, o=o, units=json.loads(units), cues=json.loads(cues)))
     mapping = dict(db.execute("SELECT * FROM study_schedule"))
+    controls = {k: json.loads(v) for k, v in db.execute("SELECT scenario_id,reference_json FROM study_control")}
     links, scores = _project(req["runs"], req["checked"], comparisons, expectations, plans["cases"],
-                             calendar["schedules"], mapping, pins)
+                             calendar["schedules"], mapping, pins, controls)
     archive_sqlite.check_rows(db, links, "Study")
     _, identifier, requirement_id, planning_input_id, recovery_id, schedule_id = links["study_metadata"][0]
     if expected_id is not None and identifier != expected_id:
         raise ValueError("Study identifier mismatch")
     return dict(profile=_PROFILE, archive_id=identifier, requirement_id=requirement_id, planning_input_id=planning_input_id,
                 recovery_id=recovery_id, schedule_id=schedule_id, scores=scores, schedule_cases=mapping,
-                runs=len(req["runs"]), cases=len(plans["cases"]), schedules=len(calendar["schedules"]))
+                runs=len(req["runs"]), cases=len(plans["cases"]), schedules=len(calendar["schedules"]),
+                controls=len(controls))
 
 
 def read_recovery_study(path, *, expected_id=None):
@@ -198,6 +255,12 @@ def trace_recovery(path, *, expected_id, schedule, plan_no=None):
             report.update(plan_no=plan_no, steps=steps, affected=sorted(affected))
         if parent is None:
             return report
+        control = records("""SELECT reference_search_id,applicable,same_search,same_needs,same_options,
+                             same_impact,same_gates FROM study_control WHERE scenario_id=?""", parent)
+        if control:
+            report["comparison"] = control[0]
+            report["differences"] = records("""SELECT predicate,subject,object,expected,observed FROM study_condition
+                WHERE scenario_id=? AND expected<>observed ORDER BY predicate,subject,object""", parent)
         rec = records("SELECT inputs_json,search_id FROM scenario WHERE scenario_id=?", parent)[0]
         inputs = json.loads(rec["inputs_json"])
         binding = inputs["binding"]

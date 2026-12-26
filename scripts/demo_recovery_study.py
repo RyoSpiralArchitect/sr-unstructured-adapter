@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 
 from confirm_requirement_cases import confirmations
+from public_recovery_cases import build_cases
+from public_recovery_sources import load_snapshot
 from public_rule_choices import freeze
 from score_requirements import read_inputs
 from sr_adapter.recovery_archive import read_recovery_archive
@@ -48,9 +50,13 @@ def build(root, destination):
     mapping = {tag+name: name for tag in ("", "stress.") for name in plans["cases"]}
     mapping["fresh.uk"] = "uk-calendar"
     mapping.update({k: "jp-decline" for k in calendar["schedules"] if k.startswith("switch.")})
+    independent = build_cases(*load_snapshot(root/"inputs/snapshot"))
+    controls = {k: {"search": c["search"], "context": c["inputs"]["context"],
+                    "assumptions": c["inputs"]["assumptions"]} for k, c in independent.items()}
     db = Path(destination)/"study.sqlite"
     pin = write_recovery_study(db, runs=runs, comparisons=comparisons, expectations=refs, cases=plans["cases"],
-                               evidence=plans["evidence"], schedules=calendar["schedules"], schedule_cases=mapping)
+                               evidence=plans["evidence"], schedules=calendar["schedules"], schedule_cases=mapping,
+                               controls=controls)
     report = read_recovery_study(db, expected_id=pin)
     if (report.pop("scores") != expected or report["planning_input_id"] != initial["archive_id"]
             or report["schedule_id"] != summary["archive_id"] or report["recovery_id"] != baseline["planning_id"]):

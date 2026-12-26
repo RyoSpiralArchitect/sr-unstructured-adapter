@@ -129,3 +129,22 @@ def test_missing_link_is_not_a_new_search(tmp_path, study, table):
         assert con.execute(f"DELETE FROM {table}").rowcount
     with pytest.raises(ValueError, match="projection|identifier"):
         read_recovery_study(path, expected_id=pin)
+
+
+def test_same_search_does_not_hide_a_difference_in_reference_needs(tmp_path, study):
+    case = study["cases"]["example"]
+    rules = dict(required=["need", "other"], effects={"a": ["need"], "b": ["need"]}, review=None, block=None)
+    study["controls"] = {"example": dict(search=case["search"], context={"test": True}, assumptions=rules)}
+    path = tmp_path / "study"
+    pin = write_recovery_study(path, **study)
+    result = trace_recovery(path, expected_id=pin, schedule="schedule")
+    assert result["comparison"]["same_search"] == 1 and result["comparison"]["same_needs"] == 0
+    assert result["differences"] == [
+        {"subject": "case", "predicate": "requires", "object": "other", "expected": 1, "observed": 0}]
+    with closing(sqlite3.connect(path)) as con, con:
+        con.execute("UPDATE study_condition SET observed=expected")
+    with pytest.raises(ValueError, match="projection"):
+        read_recovery_study(path, expected_id=pin)
+    del rules["effects"]["b"]
+    with pytest.raises(ValueError, match="coverage"):
+        write_recovery_study(tmp_path/"bad", **study)
