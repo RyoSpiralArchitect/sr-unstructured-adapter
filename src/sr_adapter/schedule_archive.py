@@ -1,9 +1,7 @@
 """Normalized, replayable SQLite schedules. The candidate rows are simulations."""
-from contextlib import closing
 import json
-from pathlib import Path
-import sqlite3
 
+from . import archive_sqlite
 from .knowledge import sha256
 from .recovery_plans import _id
 from .recovery_schedule import verify_schedule
@@ -54,39 +52,21 @@ def _project(schedules):
 def write_schedule_archive(path, schedules):
     """Recompute plans before creating a new, independent file."""
     rows = _project(schedules)
-    path = Path(path).absolute()
-    with path.open("xb"):
-        pass
-    try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
-            db.execute("PRAGMA foreign_keys=ON")
-            db.execute("BEGIN")
-            for name, schema in _TABLES.items():
-                db.execute(f"CREATE TABLE {name}({schema}) WITHOUT ROWID")
-                if rows[name]:
-                    params = ",".join("?" for _ in rows[name][0])
-                    db.executemany(f"INSERT INTO {name} VALUES ({params})", rows[name])
-            db.commit()
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+    archive_sqlite.create(path, _TABLES, rows)
     return rows["sched_metadata"][0][1]
 
 
 def read_schedule_archive(path, *, expected_id=None):
     """Verify the search and every scalar projection against the supplied pin."""
-    with closing(sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("BEGIN")
-        if (db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
-                or db.execute("PRAGMA foreign_key_check").fetchone() is not None):
-            raise ValueError("Invalid schedule archive structure")
-        schedules = {name: json.loads(value) for name, value in db.execute("SELECT name,result_json FROM sched_search")}
-        rows = _project(schedules)
-        pin = rows["sched_metadata"][0][1]
-        if expected_id is not None and pin != expected_id:
-            raise ValueError("Schedule archive identifier mismatch")
-        for name, expected in rows.items():
-            if sorted(db.execute(f"SELECT * FROM {name}")) != expected:
-                raise ValueError(f"Schedule projection mismatch in {name}")
+    with archive_sqlite.snapshot(path, "schedule") as db:
+        return _read(db, expected_id=expected_id)
+
+
+def _read(db, *, expected_id=None):
+    schedules = {name: json.loads(value) for name, value in db.execute("SELECT name,result_json FROM sched_search")}
+    rows = _project(schedules)
+    pin = rows["sched_metadata"][0][1]
+    if expected_id is not None and pin != expected_id:
+        raise ValueError("Schedule archive identifier mismatch")
+    archive_sqlite.check_rows(db, rows, "Schedule")
     return {"archive_id": pin, "profile": _PROFILE, "schedules": schedules}

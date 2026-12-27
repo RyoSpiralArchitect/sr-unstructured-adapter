@@ -14,6 +14,8 @@ def add_parser(subparsers):
     commands = parser.add_subparsers(dest="knowledge_command", required=True)
     from .ontology_cli import add_parser as add_ontology_parser
     add_ontology_parser(commands)
+    from .database_cli import add_parser as add_database_parser
+    add_database_parser(commands)
     extract = commands.add_parser("extract", help="Extract ruled PDF tables using an explicit ontology mapping")
     extract.add_argument("source", type=Path)
     extract.add_argument("--mapping", required=True, type=Path)
@@ -69,6 +71,8 @@ def add_parser(subparsers):
     trace.add_argument("--database", required=True, type=Path)
     trace.add_argument("--collection", required=True)
     trace.add_argument("--snapshot", help="Source snapshot returned by the original query")
+    for reader in (query, trace):
+        reader.add_argument("--replica-id", help="Pin a Parquet, Delta or standalone DuckDB snapshot")
     sqlite = commands.add_parser("sqlite", help="Atomically insert a verified bundle into SQLite")
     sqlite.add_argument("bundle", type=Path)
     sqlite.add_argument("--database", type=Path, required=True)
@@ -126,7 +130,18 @@ def add_parser(subparsers):
 
 def handle(args):
     try:
-        if args.knowledge_command == "ontology":
+        if (args.knowledge_command in {"dataset-query", "dataset-trace"}
+                and getattr(args, "replica_id", None) is not None):
+            from copy import copy
+            from .portable_database import open_replica
+            with open_replica(args.database, expected_id=args.replica_id) as db:
+                local = copy(args)
+                local.database, local.replica_id = db, None
+                return handle(local)
+        if args.knowledge_command == "database":
+            from .database_cli import handle as handle_database
+            result = handle_database(args)
+        elif args.knowledge_command == "ontology":
             from .ontology_cli import handle as handle_ontology
             result = handle_ontology(args)
         elif args.knowledge_command == "extract":

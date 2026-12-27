@@ -3,17 +3,19 @@
 Run IDs namespace the glossary and source IDs. Every projection can be
 recomputed from the saved request specification and the proposed answer.
 """
-from contextlib import closing
 import json
-from pathlib import Path
-import sqlite3
 
+from . import archive_sqlite
 from .knowledge import sha256
 from .recovery_plans import _id
 from .recovery_requirements import _copy, check_requirements
 from .tables import canonical_json
 
 _PROFILE = "requirement_archive/1"
+_INDEXES = {
+    "req_subject": "CREATE INDEX req_subject ON req_claim(run_id,subject,predicate,object)",
+    "req_object": "CREATE INDEX req_object ON req_claim(run_id,object,predicate,subject)",
+}
 _TABLES = {
     "req_metadata": "profile TEXT PRIMARY KEY, archive_id TEXT NOT NULL",
     "req_run": """run_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, wire_sha256 TEXT NOT NULL,
@@ -80,46 +82,26 @@ def _project(runs):
 def write_requirement_archive(path, runs):
     """Create an independent database. Never truncate an existing archive."""
     rows, _ = _project(runs)
-    path = Path(path).absolute()
-    with path.open("xb"):
-        pass
-    try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
-            db.execute("PRAGMA foreign_keys=ON")
-            db.execute("BEGIN")
-            for name, schema in _TABLES.items():
-                db.execute(f"CREATE TABLE {name}({schema}) WITHOUT ROWID")
-                if rows[name]:
-                    params = ",".join("?" for _ in rows[name][0])
-                    db.executemany(f"INSERT INTO {name} VALUES ({params})", rows[name])
-            db.execute("CREATE INDEX req_subject ON req_claim(run_id,subject,predicate,object)")
-            db.execute("CREATE INDEX req_object ON req_claim(run_id,object,predicate,subject)")
-            db.commit()
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+    archive_sqlite.create(path, _TABLES, rows, _INDEXES.values())
     return rows["req_metadata"][0][1]
 
 
 def read_requirement_archive(path, *, expected_id=None):
     """Verify a local archive, including every quote, locator, error and normalized edge."""
-    with closing(sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("BEGIN")
-        if (db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
-                or db.execute("PRAGMA foreign_key_check").fetchone() is not None):
-            raise ValueError("Invalid requirement archive structure")
-        runs = {k: {"spec": json.loads(spec), "answer": json.loads(answer),
-                    "request_id": req, "provenance": json.loads(meta)}
-                for k, req, spec, answer, meta in db.execute(
-                    "SELECT run_id, request_id, spec_json, answer_json, provenance_json FROM req_run")}
-        rows, checked = _project(runs)
-        identifier = rows["req_metadata"][0][1]
-        if expected_id is not None and identifier != expected_id:
-            raise ValueError("Requirement archive identifier mismatch")
-        for name, expected in rows.items():
-            if sorted(db.execute(f"SELECT * FROM {name}")) != expected:
-                raise ValueError(f"Requirement archive projection mismatch in {name}")
+    with archive_sqlite.snapshot(path, "requirement") as db:
+        return _read(db, expected_id=expected_id)
+
+
+def _read(db, *, expected_id=None):
+    runs = {k: {"spec": json.loads(spec), "answer": json.loads(answer),
+                "request_id": req, "provenance": json.loads(meta)}
+            for k, req, spec, answer, meta in db.execute(
+                "SELECT run_id, request_id, spec_json, answer_json, provenance_json FROM req_run")}
+    rows, checked = _project(runs)
+    identifier = rows["req_metadata"][0][1]
+    if expected_id is not None and identifier != expected_id:
+        raise ValueError("Requirement archive identifier mismatch")
+    archive_sqlite.check_rows(db, rows, "Requirement archive")
     return {"profile": _PROFILE, "archive_id": identifier, "runs": runs, "checked": checked}
 
 
