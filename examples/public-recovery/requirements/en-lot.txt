@@ -1,0 +1,5 @@
+A targeted correction of Lot 3 requires both reindexing Lot 3 and checking Lot 3. Protect Lot 1 and Lot 2 from this correction.
+Either the fast desk alone or the local desk alone can both reindex and check Lot 3.
+The index specialist can reindex Lot 3. The check specialist can check Lot 3. These are independent options.
+The fast desk touches the entire lot register. The local desk, the index specialist and the check specialist each touch Lot 3 only.
+A change to the entire lot register propagates directly to Lot 1, Lot 2 and Lot 3.

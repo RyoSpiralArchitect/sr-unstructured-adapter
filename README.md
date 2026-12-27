@@ -46,6 +46,11 @@ whole claims from the database alone, without a cloud store or original folder.
 Omit `--execute` to prepare locally; install the `ontology` extra for ingestion
 and the `ocr` extra for PDF rendering. A local OCR engine is also required.
 
+[Recovery requirements](docs/recovery-requirements.md) connect source passages,
+reviewed alternatives and directed impacts. Prepare a request locally with
+`sr-adapt knowledge ontology requirements spec.json --out prepared`.
+Use `inspect-requirements` to reopen a claim in its original scope.
+
 [Scoped approvals and delegation](docs/local-ontology.md#scoped-approvals-and-delegation)
 trace who signed for whom, which application and operation were covered,
 and which prior approvals and delegations a route needs. Try

@@ -31,6 +31,22 @@ def add_parser(commands):
 
     parser = commands.add_parser("ontology", help="Ingest raw sources into one reusable local SQLite ontology")
     sub = parser.add_subparsers(dest="ontology_command", required=True)
+    extraction = sub.add_parser("requirements", help="Prepare a scoped recovery extraction or archive an answer")
+    extraction.add_argument("spec", type=Path, help="Selected passages, terms and relations as JSON")
+    extraction.add_argument("--out", required=True, type=Path, help="New local directory")
+    source = extraction.add_mutually_exclusive_group()
+    source.add_argument("--execute", action="store_true", help="Submit one explicit gpt-6-luna request")
+    source.add_argument("--answer", type=Path, help="Offline candidate JSON (requires --request-id)")
+    extraction.add_argument("--request-id", help="Pinned request identity for offline import")
+    inspect = sub.add_parser("inspect-requirements", help="Read directed claims and their selected source passages")
+    inspect.add_argument("--database", required=True, type=Path)
+    inspect.add_argument("--archive-id", required=True)
+    inspect.add_argument("--run-id", default="extraction")
+    inspect.add_argument("--term")
+    inspect.add_argument("--predicate")
+    inspect.add_argument("--claim-no", type=int)
+    inspect.add_argument("--offset", type=int, default=0)
+    inspect.add_argument("--limit", type=int, default=20)
     for action, help_text in _GRAPH_COMMANDS.items():
         command = sub.add_parser(action, help=help_text)
         command.add_argument("--database", required=True, type=Path)
@@ -219,6 +235,20 @@ def handle(args):
     )
     from .ontology_tools import OntologyTools
     command = args.ontology_command
+    if command == "inspect-requirements":
+        from .requirement_archive import inspect_requirement_archive
+
+        return inspect_requirement_archive(args.database, expected_id=args.archive_id, run_id=args.run_id,
+                                           term=args.term, predicate=args.predicate, claim_no=args.claim_no,
+                                           offset=args.offset, limit=args.limit)
+    if command == "requirements":
+        from .requirement_runtime import propose_requirements
+
+        return propose_requirements(
+            _read_json(args.spec, dict, limit=512 * 1024), args.out, execute=args.execute,
+            answer=_read_json(args.answer, dict, limit=2 * 1024 * 1024) if args.answer else None,
+            request_id=args.request_id,
+        )
     if command == "ingest-graphs":
         from .ontology_graphs import DiagramInputError, ingest_ontology_graphs
         try:
