@@ -25,6 +25,24 @@ def _plans(cases, key):
     return {frozenset(p["changes"]) for p in cases[key]["search"]["frontier"]}
 
 
+def test_coverage_matches_every_reviewed_scenario_and_never_assumes_missing_facts(demo):
+    from compare_recovery_coverage import public_comparison
+
+    rows = public_comparison()
+    assert rows.keys() == demo[-1].keys()
+    for key, row in rows.items():
+        assert row["before_id"] == demo[-1][key]["search"]["search_id"]
+        if not row["assumptions"]:
+            assert row["before_id"] == row["after_id"]
+        if row["status"] == "undetermined":
+            assert not row["assumptions"]
+    assert rows["jp-decline"]["assumptions"]["requires_any"] == [
+        ["desk", "first", "rapid"], ["desk", "rapid", "second"]]
+    assert ["trim-total"] in rows["jp-split"]["assumptions"]["requires_any"]
+    assert rows["uk-amend"]["checks_after"] < rows["uk-amend"]["checks_before"]
+    assert rows["uk-deadline"]["after"] == 1 and rows["uk-deadline"]["checks_after"] == 0
+
+
 def test_japan_guard_scope_caps_combinations_and_named_resources(demo):
     _, _, _, facts, cases = demo
     award = facts["jp-award.xlsx"]
@@ -119,6 +137,22 @@ def test_denominators_and_archive_digests(demo, tmp_path):
         sources._xml("jp-rules.xml", b"<law/>")
     with pytest.raises(ValueError, match="OGL"):
         sources._releases(b'{"license":"unknown"}')
+
+
+def test_compare_exact_notice_count_and_scope_against_public_evidence(demo, tmp_path):
+    from sr_adapter.recovery_context import check_recovery_facts
+
+    script, _, _, _, _ = demo
+    report = script.run(tmp_path / "public")
+    fields = {
+        name: {"evidence_id": "notice.json:084418-2025", "path": ["facts", "amendment", leaf], "operation": op}
+        for name, leaf, op in [("carrier_count", "carriers", "count"), ("target", "target_lot", "value")]
+    }
+    result = check_recovery_facts(tmp_path / "public/recovery.sqlite", archive_id=report["archive_id"],
+                                  case_id="uk-amend", fields=fields, reported={"carrier_count": 4, "target": "3"})
+    assert result["status"] == "review"
+    assert result["fields"]["carrier_count"]["expected"] == 3
+    assert result["fields"]["target"]["status"] == "matched"
 
 
 def test_notice_rejects_many_contracts_per_projected_award_and_duplicate_awards(demo):

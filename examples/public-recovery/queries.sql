@@ -28,8 +28,10 @@ SELECT e.scenario_id, e.evidence_id, json_extract(r.record_json, '$.source.url')
 FROM scenario_evidence e JOIN evidence r USING (evidence_id)
 WHERE e.scenario_id IN ('jp-repeat','uk-amend') ORDER BY 1,2;
 
--- Reconcile the search budget for each scenario.
-SELECT s.scenario_id, s.status, s.compatible_sets, COUNT(*) AS trials,
-       SUM(t.pruned) AS skipped, s.unchecked
-FROM scenario s JOIN trial t USING (scenario_id)
+-- A coverage contradiction may leave zero trials. Structural skips
+-- include uncovered branches and branches dominated before replay.
+SELECT s.scenario_id, s.status, s.compatible_sets, COUNT(t.trial_no) AS trials,
+       COALESCE(SUM(t.pruned), 0) AS trial_skips,
+       s.pruned - COALESCE(SUM(t.pruned), 0) AS structural_skips, s.unchecked
+FROM scenario s LEFT JOIN trial t USING (scenario_id)
 GROUP BY s.scenario_id ORDER BY 1;

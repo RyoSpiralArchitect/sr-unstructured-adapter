@@ -130,6 +130,22 @@ def test_earlier_recovery_can_lapse_and_offers_must_keep_exact_actor(book, tmp_p
         _plans(db, case, offers, capacity_minutes={"Z": 15})
 
 
+def test_required_approval_uses_pinned_proposal_ids_and_still_checks_authority(book):
+    db, spec = book
+    case = _scenario(db, spec, [])
+    offers = [_work(_event(spec, signer=OWNER, at=WITHDRAWN), 12, "office"),
+              _work(_event(spec, signer=PROXY, at=AT), 10, "counter")]
+    selected = _plans(db, case, offers, requires_any=[["proposal:1"]])["restoration"]["forward"]
+    assert "withdrawal:bx" in selected["withdrawals"]
+    assert verify_recovery(selected)["plans"] == [["proposal:1"]]
+    assert selected["candidates"]["proposal:1"]["signer"] == OWNER
+    # Mandating the lapsed signer cannot renew that authority.
+    stale = _plans(db, case, offers[::-1], requires_any=[["proposal:0"]],
+                   max_changes=1)["restoration"]["forward"]
+    assert stale["status"] == "no_solution"
+    assert any(t.get("approval_status") == "authority_lapsed" for t in stale["trials"])
+
+
 def test_frontier_in_named_question_is_auditable_and_truncated_only_in_projection(book, tmp_path):
     db, spec = book
     case = _scenario(db, spec, [])

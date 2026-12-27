@@ -78,6 +78,7 @@ schedule have distinct outcomes. No evaluator is called for resource failures.
 | `protected` | Forbidden targets, including indirect reach. |
 | `max_impacts` | Bound on the union of affected targets. |
 | `impact_edges` | Up to 512 directed pairs over at most 256 targets including seeds and protected IDs. |
+| `requires_any` | One to 64 distinct lists of alternatives. Each must contain at least one selected action ID. |
 
 The search considers 0–32 offers. For `max_checks` use 1–1024, default
 256. One trial is one compatible subset, including the empty set and
@@ -101,6 +102,66 @@ alternatives. Untested combinations can have resource estimates, never an
 invented domain verdict. `constrain_recovery` reruns a standalone search
 under additional limits. The impact model stays fixed. Filtering a saved
 frontier alone is unsafe when different actors or targets were involved.
+
+### Declaring necessary work
+
+In the example above, one job covers both checks, or the team can split
+the checks. If the host knows that every valid solution must cover both,
+the same requirements can also prune the search before the domain check.
+
+```python
+covered = constrain_recovery(
+    result, evaluate=check,
+    limits={"requires_any": [["central", "A"], ["central", "B"]]},
+)
+assert covered["plans"] == result["plans"]
+assert len(covered["frontier"]) == 2
+assert explain_recovery(covered, ["A"])["missing_requirements"] == [["B", "central"]]
+```
+
+These are hard inputs. A missing alternative changes the question.
+Do not infer mandatory jobs from failed trials, an unresolved source,
+or a successful route that might have a substitute. Omit this option
+when waiting alone might work. Tightening adds requirements and keeps
+the old ones. Each list must contain 1–32 different offered IDs.
+
+The optional traversal processes related slots together and restores
+chronological order for each evaluation. It skips branches that can
+no longer satisfy every group. Disjoint unmet groups lower-bound how
+many more actions are needed. The earliest completion and smallest
+effort allowed by each group lower-bound readiness and peak load.
+Already reached targets lower-bound the final impact. A known feasible
+plan can exclude a branch only if its count is strictly smaller than
+that lower bound and its other costs are no larger. This preserves even
+minimum-count ties that lose on other costs. `coverage` reports the
+number of examined prefixes, uncovered sets and sets dominated before
+testing. These skips contribute to `pruned` alongside trial-level skips.
+Search stops with `limited` if it still has work at 32,768 prefixes or
+needs another trial after `max_checks`. No prefix alone proves authority.
+
+```sh
+python scripts/compare_recovery_coverage.py --public
+python scripts/compare_recovery_coverage.py
+```
+
+The first command compares the [24 public-record examples](../examples/public-recovery/README.md).
+It uses necessary work already specified in 17 cases. The other seven,
+including unresolved sources, keep their original checks. All decisions,
+minimum-count ties and efficient vectors match. Total trials drop from
+252 to 122 and domain calls from 243 to 115. Wall time is workload dependent.
+
+The second command tests one to eight **synthetic** lots with four
+independent offers each. At four lots the ordinary search exhausts
+1,024 trials. With explicit coverage it needs 17. At eight lots, 257
+trials and 14,242 prefix visits suffice for 256 minimum-count plans
+and three efficient plans. Every lot needs one bundled job or two
+specialists. A plan using the rapid option already touches all four
+shared targets. Using it everywhere gives the same peak, earliest time
+and smallest count. Among the remaining plans any mixture with an
+ordinary bundled job loses to using that job everywhere. Splitting
+every check achieves the smallest peak. The script checks these closed
+forms and every minimum-count combination. Other workloads can still
+exceed either limit.
 
 ## Approval routes
 
@@ -133,6 +194,9 @@ This checks two endpoints. It does not assert uninterrupted availability
 between them. `max_checks` counts subsets even when a subset requires
 two evaluations. Every offered action still needs its original authority.
 No estimate creates a grant, changes a signed record or repairs the past.
+For mandatory coverage use the `proposal:N` keys of the exact pinned
+candidate set. Check `candidates` again whenever any proposed event changes.
+Ordinals are local to a scenario. A required signer still needs authority.
 
 Pass the restoration object to `guarded-route --restoration options.json`.
 In a named ontology question the host supplies the same scenarios.
@@ -152,7 +216,8 @@ impact and citation projections. Keep the archive ID separately. Readback
 recomputes costs and pruning from recorded outcomes. To check policy
 decisions, call `verify_recovery(search, evaluate=check)` or replay the
 original ontology scenario against its pinned database. Keep the full
-proof separately when exporting an embedded forward search.
+proof separately when exporting an embedded forward search. The outer
+candidate details and withdrawal citations belong to that proof.
 
 The [public-data examples](../examples/public-recovery/README.md) contain
 source terms, timing assumptions, a Japanese workbook control, English
@@ -162,3 +227,91 @@ and single-term list definitions. It preserves context and refuses
 unsupported structures such as interleaved UK leads. The working-day
 counter needs explicit coverage through the next working day. Presence
 of all years in a holiday feed cannot establish that every date was supplied.
+
+## Returning a model suggestion
+
+The host can give a model a bounded table of certified costs. Every case
+reference binds the case name, the search and the host-supplied archive
+or proof digest. This distinguishes equal plans from separate cases.
+The table uses whole minutes when all elapsed times are exact minutes
+and microseconds otherwise. Read the column names. Up to 32 cases and
+16 rows per case are shown by default, with truncation reported.
+
+```python
+from sr_adapter.recovery_archive import read_recovery_archive
+from sr_adapter.recovery_context import pack_recovery_context, resolve_recovery_selection
+
+archive = read_recovery_archive("public-demo/recovery.sqlite")
+scope = archive["archive_id"]  # Check against a separately saved ID in a deployment.
+case = "jp-decline"
+search = archive["cases"][case]["search"]
+packet = pack_recovery_context({case: search}, scope_id=scope)
+# Simulate a suggestion. Only the reference and action IDs come from the model.
+chosen = resolve_recovery_selection(
+    search, scope_id=scope, case_id=case,
+    reference=packet["cases"][case]["reference"], changes=["first", "second"],
+)
+assert chosen["plan"]["cost"]["peak_minutes"] == 12
+```
+
+Pass `reported_cost` in the original four-key format with `elapsed_us`
+for an additional equality check. The resolver reads the authoritative
+costs back from the verified search. It never creates an event. Keep
+source citations and domain checks separate from this numeric packet.
+
+### Checking citations in a batch
+
+Use the original searches, scope and source catalogue from the host.
+Only the citation list comes from the model. The host chooses which
+sources and cases, if any, must be cited.
+
+```python
+from sr_adapter.recovery_context import check_recovery_citations
+
+ids = archive["cases"][case]["evidence"]
+ref = packet["cases"][case]["reference"]
+audit = check_recovery_citations(
+    {case: search}, scope_id=scope, source_ids=ids, required_cases=[case],
+    citations=[ids[0], ref[:-1]],
+)
+assert audit["status"] == "review"
+assert audit["missing_cases"] == [case]
+assert audit["unknown"] == [ref[:-1]]
+```
+
+Only admit IDs present in the actual request. For a source-only request
+use an empty mapping of searches. The audit distinguishes source IDs
+from computed case references and flags duplicates, unknown IDs and
+missing requirements. It never guesses a damaged ID. A list with no
+citations and no requirements returns `not_reported`. Matching every ID
+still leaves the link from each claim to its source to be checked.
+Use `resolve_recovery_selection` for a particular plan.
+
+### Checking an observation independently of plan selection
+
+A correct plan can accompany an incorrect assertion about the source. Pin
+the archive, select a case and declare the field paths on the host. Only
+`reported` comes from the model.
+
+```python
+from sr_adapter.recovery_context import check_recovery_facts
+
+check = check_recovery_facts(
+    "public-demo/recovery.sqlite", archive_id=scope, case_id="uk-amend",
+    fields={"carrier_count": {
+        "evidence_id": "notice.json:084418-2025",
+        "path": ["facts", "amendment", "carriers"], "operation": "count",
+    }},
+    reported={"carrier_count": 4},
+)
+assert check["status"] == "review"
+assert check["fields"]["carrier_count"]["expected"] == 3
+```
+
+Use `value` for small strings, integers, booleans or lists of these.
+`count` counts entries in an array including repeated values. An empty
+array counts as zero. Paths use literal keys and nonnegative indices.
+Missing or unsupported source values remain `unavailable`. An omitted
+model claim is `not_reported`. A conflicting typed value is a `mismatch`.
+Only a complete match returns `matched`. This checks the pinned evidence
+projection, including any field selection the host made before export.

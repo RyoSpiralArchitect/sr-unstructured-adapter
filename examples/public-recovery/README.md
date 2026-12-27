@@ -10,7 +10,14 @@ From an installed source checkout run the following offline.
 ```sh
 python scripts/demo_public_recovery.py public-demo
 sqlite3 public-demo/recovery.sqlite < examples/public-recovery/queries.sql
+python scripts/compare_recovery_coverage.py --public
 ```
+
+The last command compares the original traversal with explicit necessary
+work where available. It verifies decisions, efficient plans and all
+minimum-count ties, including workload, timestamps and affected IDs.
+The [coverage example](../../docs/recovery-planning.md#declaring-necessary-work)
+explains how to apply that constraint and when to leave it out.
 
 The input file `facts.json` contains dates, amounts, identifiers, classifications
 and fingerprints. All 24 examples work without opening the primary texts.

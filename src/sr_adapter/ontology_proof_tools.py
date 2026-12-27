@@ -42,8 +42,9 @@ RESTORATION_GUIDANCE = (
     "The separate forward search retains all events and tests ONLY listed proposed approvals at its horizon. "
     "For grouped forward.candidates look up each signer's action index in forward.actions. "
     "Counts include every evaluated trial even when only a sample is displayed. Paths describe candidate discovery. "
-    "A later approval cannot stand in for an earlier prerequisite. Read trials including the empty set, "
-    "rejected histories and remaining blocks. Claim a minimum only for status minimum. no_solution is "
+    "A later approval cannot stand in for an earlier prerequisite. prefix_gates uses only observed history "
+    "at the horizon. Cite individual trial outcomes only from displayed trials. If empty_set_trial is false, "
+    "state that zero changes were not evaluated. Claim a minimum only for status minimum. no_solution is "
     "limited to the tested space. Do not turn limited or undetermined into a conclusion. "
     "History, proposals and replay results are simulations, never source text or real authorization. "
     "Use inspect_route_evidence on decisive grants, workflow arrows and rules, including one per target. "
@@ -57,9 +58,13 @@ PLANNING_GUIDANCE = (
     " For a planned forward search compare the certified frontier, not just the fewest-change plans. "
     "Minimize changes, elapsed_us (divide by 60000000 for minutes), peak_minutes per actual actor, "
     "and impact_count of distinct declared targets. total_minutes is diagnostic. Report ties. "
-    "Work, impact propagation and limits are host assumptions, never original policy. "
+    "An omitted optional cap imposes no extra limit. Explicitly missing required evidence leaves the "
+    "decision undetermined. Elapsed time includes waiting, even for zero changes. "
+    "Work, impact propagation, limits and any requires_any clauses are host assumptions, never original policy. "
+    "Each requires_any group requires at least one of the listed proposal IDs. "
     "Only the offered time slots were compared. Both ready_at and as_of must pass, not every instant between. "
-    "Pruned sets were not replayed. If frontier_count exceeds the displayed rows disclose truncation. "
+    "Pruned sets were not replayed. Zero checks means no trial was run. Never infer its outcome. "
+    "If frontier_count exceeds the displayed rows disclose truncation. "
     "Keep candidates local to each scenario. The observed action is not necessarily the only permitted action."
 )
 
@@ -73,6 +78,7 @@ def _compact_search(search):
         rows = sorted(rows, key=lambda t: (bool(t["changes"]), t["outcome"] != "reachable", len(t["changes"])))[:16]
     visible = {**search, "trials": rows, "trials_shown": len(rows), "plans": plans[:16],
                "plan_count": len(plans), "checks": len(trials),
+               "empty_set_trial": any(not t["changes"] for t in trials),
                "counts": [{"cost": cost, "outcome": outcome, "reason": reason, "count": n}
                           for (cost, outcome, reason), n in counts.items()]}
     if "frontier" in search:
