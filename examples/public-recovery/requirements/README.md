@@ -76,3 +76,64 @@ incomplete work instructions are held as a whole. The replay compares both
 the exact unaccelerated search and the complete set of efficient/minimum
 plans after alternative-group pruning. Review and block reasons are checked
 before pruning, including unknown split eligibility and unresolved midnight.
+
+## One-command replay for a recorded trial
+
+From the checkout or the extracted source distribution, use a directory
+containing the previously saved `inputs/` and `live/`. For the December
+trial the study pin is
+`87344211c0893e667f85e736a080a04473d09240fbc2dfa929f79f3cc97e08c2`.
+Supply an independently trusted pin. The following commands work offline.
+
+```sh
+python scripts/replay_requirement_study.py recorded replay --study-id "$STUDY_ID"
+python scripts/check_study_sql.py replay/study.sqlite --study-id "$STUDY_ID"
+sr-adapt knowledge ontology trace-recovery --database replay/study.sqlite \
+  --archive-id "$STUDY_ID" --schedule jp-overlap --plan-no 2
+```
+
+The recorded answers and primary source copies are separate research
+artifacts. They are not distributed in the Python package. For a self-contained
+example without them use [schedule.json](schedule.json) and the
+[calendar walkthrough](../../../docs/recovery-scheduling.md).
+
+The replay recreates the source selections and exact requests before
+importing saved proposals. It checks any deliberate changes to vocabulary
+or source roles. In addition to the first 14 runs, `confirmation` contains
+six byte-identical requests submitted once more and two unused record
+selections. `choices` tests alternative methods and qualified obligations
+on further provisions. `scoped` is a post-hoc comparison with extra guard
+instructions and a new Japanese example. No comparison run can supply
+a missing case input. For a fresh local selection on the frozen originals,
+use `confirm_requirement_cases.extra_fields` for `inputs/confirm-fields.json`.
+Rebuild each challenge's input files with `--prepare` in
+`confirm_requirement_cases.py` or `public_rule_choices.py`. Add `--scoped`
+for the last arm.
+
+## Observation on these selected cases
+
+With fixed `gpt-6-luna` the strict numerator went from 103 to 109 on
+112 reference statements. The adjusted selection reached 112, with one
+additional unlisted triple. The separate identical-request repeat matched
+111. Both produced the same 24 search identities. The lost statement about
+a voluntary period was unnecessary to those particular scenarios. A
+separate hypothetical needing it was held. In the additional public scope
+challenge an extra unconditional substitute disappeared but matching fell
+from 22/23 to 21/23. The new Japanese provisions scored 7/7. These are
+descriptive results under a supplied vocabulary, selected passages and
+review rules. Several terms and statements recur across the cohorts.
+
+For all 24 cases, `study_condition` includes 40/43 required work entries,
+147/147 option links, 99/99 direct impacts, 94/94 propagations and 6/6
+protections. These are counts across cases, so the same instruction can
+contribute many times. The three absent work entries all belong to
+`jp-first`. No procedure was established for that event. Its hypothetical
+reference recorded possible differences, and the reconstruction left the
+task list empty. Both held the decision. The 19 applicable cases agreed on
+32/32 needs. Use [queries.sql](queries.sql) to inspect the counts, uncredited
+near matches, timing, and the different carrier and affected lot roles.
+
+The linked study includes 52 scheduling variants of the 24 cases and two
+separate expiry controls. Every calendar and resource estimate is part of
+the experiment. See [scheduling](../../../docs/recovery-scheduling.md) and
+[storage](../../../docs/portable-databases.md).

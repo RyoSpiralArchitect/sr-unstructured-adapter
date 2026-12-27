@@ -61,3 +61,51 @@ def compare(checked, rubric):
             "scoped": len(matched) + reasons["short_quote"], "semantic_edges": len(expected)-reasons["missing"],
             "matched": matched, "missed": missed, "unlisted": [list(k) for k in extra],
             "wrong_unit_claims": wrong_units, "issues": checked["issues"], "gap_count": len(checked["gaps"])}
+
+
+def near_misses(checked, rubric, score):
+    """Flag one-field differences inside the allowed units. Never award credit."""
+    missed = {tuple(m["triple"]) for m in score["missed"]}
+    by_unit = defaultdict(list)
+    for claim in checked["claims"]:
+        by_unit[claim["unit"]].append(claim)
+    for no, ref in enumerate(rubric, 1):
+        expected = key(ref)
+        if expected not in missed:
+            continue
+        for uid in ref["units"]:
+            for claim in by_unit[uid]:
+                actual = key(claim)
+                fields = [k for k, v, w in zip(("subject", "predicate", "object"), expected, actual) if v != w]
+                if len(fields) == 1:
+                    change = fields[0]
+                elif actual != expected and actual == expected[::-1]:
+                    change = "direction"
+                else:
+                    continue
+                yield no, claim["claim"], change
+
+
+def review_requirement_run(database, *, expected_id, run_id, rubric, offset=0, limit=20):
+    """Review a run against manually supplied expectations, without contacting a provider."""
+    from .requirement_archive import read_requirement_archive
+
+    if not expected_id or type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("Supply a pinned requirement archive and a range of 1..100 rows")
+    archive = read_requirement_archive(database, expected_id=expected_id)
+    if _id(run_id) not in archive["runs"]:
+        raise ValueError("Unknown requirement run")
+    run, checked = archive["runs"][run_id], archive["checked"][run_id]
+    rubric = checked_rubric(run, checked, rubric)
+    score = compare(checked, rubric)
+    index = {c["claim"]: c for c in checked["claims"]}
+    differences, total = [], 0
+    for no, claim, field in near_misses(checked, rubric, score):
+        total += 1
+        if total <= offset or total > offset + limit:
+            continue
+        row = index[claim]
+        differences.append({"reference_no": no, "expected": rubric[no-1], "observed": row,
+                            "field": field, "evidence": checked["units"][row["unit"]]})
+    return {"run_id": run_id, "archive_id": expected_id, "score": score,
+            "difference_count": total, "near_misses": differences}

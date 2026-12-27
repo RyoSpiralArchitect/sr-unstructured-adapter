@@ -23,9 +23,13 @@ def bind_requirement_work(database, *, expected_id, run_id, accepted, active_gua
     if complete is not True or not expected_id:
         raise ValueError("Require the pinned archive and a reviewed complete work instruction")
     archive = read_requirement_archive(database, expected_id=expected_id)
-    if _id(run_id) not in archive["checked"]:
+    return _bind(archive["checked"], expected_id, run_id, accepted, active_guards, offered)
+
+
+def _bind(checked, expected_id, run_id, accepted, active_guards, offered):
+    if _id(run_id) not in checked:
         raise ValueError("Unknown extraction run")
-    run = archive["checked"][run_id]
+    run = checked[run_id]
     by_id = {r["claim"]: r for r in run["claims"]}
     if (type(accepted) is not list or not accepted or any(type(n) is not int or n not in by_id for n in accepted)
             or len(set(accepted)) != len(accepted)):

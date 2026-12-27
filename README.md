@@ -50,6 +50,19 @@ and the `ocr` extra for PDF rendering. A local OCR engine is also required.
 reviewed alternatives and directed impacts. Prepare a request locally with
 `sr-adapt knowledge ontology requirements spec.json --out prepared`.
 Use `inspect-requirements` to reopen a claim in its original scope.
+Use `review-requirements` to compare against an independent reference,
+`compare-requirements` to measure repeated extractions and `trace-recovery`
+to follow a scheduled action back to the cited work and source claims.
+
+[Calendar and uncertainty planning](docs/recovery-scheduling.md) compares
+approval expiry, absences, competing tasks and handoffs. Try
+`sr-adapt knowledge ontology schedule-recovery examples/public-recovery/requirements/schedule.json`
+offline. The scenario inputs and budgets are explicit.
+
+[Portable databases](docs/portable-databases.md) preserve SR evidence,
+history, graph and recovery tables in Parquet, Delta or standalone DuckDB.
+Use the same read tools with `--replica-id`. Staging to ADLS or OneLake and
+registering Spark tables in Databricks or Fabric are separate opt-in steps.
 
 [Scoped approvals and delegation](docs/local-ontology.md#scoped-approvals-and-delegation)
 trace who signed for whom, which application and operation were covered,

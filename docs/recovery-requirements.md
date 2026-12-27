@@ -104,3 +104,66 @@ Do not infer an exemption, elapsed time or authority from absent evidence.
 
 The [public controls](../examples/public-recovery/requirements/README.md)
 illustrate the boundary between statements, host interpretation and work.
+
+## Compare a study
+
+`review-requirements` scores one archive run against a separate **human**
+JSON reference. A row has `s`, `p`, `o`, `units` and `cues`. For example,
+one expectation on the initial synthetic document is
+`[{"s":"fix","p":"requires","o":"check","units":["U001"],"cues":["requires checking"]}]`.
+Every cue must appear in every allowed unit of the pinned input.
+A strict match needs the entire directed triple, an allowed unit, and
+all cues in the quote. `wrong_unit`, `short_quote` and `missing` have
+different meanings. Additional triples are unlisted. A missing edge with
+a single differing endpoint, predicate or direction inside the expected
+unit can be reopened under `near_misses`. This does not change its score.
+Use `--offset` and `--limit` to page through these diagnostic rows.
+
+```sh
+sr-adapt knowledge ontology review-requirements rubric.json --database result/requirements.sqlite \
+  --archive-id ARCHIVE_ID
+```
+
+If your vocabulary includes both permissions and free alternatives,
+optionally add `"scope":{"conditional":["permits"],"unconditional":["option"]}`
+to the input and declare both relations. Predicates must be disjoint.
+The prompt separates ordinary cases from exceptions. If the model emits
+both kinds for the same object in a single unit, the unconditional proposal
+is held for review as `possible_scope_loss`. This conservative check cannot
+find an omitted guard, resolve two clauses automatically or establish a
+permission. Test the opt-in instructions on the intended materials.
+
+`write_recovery_study` joins named runs, reference arrays, the reviewed
+cases, evidence, schedules, and an explicit schedule-to-case mapping.
+The case inputs include the source run and used claim numbers, active guards
+and the result of `bind_requirement_work`. Adding a comparison cohort leaves
+the original input identity intact. Comparison statements cannot authorize
+a plan. Optional controls contain an independently created reference search,
+its assumptions and the scenario context. Search identity, applicable work,
+alternative coverage, impacts and time gates are compared separately.
+
+A declared gate such as `inputs.gates.not_before` has to match the search
+after time normalization. When retiming a study, use
+`retiming_limits(search["planning"], binding["planning"])`. Keep every
+original exclusion slot on its action. A calendar can add protected
+targets or mandatory groups, but it must retain every protected target
+and every group from both inputs. Keep the original clauses even when
+adding a more restrictive one. `read_recovery_study` checks these
+projections in a single read transaction.
+
+Inside the combined database, use the study ID for `trace-recovery`, its
+`requirement_id` for evidence readers and its `schedule_id` for
+`inspect-schedule`. The initial input ID is for the original planning
+cohort only. Supplying `--plan-no` selects one retained action set. The
+trace separates consulted primary claims from the applicable instruction
+and shows any disagreement with the reference. A scenario can be on hold
+even when its source claims are present.
+
+```sh
+sr-adapt knowledge ontology trace-recovery --database study.sqlite --archive-id STUDY_ID --schedule jp-overlap
+sr-adapt knowledge ontology trace-recovery --database study.sqlite --archive-id STUDY_ID --schedule jp-overlap --plan-no 2
+sr-adapt knowledge ontology trace-recovery --database study.sqlite --archive-id STUDY_ID --schedule jp-first
+```
+
+See [timing and uncertainty](recovery-scheduling.md), [cross-database replay](portable-databases.md)
+and the [eight read-only SQL examples](../examples/public-recovery/requirements/queries.sql).

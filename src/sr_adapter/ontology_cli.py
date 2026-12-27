@@ -34,6 +34,19 @@ def add_parser(commands):
     scheduler = sub.add_parser("schedule-recovery", help="Compare feasible timings of reviewed actions locally")
     scheduler.add_argument("request", type=Path, help="Scheduling JSON with explicit eligibility, offices and needs")
     scheduler.add_argument("--database", type=Path, help="Write a new verified SQLite schedule archive")
+    saved = sub.add_parser("inspect-schedule", help="Recompute and read one recorded recovery schedule")
+    saved.add_argument("--schedule", default="recovery")
+    trace = sub.add_parser("trace-recovery", help="Trace a reviewed recovery schedule back to its evidence")
+    trace.add_argument("--schedule", required=True)
+    trace.add_argument("--plan-no", type=int)
+    review = sub.add_parser("review-requirements", help="Score claims against a separate reference")
+    review.add_argument("rubric", type=Path, help="Reference array for this run only")
+    review.add_argument("--run-id", default="extraction")
+    review.add_argument("--offset", type=int, default=0)
+    review.add_argument("--limit", type=int, default=20)
+    for command in (saved, trace, review):
+        command.add_argument("--database", required=True, type=Path)
+        command.add_argument("--archive-id", required=True)
     extraction = sub.add_parser("requirements", help="Prepare a scoped recovery extraction or archive an answer")
     extraction.add_argument("spec", type=Path, help="Selected passages, terms and relations as JSON")
     extraction.add_argument("--out", required=True, type=Path, help="New local directory")
@@ -202,7 +215,8 @@ def add_parser(commands):
     show.add_argument("--json", action="store_true", help="Emit the answer and citations as JSON")
     for name in ("list", "search", "inspect", "inspect-path", "evaluate", "inspect-batch", "graphs",
                  "inspect-graph", "neighbors", "route", "inspect-policy", "inspect-history", "guarded-route",
-                 "ask", "show-answer", "tools", "call", "status", "inspect-requirements"):
+                 "ask", "show-answer", "tools", "call", "status", "inspect-requirements",
+                 "inspect-schedule", "trace-recovery", "review-requirements"):
         sub.choices[name].add_argument("--replica-id", help="Read --database as a pinned Parquet/Delta folder or DuckDB replica")
 
 
@@ -251,6 +265,23 @@ def handle(args):
     )
     from .ontology_tools import OntologyTools
     command = args.ontology_command
+    if command == "trace-recovery":
+        from .recovery_study import trace_recovery
+
+        return trace_recovery(args.database, expected_id=args.archive_id, schedule=args.schedule, plan_no=args.plan_no)
+    if command == "inspect-schedule":
+        from .schedule_archive import read_schedule_archive
+
+        data = read_schedule_archive(args.database, expected_id=args.archive_id)
+        if args.schedule not in data["schedules"]:
+            raise ValueError("Unknown schedule")
+        return {"archive_id": data["archive_id"], "simulation": data["schedules"][args.schedule]}
+    if command == "review-requirements":
+        from .requirement_review import review_requirement_run
+
+        return review_requirement_run(args.database, expected_id=args.archive_id, run_id=args.run_id,
+                                      offset=args.offset, limit=args.limit,
+                                      rubric=_read_json(args.rubric, list, limit=2 * 1024 * 1024))
     if command == "compare-requirements":
         from .requirement_archive import compare_requirement_runs
 
