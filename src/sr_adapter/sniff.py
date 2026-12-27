@@ -35,7 +35,7 @@ _EXTENSION_MAP: Dict[str, str] = {
     ".cfg": "ini",
     ".conf": "ini",
     ".properties": "ini",
-    ".xml": "text",
+    ".xml": "xml",
     ".rtf": "text",
     ".yaml": "yaml",
     ".yml": "yaml",
@@ -87,9 +87,11 @@ def detect_type(path: str | Path) -> str:
 
     mime, _ = mimetypes.guess_type(str(path))
     if mime:
+        if mime in {"application/xml", "text/xml"}:
+            return "xml"
         if mime.startswith("text/"):
             return "text"
-        if mime in {"application/json", "application/xml"}:
+        if mime == "application/json":
             return "text"
 
     return "text"

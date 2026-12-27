@@ -179,6 +179,9 @@ def load_recipe(name: str) -> RecipeConfig:
 
 
 def _apply_recipe_to_block(block: Block, recipe: RecipeConfig) -> Block:
+    if not block.text and block.attrs.get("parser_warning"):
+        # A parser diagnostic has no extracted content to classify.
+        return clone_model(block, type="other", confidence=0.0)
     updated = block
     matched = False
     for pattern in recipe.patterns:

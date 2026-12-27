@@ -1098,6 +1098,14 @@ def parse_xlsx(path: str | Path) -> List[Block]:
     return blocks
 
 
+def parse_xml(path: str | Path) -> List[Block]:
+    from .xml_source import read_xml_bytes, xml_fields
+
+    fields = xml_fields(read_xml_bytes(path))
+    return [Block(type="kv" if loc["kind"] == "xml_attribute" else "paragraph", text=value,
+                  source=str(path), attrs=loc, confidence=1.0) for value, loc in fields]
+
+
 def parse_json(path: str | Path) -> List[Block]:
     source = Path(path)
     raw, _ = _read_text_best_effort(source)

@@ -38,6 +38,7 @@ from .parsers import (
     parse_toml,
     parse_txt,
     parse_xlsx,
+    parse_xml,
     parse_yaml,
     stream_image,
     stream_pdf,
@@ -63,6 +64,8 @@ class ParserRegistry:
             "text/plain": "text",
             "text/markdown": "md",
             "text/html": "html",
+            "text/xml": "xml",
+            "application/xml": "xml",
             "text/csv": "csv",
             "text/tab-separated-values": "csv",
             "application/json": "json",
@@ -125,6 +128,7 @@ REGISTRY = ParserRegistry()
 REGISTRY.register("text", parse_txt, also=("txt",))
 REGISTRY.register("md", parse_md, also=("markdown",))
 REGISTRY.register("html", parse_html)
+REGISTRY.register("xml", parse_xml)
 REGISTRY.register("csv", parse_csv)
 REGISTRY.register("json", parse_json)
 REGISTRY.register("jsonl", parse_jsonl)
@@ -525,9 +529,9 @@ def _registered_streamer(parser: ParserFunc, key: str):
 
 def _parse_fallback(path: Path, key: str, error: Exception) -> List[Block]:
     warning = f"{key} parser failed ({type(error).__name__})"
-    if key in {"pdf", "image", "docx", "xlsx", "pptx"}:
-        # Binary bytes are not extracted text. Preserve an observable failure
-        # instead of manufacturing paragraphs from a damaged container.
+    if key in {"pdf", "image", "docx", "xlsx", "pptx", "xml"}:
+        # A plain-text retry would bypass XML limits or expose raw bytes
+        # from a failed container. Keep only the diagnostic.
         return [Block(type="other", source=str(path), confidence=0.0,
                       attrs={"parser_warning": warning})]
     return [clone_model(block, attrs={**block.attrs, "parser_warning": warning})

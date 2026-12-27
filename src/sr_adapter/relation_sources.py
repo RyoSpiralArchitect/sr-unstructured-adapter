@@ -57,6 +57,7 @@ _STRICT_NAMESPACES = {
 _MEDIA_TYPES = {
     ".md": "text/markdown",
     ".txt": "text/plain",
+    ".xml": "application/xml",
     ".csv": "text/csv",
     ".tsv": "text/tab-separated-values",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -726,7 +727,7 @@ def _read_pdf(data: bytes, units: _Units) -> None:
 
 
 def read_source(data: bytes, source_name: str, *, transcription: dict | None = None,
-                csv_encoding: str | None = None, csv_columns=None, _legacy_xlsx=False) -> dict:
+                csv_encoding: str | None = None, csv_columns=None, xml_selectors=None, _legacy_xlsx=False) -> dict:
     """Read supported source bytes, or raise ``ValueError`` without partial output.
 
     Images without a transcription return no units and ``needs_transcription=True``.
@@ -740,6 +741,8 @@ def read_source(data: bytes, source_name: str, *, transcription: dict | None = N
         raise ValueError("Source name must be a nonempty filename of at most 1024 characters")
     extension = PurePosixPath(source_name.replace("\\", "/")).suffix.lower()
     _check_csv_encoding(extension, csv_encoding)
+    if xml_selectors is not None and extension != ".xml":
+        raise ValueError("xml_selectors are only valid for XML sources")
     if csv_columns is not None and extension not in (".csv", ".tsv"):
         raise ValueError("csv_columns is only valid for CSV and TSV sources")
     if extension not in _MEDIA_TYPES:
@@ -756,6 +759,13 @@ def read_source(data: bytes, source_name: str, *, transcription: dict | None = N
         width = _read_csv(data, "," if extension == ".csv" else "\t", units, csv_encoding or "utf-8", csv_columns)
         if csv_columns is not None:
             selection = {"csv_columns": list(csv_columns), "source_column_count": width}
+    elif extension == ".xml":
+        from .xml_source import xml_fields
+        for value, locator in xml_fields(data, selectors=xml_selectors):
+            units.add(value, locator)
+        if xml_selectors is not None:
+            selection = {"xml_selectors": sorted(xml_selectors)}
+            units.warn("Selected XML scope only. Do not infer absent conditions from omitted nodes.")
     elif extension == ".xlsx":
         from .xlsx_source import read_xlsx
         read_xlsx(data, units, legacy=_legacy_xlsx)

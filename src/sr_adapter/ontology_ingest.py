@@ -149,7 +149,7 @@ def ontology_ingestion_status(database, run_id):
 
 
 def _source_dataset(data, source_name, root, *, visual_response=None, model=None, csv_encoding=None, csv_columns=None,
-                    _legacy_xlsx=False):
+                    xml_selectors=None, _legacy_xlsx=False):
     """Source text parsing is local; no invented preliminary relation assertions."""
     if visual_response is None:
         vocabulary = NarrativeOntology.model_validate({"namespace": "urn:sr:source-reader:", "classes": {"Source": "Source"},
@@ -159,7 +159,7 @@ def _source_dataset(data, source_name, root, *, visual_response=None, model=None
             "content": [{"type": "output_text", "text": '{"assertions":[]}'}]}]}
         manifest, files = render_narrative(data=data, source_name=source_name, ontology=vocabulary,
             model="local-source-reader", response=empty, csv_encoding=csv_encoding, csv_columns=csv_columns,
-            _legacy_xlsx=_legacy_xlsx)
+            xml_selectors=xml_selectors, _legacy_xlsx=_legacy_xlsx)
         save_narrative(root / "source", manifest, files)
         profile = "narrative"
     else:
@@ -179,7 +179,8 @@ def _source_bundle(data, source_name, root, **options):
     return _source_dataset(data, source_name, root, **options)[1]
 
 
-def _request_key(source_name, source_hash, provider, model, first_request, plan, *, proposal_version=None, csv_encoding=None, csv_columns=None):
+def _request_key(source_name, source_hash, provider, model, first_request, plan, *, proposal_version=None,
+                 csv_encoding=None, csv_columns=None, xml_selectors=None):
     # Input identity remains independent of local vocabulary compilation. Every
     # previously accepted strict proposal already satisfied registry uniqueness.
     # Omitting the version retains the historical v3 native/v4 OCR identity.
@@ -196,6 +197,8 @@ def _request_key(source_name, source_hash, provider, model, first_request, plan,
             fields["csv_encoding"] = csv_encoding
         if csv_columns is not None:
             fields["csv_columns"] = list(csv_columns)
+        if xml_selectors is not None:
+            fields["xml_selectors"] = sorted(xml_selectors)
         if version != STRUCTURAL_VERSION:
             fields.update(proposal_version=version, proposal_instructions=proposal_instructions(version),
                           proposal_schema=proposal_schema(version=version))
@@ -296,7 +299,7 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
                            expected_snapshot=None, execute=False, api_key=None, complete=None,
                            adapter_id=None, transport=None, ocr=None, ocr_engine="auto",
                            ocr_languages=None, ocr_dpi=144, pages=None, ocr_reader=None,
-                           proposal_version=UNIVERSAL_VERSION, csv_encoding=None, csv_columns=None):
+                           proposal_version=UNIVERSAL_VERSION, csv_encoding=None, csv_columns=None, xml_selectors=None):
     """Parse, propose and import from a raw file; ``complete`` can wrap a local model.
 
     The injected callable receives one Responses-shaped request and returns one
@@ -337,6 +340,8 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
         raise ValueError("csv_encoding cannot be used with OCR")
     if ocr is not None and csv_columns is not None:
         raise ValueError("csv_columns cannot be used with OCR")
+    if xml_selectors is not None and (source.suffix.lower() != ".xml" or ocr is not None):
+        raise ValueError("xml_selectors require an XML file without OCR")
     plan = None
     if ocr is not None:
         from .ocr_readers import local_reader
@@ -345,14 +350,15 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
         plan = plan_ocr(data, source.name, mode=ocr, dpi=ocr_dpi, pages=pages,
                         reader_signature=getattr(ocr_reader, "signature", None))
     template = None if plan is not None else csv_template(data, source.name, csv_encoding=csv_encoding, csv_columns=csv_columns)
-    reading = (read_source(data, source.name, csv_encoding=csv_encoding, csv_columns=csv_columns)
+    text_options = dict(csv_encoding=csv_encoding, csv_columns=csv_columns, xml_selectors=xml_selectors)
+    reading = (read_source(data, source.name, **text_options)
                if plan is None and template is None else None)
     visual = reading is not None and reading["needs_transcription"]
     with TemporaryDirectory(prefix="sr-ontology-") as scratch, closing(_IngestionLedger(database)) as ledger:
         root = Path(scratch)
         inputs = request = None
         if reading is not None:
-            inputs = None if visual else _source_bundle(data, source.name, root, csv_encoding=csv_encoding, csv_columns=csv_columns)
+            inputs = None if visual else _source_bundle(data, source.name, root, **text_options)
             request = (visual_request(data, source.name, model, "inventory", version=INVENTORY_VERSION) if visual
                        else proposal_request(inputs, model=model, version=proposal_version))
         key_input = request
@@ -360,7 +366,7 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
             config = ProposalConfig(version=proposal_version, model=model, max_output_tokens=24000)
             key_input = {"csv_template": 1, "config": config.model_dump()}
         fingerprint = _request_key(source.name, sha256(data), provider, model, key_input, plan,
-                                   proposal_version=proposal_version, csv_encoding=csv_encoding, csv_columns=csv_columns)
+                                   proposal_version=proposal_version, **text_options)
         receipt = {"version": 1, "run_id": uuid4().hex, "status": "prepared", "stage": "prepared",
             "collection": collection, "name": name, "source_name": source.name, "source_sha256": sha256(data),
             "model": model, "provider": "host_callable" if complete is not None else "openai",
@@ -371,6 +377,8 @@ def ingest_ontology_source(source, database, *, model="gpt-6-luna", collection="
             "semantic_validation": "not_performed", "warnings": (
                 ["Image readings and regions are unverified model candidates."] if visual
                 else (template or reading or {}).get("warnings", [])), "stages": []}
+        if xml_selectors is not None:
+            receipt["xml_selectors"] = reading["xml_selectors"]
         if csv_columns is not None:
             scope = template if template is not None else reading
             receipt.update(csv_columns=scope["csv_columns"], source_column_count=scope["source_column_count"])

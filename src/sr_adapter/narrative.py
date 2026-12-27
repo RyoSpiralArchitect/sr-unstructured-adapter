@@ -180,11 +180,11 @@ def render_narrative(*, data: bytes, source_name: str, ontology: NarrativeOntolo
                      response: dict, transcription_response: dict | None = None,
                      instructions_version: int = EXTRACTION_INSTRUCTIONS_VERSION,
                      label_policy: str = "literal", csv_encoding: str | None = None, csv_columns=None,
-                     _legacy_xlsx=False) -> tuple[dict, dict[str, bytes]]:
+                     xml_selectors=None, _legacy_xlsx=False) -> tuple[dict, dict[str, bytes]]:
     validate_label_policy(label_policy)
     transcription = _json_response(transcription_response) if transcription_response is not None else None
     source = read_source(data, source_name, transcription=transcription, csv_encoding=csv_encoding, csv_columns=csv_columns,
-                         _legacy_xlsx=_legacy_xlsx)
+                         xml_selectors=xml_selectors, _legacy_xlsx=_legacy_xlsx)
     if source["needs_transcription"]:
         raise ValueError("Image requires a saved transcription response")
     if not source["media_type"].startswith("image/") and transcription is not None:
@@ -262,6 +262,7 @@ def render_narrative(*, data: bytes, source_name: str, ontology: NarrativeOntolo
             **({"instructions_version": instructions_version} if instructions_version != 1 else {}),
             **({k: source[k] for k in ("csv_columns", "source_column_count")} if csv_columns is not None else {}),
             **({"csv_encoding": csv_encoding} if csv_encoding == "cp932" else {}),
+            **({"xml_selectors": source["xml_selectors"]} if xml_selectors is not None else {}),
             **({"label_policy": label_policy} if label_policy != "literal" else {})})}
     if transcription_response is not None:
         original = read_source(data, source_name)
@@ -295,7 +296,8 @@ def verify_narrative_payloads(files: dict[str, bytes]) -> dict:
         response=json.loads(files["response.json"]),
         transcription_response=json.loads(files["transcription-response.json"]) if "transcription-response.json" in files else None,
         instructions_version=config.get("instructions_version", 1), label_policy=config.get("label_policy", "literal"),
-        csv_encoding=config.get("csv_encoding"), csv_columns=config.get("csv_columns"))
+        csv_encoding=config.get("csv_encoding"), csv_columns=config.get("csv_columns"),
+        xml_selectors=config.get("xml_selectors"))
     legacy_modes = (False, True) if config["source_name"].lower().endswith(".xlsx") else (False,)
     for legacy in legacy_modes:
         try:

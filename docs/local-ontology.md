@@ -1739,3 +1739,34 @@ Semantic profiles `relation_semantics/1` through `/5` are supported. Handwritten
 model proposals preserve their own provenance. This layer generalizes local
 storage and reuse; it does not certify extraction accuracy or collapse a tentative
 reading into an operational fact.
+
+## XML sources
+
+```sh
+sr-adapt knowledge ontology ingest jobs.xml --database jobs.sqlite --xml-select '/jobs[1]/job[2]'
+sr-adapt knowledge ontology ingest act.xml --database law.sqlite --xml-select section-51-1-b
+sr-adapt knowledge ontology ingest law.xml --database law.sqlite --xml-select article-102_4-1-7
+```
+
+Use a whole small XML document or repeat `--xml-select` up to 128 times.
+Generic paths use expanded element names (e.g. `/root[1]/{urn:work}step[2]`)
+and one-based same-name sibling indices. These are exact identifiers.
+A selected subtree includes attributes and mixed content. Text following
+its end tag belongs to the parent. Empty leaves remain locatable. Comments,
+processing instructions and markup boundaries inside text are omitted.
+The normalized text is XML-decoded, with source bytes retained in SQLite.
+For e-Gov v2 and UK legislation use provision IDs, including a parent's lead
+when selecting an item. Avoid conclusions about unselected sections.
+Reading a subset limits text in the prompt. **The database stores the entire
+input file**, even for a single selected field.
+
+The reader rejects DTDs, external entities, malformed XML, missing selectors,
+documents over 8 MiB, depth over 128 and more than 100,000 elements.
+The extracted field and locator budget is 16 MiB, including every copy
+of a repeated provision lead-in. Failed conversions retain only a parser
+warning. XML paths and attribute names keep their exact Unicode spelling
+even when block text is normalized.
+The local ontology reader also caps the selected projection at 500 units
+and 64 KiB of UTF-8 text. In Python, pass `xml_selectors=[...]` to
+`read_source` or `ingest_ontology_source`. Standard file conversion uses
+the same field reader and records each locator in the block attributes.

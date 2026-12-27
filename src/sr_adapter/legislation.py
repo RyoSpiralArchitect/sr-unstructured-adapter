@@ -4,14 +4,13 @@ These are explicit locators, not a translation or a legal interpretation.
 Text runs retain their document order, including provisos and list lead-ins.
 """
 import re
-from xml.etree import ElementTree
 
 from .knowledge import sha256
 from .tables import canonical_json
+from .xml_source import MAX_BYTES, ProjectionBudget, xml_root
 
 _UK = "{http://www.legislation.gov.uk/namespaces/legislation}"
 _DC = "{http://purl.org/dc/elements/1.1/}"
-_MAX_BYTES = 8 * 1024 * 1024
 
 
 def _one(elements, description):
@@ -57,7 +56,7 @@ def _jp(root, selectors):
     title = _text(_one(root.findall("revision_info/law_title"), "law title"))
     revision = _text(_one(root.findall("revision_info/law_revision_id"), "revision"))
     parents = {child: node for node in root.iter() for child in node}
-    passages = {}
+    passages, budget = {}, ProjectionBudget()
     for locator in selectors:
         match = re.fullmatch(r"article-(\d+(?:_\d+)*)-(\d+)(?:-(\d+(?:_\d+)*))?", locator)
         if not match:
@@ -83,6 +82,10 @@ def _jp(root, selectors):
         _require_visible(selected, parents)
         if not lines or (item and not context):
             raise ValueError("Unavailable legislation passage")
+        # Lead-ins may be repeated for every selected child. Charge each
+        # copy here, before constructing the archive or its canonical JSON.
+        budget.add((locator, label, revision, "xml_provision", "egov-v2", *context, *lines),
+                   separators=len(context) + len(lines) - 1)
         passages[locator] = {"label": label, "context": context, "lines": lines,
                              "has_children": any(c.tag == "Item" or c.tag.startswith("Subitem") for c in parts)}
     return {"format": "egov-v2", "language": "ja", "title": title, "revision": revision, "passages": passages}
@@ -107,7 +110,7 @@ def _uk(root, selectors):
     if not revision:
         raise ValueError("Missing UK revision start")
     parents = {child: node for node in body.iter() for child in node}
-    passages = {}
+    passages, budget = {}, ProjectionBudget()
     for locator in selectors:
         if not re.fullmatch(r"(?:section|term)-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", locator):
             raise ValueError("Use an exact numbered UK provision or defined term ID")
@@ -138,6 +141,10 @@ def _uk(root, selectors):
             raise ValueError("Only numbered P2/P3 provisions and defined terms are supported")
         if not lines:
             raise ValueError("Empty UK provision")
+        # Lead-ins may be repeated for every selected child. Charge each
+        # copy here, before constructing the archive or its canonical JSON.
+        budget.add((locator, label, revision, "xml_provision", "uk-clml", *context, *lines),
+                   separators=len(context) + len(lines) - 1)
         passages[locator] = {"label": label, "context": context, "lines": lines, "has_children": nested}
     return {"format": "uk-clml", "language": _text(_one(root.findall(".//"+_DC+"language"), "language")),
             "title": title, "revision": revision, "passages": passages}
@@ -150,19 +157,18 @@ def extract_legislation(data, *, selectors):
     parent's lead-in as its list. Ordered lists inside a UK defined term
     are returned as successive text lines. Read the source for other markup.
     """
-    if type(data) is not bytes or not 0 < len(data) <= _MAX_BYTES:
+    if type(data) is not bytes or not 0 < len(data) <= MAX_BYTES:
         raise ValueError("Supply up to 8 MiB of UTF-8 legislation XML")
     if (type(selectors) is not list or not 1 <= len(selectors) <= 128 or
             any(type(k) is not str or not 1 <= len(k) <= 120 for k in selectors)
             or len(set(selectors)) != len(selectors)):
         raise ValueError("Use 1..128 unique passage locators")
     text = data.decode("utf-8-sig")
-    if "\0" in text or re.search(r"<!\s*(?:DOCTYPE|ENTITY)", text, re.I):
+    encoding = re.match(r"""<\?xml\s+[^?]*?encoding\s*=\s*['"]([^'"]+)""", text, re.I)
+    if (encoding and encoding[1].lower() not in {"utf-8", "utf8"}) or "\0" in text or re.search(
+            r"<!\s*(?:DOCTYPE|ENTITY)", text, re.I):
         raise ValueError("Only plain legislation XML without DTDs is supported")
-    try:
-        root = ElementTree.fromstring(text)
-    except ElementTree.ParseError as exc:
-        raise ValueError("Invalid legislation XML") from exc
+    root = xml_root(data)
     if root.tag == "law_data_response":
         result = _jp(root, sorted(selectors))
     elif root.tag == _UK+"Legislation":

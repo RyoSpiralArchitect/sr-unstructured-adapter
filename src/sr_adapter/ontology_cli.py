@@ -94,6 +94,8 @@ def add_parser(commands):
             command.add_argument("--collection", default="default")
         if name == "ingest":
             command.add_argument("--model", default="gpt-6-luna")
+            command.add_argument("--xml-select", dest="xml_selectors", action="append", metavar="ID",
+                                 help="Repeat an exact indexed XML path or e-Gov / UK legislative locator")
             command.add_argument("--csv-encoding", choices=("utf-8", "cp932"),
                                  help="Character encoding of a CSV or TSV source (default utf-8)")
             command.add_argument("--csv-columns", type=int, nargs="+", metavar="COLUMN",
@@ -311,7 +313,8 @@ def handle(args):
         return ingest_ontology_source(args.source, args.database, model=args.model, collection=args.collection,
             name=args.name, expected_snapshot=args.expected_snapshot, execute=args.execute,
             ocr=args.ocr, ocr_engine=args.ocr_engine, ocr_languages=args.ocr_languages, ocr_dpi=args.ocr_dpi, pages=args.pages,
-            proposal_version=args.proposal_version, csv_encoding=args.csv_encoding, csv_columns=args.csv_columns)
+            proposal_version=args.proposal_version, csv_encoding=args.csv_encoding, csv_columns=args.csv_columns,
+            xml_selectors=args.xml_selectors)
     if command == "import":
         return import_ontology(args.source, args.database, collection=args.collection,
             name=args.name, expected_snapshot=args.expected_snapshot)
