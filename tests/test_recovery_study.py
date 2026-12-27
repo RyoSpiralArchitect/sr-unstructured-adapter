@@ -44,7 +44,10 @@ def study(tmp_path):
                 expectations={k: rubric(runs["policy"]) for k in ("policy", "work", "repeat")})
 
 
-def test_trace_reproduces_current_choices_and_source_links(tmp_path, study, capsys):
+@pytest.mark.parametrize("check_connected", [False, True])
+def test_trace_reproduces_current_choices_and_source_links(tmp_path, study, capsys, check_connected):
+    if check_connected:
+        study["cases"]["example"]["inputs"]["binding"]["require_connected"] = True
     path = tmp_path/"study"
     pin = write_recovery_study(path, **study)
     assert write_recovery_study(tmp_path/"again", **study) == pin

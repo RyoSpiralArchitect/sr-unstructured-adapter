@@ -90,6 +90,56 @@ WHERE c.predicate IN ('requires','option','affects','propagates','protects')
 ORDER BY c.run_id, c.claim_no;
 ```
 
+## Disambiguate a reported event
+
+An award row can mention both the procedure used and the event that
+triggered it. Looking up every object of `row6 reports ?` gives two IDs.
+In the example, the legislation supplies a second relation,
+`procedure trigger event`. Ask for its object to recover the event
+or its subject to recover the procedure. The query does not use the
+scoring rubric. Use the requirement archive ID, including when reading
+the requirement tables inside a combined study.
+
+```sh
+sr-adapt knowledge ontology lookup-role --database study.sqlite --archive-id "$REQUIREMENT_ID" \
+  --run-id passage.ja-source --document jp-award.xlsx --subject row6 --predicate reports \
+  --via-document jp-rules.xml --via-predicate trigger --role object
+```
+
+`lookup_requirement_role` in `sr_adapter.requirement_roles` requires named
+documents from the same run and layer. Use it when the second predicate
+has disjoint endpoint roles for the concepts under study. Matching uses
+exact IDs. Every candidate needs positive evidence for its role, including
+a candidate rejected for occupying the other endpoint. Both endpoints,
+no role evidence or any rejected proposal in the run prevent selection.
+Only `role_status=unique` returns a value. Review all candidates, links,
+gaps and units. For a claim, `units[row["unit"]]["text"][row["start"]:row["end"]]`
+recovers the quoted passage. A unique value is still unreviewed.
+
+## Check a work instruction
+
+```sh
+sr-adapt knowledge ontology audit-work --database study.sqlite --archive-id "$REQUIREMENT_ID" \
+  --run-id passage.ja-work
+```
+
+The optional check is intended for a self-contained operations document.
+Name it with `--document` if there are several. The result reports the
+claims behind missing needs, alternatives, direct impacts, actions with
+no option and propagation starting outside the reachable impact graph.
+Cycles cannot establish their own starting point. Rejected proposals
+in this run also give `coverage=needs_review`. Both read commands support
+`--replica-id`. Check the result fields after a successful CLI read.
+
+In `sr_adapter.requirement_binding`, `audit_requirement_work` checks all
+work predicates in one document. `bind_requirement_work` accepts
+`require_connected=True` to run the same check on the selected claims.
+The binding records this option for study replay. A connected graph can
+still omit an alternative, a guard, a protected target or an entire
+branch. Reconcile it with the original instruction. Where another
+extraction exists, `compare-requirements` can expose disagreements.
+See the [omission controls](../examples/public-recovery/requirements/README.md#removing-one-citation).
+
 ## Reviewed planning
 
 `bind_requirement_work` accepts only explicitly reviewed operations.

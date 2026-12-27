@@ -51,7 +51,8 @@ replica of an ontology supports `list`, `search`, `inspect`, `evaluate`,
 `inspect-path`, `inspect-batch`, `graphs`, route and history reads, `ask`
 in copy mode and provider-neutral tool calls. A delivered card and graph
 pair supports `knowledge dataset-query` and `knowledge dataset-trace` with
-the same flag. For studies use `trace-recovery` or `review-requirements`.
+the same flag. For studies use `trace-recovery`, `lookup-role`,
+`audit-work` or `review-requirements`.
 The source must contain the corresponding table family. Model calls still
 require their original explicit execution step.
 

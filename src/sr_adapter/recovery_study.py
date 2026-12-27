@@ -73,7 +73,8 @@ def _case_links(cases, checked, primary, input_id, rows):
         if any(search["planning"].get(k) != v for k, v in gates.items()):
             raise ValueError("Recorded gates differ from the reviewed search")
         work = binding["run_id"]
-        verified = _bind(checked, input_id, work, binding.get("accepted"), inputs["guards"], list(search["schedule"]))
+        verified = _bind(checked, input_id, work, binding.get("accepted"), inputs["guards"], list(search["schedule"]),
+                         require_connected=binding.get("require_connected") is True)
         if (canonical_json(verified) != canonical_json(binding) or
                 {a: t["affects"] for a, t in search["schedule"].items()} != verified["affects"] or
                 search["planning"].get("impact_edges", []) != verified["planning"]["impact_edges"] or

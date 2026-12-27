@@ -44,7 +44,15 @@ def add_parser(commands):
     review.add_argument("--run-id", default="extraction")
     review.add_argument("--offset", type=int, default=0)
     review.add_argument("--limit", type=int, default=20)
-    for command in (saved, trace, review):
+    lookup = sub.add_parser("lookup-role", help="Disambiguate a value by a second directed relationship")
+    lookup.add_argument("--run-id", default="extraction")
+    for field in ("document", "subject", "predicate", "via-document", "via-predicate"):
+        lookup.add_argument("--" + field, required=True)
+    lookup.add_argument("--role", choices=("subject", "object"), required=True)
+    audit = sub.add_parser("audit-work", help="Find disconnected requirements, alternatives and impacts")
+    audit.add_argument("--run-id", default="extraction")
+    audit.add_argument("--document", help="Required when the run contains several work documents")
+    for command in (saved, trace, review, lookup, audit):
         command.add_argument("--database", required=True, type=Path)
         command.add_argument("--archive-id", required=True)
     extraction = sub.add_parser("requirements", help="Prepare a scoped recovery extraction or archive an answer")
@@ -216,7 +224,7 @@ def add_parser(commands):
     for name in ("list", "search", "inspect", "inspect-path", "evaluate", "inspect-batch", "graphs",
                  "inspect-graph", "neighbors", "route", "inspect-policy", "inspect-history", "guarded-route",
                  "ask", "show-answer", "tools", "call", "status", "inspect-requirements",
-                 "inspect-schedule", "trace-recovery", "review-requirements"):
+                 "inspect-schedule", "trace-recovery", "review-requirements", "lookup-role", "audit-work"):
         sub.choices[name].add_argument("--replica-id", help="Read --database as a pinned Parquet/Delta folder or DuckDB replica")
 
 
@@ -265,6 +273,17 @@ def handle(args):
     )
     from .ontology_tools import OntologyTools
     command = args.ontology_command
+    if command == "audit-work":
+        from .requirement_binding import audit_requirement_work
+
+        return audit_requirement_work(args.database, expected_id=args.archive_id, run_id=args.run_id,
+                                      document=args.document)
+    if command == "lookup-role":
+        from .requirement_roles import lookup_requirement_role
+
+        return lookup_requirement_role(args.database, expected_id=args.archive_id, run_id=args.run_id,
+                                       document=args.document, subject=args.subject, predicate=args.predicate,
+                                       via_document=args.via_document, via_predicate=args.via_predicate, role=args.role)
     if command == "trace-recovery":
         from .recovery_study import trace_recovery
 

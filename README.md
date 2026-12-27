@@ -50,6 +50,8 @@ and the `ocr` extra for PDF rendering. A local OCR engine is also required.
 reviewed alternatives and directed impacts. Prepare a request locally with
 `sr-adapt knowledge ontology requirements spec.json --out prepared`.
 Use `inspect-requirements` to reopen a claim in its original scope.
+Use `lookup-role` to distinguish an event from a procedure in the same
+record and `audit-work` to flag disconnected work and impact statements.
 Use `review-requirements` to compare against an independent reference,
 `compare-requirements` to measure repeated extractions and `trace-recovery`
 to follow a scheduled action back to the cited work and source claims.
