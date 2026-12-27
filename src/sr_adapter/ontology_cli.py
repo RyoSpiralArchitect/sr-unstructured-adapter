@@ -31,6 +31,9 @@ def add_parser(commands):
 
     parser = commands.add_parser("ontology", help="Ingest raw sources into one reusable local SQLite ontology")
     sub = parser.add_subparsers(dest="ontology_command", required=True)
+    scheduler = sub.add_parser("schedule-recovery", help="Compare feasible timings of reviewed actions locally")
+    scheduler.add_argument("request", type=Path, help="Scheduling JSON with explicit eligibility, offices and needs")
+    scheduler.add_argument("--database", type=Path, help="Write a new verified SQLite schedule archive")
     extraction = sub.add_parser("requirements", help="Prepare a scoped recovery extraction or archive an answer")
     extraction.add_argument("spec", type=Path, help="Selected passages, terms and relations as JSON")
     extraction.add_argument("--out", required=True, type=Path, help="New local directory")
@@ -235,6 +238,18 @@ def handle(args):
     )
     from .ontology_tools import OntologyTools
     command = args.ontology_command
+    if command == "schedule-recovery":
+        from .recovery_schedule import schedule_recovery
+        from .schedule_archive import write_schedule_archive
+
+        try:
+            simulation = schedule_recovery(**_read_json(args.request, dict, limit=2 * 1024 * 1024))
+        except TypeError as exc:
+            raise ValueError("Invalid schedule request fields") from exc
+        result = {"simulation": simulation}
+        if args.database:
+            result["archive_id"] = write_schedule_archive(args.database, {"recovery": simulation})
+        return result
     if command == "inspect-requirements":
         from .requirement_archive import inspect_requirement_archive
 
