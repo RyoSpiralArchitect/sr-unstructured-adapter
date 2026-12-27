@@ -47,13 +47,16 @@ def test_missing_or_ambiguous(selector):
         read_source(b"<x/>", "x.txt", xml_selectors=selector)
 
 
+# pytest puts the node ID in PYTEST_CURRENT_TEST. Keep the large XML
+# payloads out of it so Windows can set the variable for every stage.
 @pytest.mark.parametrize("data", [
     b'<!DOCTYPE r [<!ENTITY a "some">]><r>&a;</r>',
     '<!DOCTYPE r SYSTEM "file:///unknown"><r/>'.encode("utf-16"),
     b"<r/>junk", b'<x xmlns="urn:t">', b"<x>"*129 + b"</x>"*129,
     b"<r>" + b"<x/>"*100_000 + b"</r>", b"<r>" + b"x"*(8*1024**2) + b"</r>",
     b'<?xml version="1.0" encoding="unsupported"?><r/>',
-])
+], ids=["entity", "external-utf16", "trailing-data", "unclosed", "depth-limit",
+        "element-limit", "byte-limit", "unknown-encoding"])
 def test_invalid_documents(data, tmp_path):
     path = tmp_path / "bad.xml"
     path.write_bytes(data)
