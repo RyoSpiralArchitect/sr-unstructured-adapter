@@ -384,7 +384,8 @@ def build_route_proof(connection, result, inputs, signer, control, impact, *, po
         actor = proof.events[body["impact"]["revocation"]]["signer"]
         focus["grant:" + actor["grant_id"]] = None
     if forward:
-        for plan in forward["plans"]:
+        preferred = [row["changes"] for row in forward.get("frontier", ())]
+        for plan in preferred + forward["plans"]:
             for code in plan:
                 action = forward["candidates"][code]
                 focus["grant:" + action["signer"]["grant_id"]] = None
