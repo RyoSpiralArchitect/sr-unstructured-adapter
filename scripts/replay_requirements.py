@@ -204,14 +204,14 @@ def _rebuild(name, context, resources, archive, db, calendar, stage, *, include_
     return {**trace, "binding": binding, "search": rebuilt, "accelerated": fast}
 
 
-def replay(database, pin, snapshot, *, baseline=None):
+def replay(database, pin, snapshot, *, baseline=None, stages_to_check=("quote", "passage", "combined")):
     archive = read_requirement_archive(database, expected_id=pin)
     inputs, evidence = load_snapshot(snapshot)
     cases = build_cases(inputs, evidence)
     if baseline is not None and any(c["search"] != baseline[k]["search"] for k, c in cases.items()):
         raise ValueError("The frozen parent searches differ from the controls")
     stages, plans = {}, {}
-    for stage in ("quote", "passage", "combined"):
+    for stage in stages_to_check:
         rows, counts = {}, Counter()
         for name, case in cases.items():
             context = case["inputs"]["context"]

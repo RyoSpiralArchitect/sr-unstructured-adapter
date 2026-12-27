@@ -13,7 +13,7 @@ from sr_adapter.recovery_requirements import (
 )
 from sr_adapter.relation_sources import read_source
 from sr_adapter.requirement_archive import (
-    inspect_requirement_archive, read_requirement_archive, write_requirement_archive,
+    compare_requirement_runs, inspect_requirement_archive, read_requirement_archive, write_requirement_archive,
 )
 from sr_adapter.requirement_binding import bind_requirement_work
 from sr_adapter.requirement_runtime import propose_requirements
@@ -80,6 +80,13 @@ def test_same_value_disjoint_roles_and_no_scope_fallback():
     output = check_requirements(spec, answer, request_id=wire["request_id"])
     assert len(output["claims"]) == 1
     assert [r["error"] for r in output["issues"]] == ["wrong_locator_role"] * 4
+    from sr_adapter.requirement_review import checked_rubric
+
+    valid = dict(s="a-1", p="affects", o="r-1", units=["U001"], cues=["same"])
+    assert checked_rubric({"spec": spec}, output, [valid]) == [valid]
+    for mismatch in (dict(s="a-2"), dict(o="a-1"), dict(units=["U001", "U002"]), dict(units=["U003"])):
+        with pytest.raises(ValueError, match="role"):
+            checked_rubric({"spec": spec}, output, [{**valid, **mismatch}])
     altered = deepcopy(spec)
     altered["documents"][0]["sha256"] = "1"*64
     changed = requirement_request(altered)
@@ -158,3 +165,55 @@ def test_provider_one_attempt_model_pin_and_rejections(tmp_path, mode):
         assert report["status"] == ("needs_review" if mode == "partial" else "complete")
     assert calls == [1]
     assert all(b"SECRET_EXAMPLE" not in p.read_bytes() for p in root.iterdir())
+
+
+
+def test_differences_preserve_edge_direction_quote_scope_and_request_pin(tmp_path, capsys):
+    original, new = tmp_path / "first", tmp_path / "second"
+    run = fixture()
+    run["spec"]["mode"] = "quote"
+    run["request_id"] = requirement_request(run["spec"])["request_id"]
+    first, second, third = run["answer"]["claims"][:3]
+    run["answer"]["claims"] = [dict(first, quote="補正時は確認が必要。"), dict(second, quote="甲と乙が代替可能。")]
+    left = write_requirement_archive(original, {"a": run})
+    next_run = deepcopy(run)
+    next_run["answer"]["claims"] = [dict(third, quote="甲と乙が代替可能。"), dict(first, quote="補正時は確認")]
+    changed = deepcopy(next_run)
+    changed["spec"]["documents"][0]["sha256"] = "c" * 64
+    changed["request_id"] = requirement_request(changed["spec"])["request_id"]
+    run["answer"]["claims"].reverse()
+    right = write_requirement_archive(new, {"a": next_run, "same": run, "changed": changed})
+    kwargs = dict(left_id=left, right_id=right, run_id="a")
+    delta = compare_requirement_runs(original, new, **kwargs)
+    assert (delta["left_edges"], delta["right_edges"], delta["common_edges"]) == (2, 2, 1)
+    assert [(c["o"], c["change"]) for c in delta["changes"]] == [
+        ("need", "evidence_changed"), ("a", "missing"), ("b", "added")]
+    assert compare_requirement_runs(original, new, **kwargs, right_run_id="same")["changes"] == []
+    with pytest.raises(ValueError, match="identical"):
+        compare_requirement_runs(original, new, **kwargs, right_run_id="changed")
+    assert main(["knowledge", "ontology", "compare-requirements", str(original), str(new),
+                 "--left-id", left, "--right-id", right, "--run-id", "a"]) == 0
+    assert json.loads(capsys.readouterr().out) == delta
+
+
+def test_only_quarantine_colliding_unconditional_choices_in_the_same_unit(tmp_path):
+    run = fixture()
+    spec = run["spec"]
+    spec["scope"] = {"conditional": ["permits"], "unconditional": ["option"]}
+    spec["relations"] = {**spec["relations"], "permits": "A conditional permission."}
+    spec["documents"][0]["units"].append({"locator": {"different": True}, "text": "No fallback needed."})
+    rows = run["answer"]["claims"]
+    rows += [dict(rows[1], p="permits", s="fix"), dict(rows[1], unit="U002")]
+    run["request_id"] = requirement_request(spec)["request_id"]
+    db = tmp_path / "ledger"
+    pin = write_requirement_archive(db, {"work": run})
+    checked = read_requirement_archive(db, expected_id=pin)["checked"]["work"]
+    assert checked["issues"] == [{"claim": 2, "error": "possible_scope_loss", "conditional_claims": [7]}]
+    assert {c["claim"] for c in checked["claims"]} == {1, 3, 4, 5, 6, 7, 8}
+    with pytest.raises(ValueError, match="distinct"):
+        bind_requirement_work(db, expected_id=pin, run_id="work", accepted=[1, 2, 3, 4, 5, 6],
+                              active_guards=["fix"], offered=["a", "b"], complete=True)
+    for bad in ([], ["typo"], ["option"], ["permits", "permits"]):
+        spec["scope"]["conditional"] = bad
+        with pytest.raises(ValueError):
+            requirement_request(spec)

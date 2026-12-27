@@ -3,11 +3,12 @@ import argparse
 import json
 from pathlib import Path
 
-from requirement_rubric import identity_reference, key, reference
+from requirement_rubric import identity_reference, reference
 from requirement_sources import experiments, identity_experiments, minimize, src
 from sr_adapter.knowledge import sha256
 from sr_adapter.ontology_json import loads
 from sr_adapter.recovery_requirements import MODEL, requirement_request
+from sr_adapter.requirement_review import checked_rubric
 from sr_adapter.tables import canonical_json
 
 
@@ -19,13 +20,7 @@ def prepare(snapshot, fields, *, mode="quote"):
     for tag, spec in specs.items():
         request = requirement_request(spec)
         units = json.loads(request["wire"]["input"][1]["content"])["units"]
-        rubric = refs[tag]
-        if len({key(r) for r in rubric}) != len(rubric):
-            raise ValueError("Duplicate reference triple")
-        for row in rubric:
-            if ({row["s"], row["o"]} - spec["terms"].keys() or row["p"] not in spec["relations"]
-                    or any(c not in units[u]["text"] for u in row["units"] for c in row["cues"])):
-                raise ValueError(f"Check reference in {tag} {row}")
+        checked_rubric({"spec": spec}, {"units": units}, refs[tag])
         order.append(tag)
         files[tag + ".spec.json"] = canonical_json(spec)
         files[tag + ".request.json"] = canonical_json(request["wire"])

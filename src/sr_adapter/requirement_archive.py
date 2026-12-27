@@ -151,3 +151,45 @@ def inspect_requirement_archive(path, *, expected_id, run_id, term=None, predica
     return {"archive_id": expected_id, "run_id": run_id, "request_id": checked["request_id"],
             "semantic_review": checked["semantic_review"], "total": len(claims), "rows": rows,
             "gaps": checked["gaps"], "issues": checked["issues"]}
+
+
+def compare_requirement_runs(left, right, *, left_id, right_id, run_id, right_run_id=None):
+    """Compare independently recorded proposals for the same pinned source selection.
+
+    Returns both semantic-edge and evidence changes. Never import an absent
+    edge from another version, run, document or provider response.
+    """
+    if not left_id or not right_id:
+        raise ValueError("Supply both archive identities")
+    sides = []
+    for db, pin, name in ((left, left_id, run_id), (right, right_id, right_run_id if right_run_id is not None else run_id)):
+        runs = read_requirement_archive(db, expected_id=pin)["checked"]
+        if _id(name) not in runs:
+            raise ValueError("Unknown requirement run")
+        sides.append(runs[name])
+    if sides[0]["request_id"] != sides[1]["request_id"]:
+        raise ValueError("Compare identical requests and source identities only")
+    grouped = []
+    for result in sides:
+        claims = {}
+        for row in result["claims"]:
+            key = row["s"], row["p"], row["o"]
+            claims.setdefault(key, {})[(row["unit"], row["start"], row["end"])] = row["claim"]
+        grouped.append(claims)
+    before, after = grouped
+    changed = []
+    for key in sorted(before.keys() | after.keys()):
+        old, new = before.get(key, {}), after.get(key, {})
+        if old.keys() != new.keys():
+            changed.append({
+                "s": key[0], "p": key[1], "o": key[2],
+                "change": "added" if not old else "missing" if not new else "evidence_changed",
+                "left_claims": sorted(old.values()), "right_claims": sorted(new.values()),
+            })
+    return {
+        "left_id": left_id, "right_id": right_id, "run_id": run_id,
+        "right_run_id": run_id if right_run_id is None else right_run_id,
+        "request_id": sides[0]["request_id"], "left_edges": len(before), "right_edges": len(after),
+        "common_edges": len(before.keys() & after.keys()), "changes": changed,
+        "issues": [r["issues"] for r in sides], "gaps": [r["gaps"] for r in sides],
+    }

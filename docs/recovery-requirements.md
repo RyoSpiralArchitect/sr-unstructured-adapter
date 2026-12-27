@@ -40,7 +40,15 @@ text, the vocabulary, the answer, and the provider envelope on a live call.
 ```sh
 sr-adapt knowledge ontology inspect-requirements --database result/requirements.sqlite \
   --archive-id ARCHIVE_ID --term desk
+sr-adapt knowledge ontology compare-requirements result/requirements.sqlite repeat/requirements.sqlite \
+  --left-id ARCHIVE_ID --right-id REPEAT_ARCHIVE_ID
 ```
+
+Comparison checks that the complete input, including source identity, is
+identical. It reports additions, omissions and changed quote spans separately.
+Reordering claims has no effect. Use `--run-id` for a named experiment and
+`--right-run-id` if the name changed. Gaps and rejected proposals remain
+visible. Do not fill an omission using the other answer.
 
 ## What is checked
 
