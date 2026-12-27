@@ -65,3 +65,9 @@ include scripts/demo_route_restoration.py
 include scripts/demo_approval_authority.py
 include scripts/demo_guarded_routes.py
 include docs/local-ontology.md
+
+include scripts/demo_public_recovery.py
+include docs/recovery-planning.md
+include scripts/public_recovery_sources.py
+include scripts/public_recovery_cases.py
+recursive-include examples/public-recovery *.json *.md *.sql

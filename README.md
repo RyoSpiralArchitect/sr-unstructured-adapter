@@ -71,6 +71,12 @@ equally small alternatives. Run `python scripts/demo_route_restoration.py
 --out restoration-demo --with-reissue` offline to test a second ledger with
 new conditional grants. The search keeps the original history intact.
 
+[Recovery planning](docs/recovery-planning.md) compares fixed approval
+offers by change count, elapsed time, peak workload for one signer and
+distinct affected targets. Run `python scripts/demo_public_recovery.py
+public-demo` offline for [24 Japanese and UK public-record exercises](examples/public-recovery/README.md).
+The SQLite report keeps alternate plans, evidence references and resource conflicts.
+
 The [cross-format probe](docs/cross-format-ontology-2026-11-03.md) covers conflicting
 synthetic PDF/DOCX/image sources, source-local unknown roles and lossless context
 packing. Raw ingestion defaults to source-agnostic proposal v5 with `gpt-6-luna`.

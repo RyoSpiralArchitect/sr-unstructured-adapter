@@ -1,0 +1,164 @@
+# Recovery planning
+
+A single urgent approval may restore a route quickly and touch several
+shared systems. Two parallel checks may take longer but require less work
+from any one signer. The planner returns all alternatives that are efficient
+on these four dimensions. It imposes no preference weights.
+
+| Minimise | Definition |
+|---|---|
+| `changes` | Number of selected offers. Waiting alone is zero. |
+| `elapsed_us` | UTC microseconds from observation to readiness, including a release wait. |
+| `peak_minutes` | Largest sum assigned to any one actual actor. `total_minutes` is separate. |
+| `impact_count` | Distinct declared targets reached from selected seeds, including the seeds. |
+
+The impact graph is directed. Cycles and shared paths count a target once.
+These are potential dependencies. An edge carries no measured loss, authority
+or probability. Work, targets, desk hours and limits are supplied by the host.
+A plan is optimal only among the offers provided.
+
+## Standalone Python
+
+```python
+from sr_adapter.recovery_plans import plan_recovery, verify_recovery
+from sr_adapter.recovery_analysis import constrain_recovery, explain_recovery
+
+def check(ids, ready_at):
+    ok = "central" in ids or {"A", "B"}.issubset(ids)
+    return {"outcome": "reachable" if ok else "blocked"}
+
+offers = [
+    dict(id="central", actor_id="P", at="2026-11-02T09:30:00Z", minutes=28, affects=["registry"]),
+    dict(id="A", actor_id="Q", at="2026-11-02T09:38:00Z", minutes=12, affects=["file"]),
+    dict(id="B", actor_id="R", at="2026-11-02T09:45:00Z", minutes=10, affects=["file"]),
+]
+result = plan_recovery(
+    offers, observed_at="2026-11-02T09:00:00Z", as_of="2026-11-02T17:00:00Z",
+    planning={"impact_edges": [["registry", "archive"]]}, evaluate=check,
+)
+assert result["plans"] == [["central"]]
+assert len(result["frontier"]) == 2
+assert verify_recovery(result, evaluate=check) == result
+narrow = constrain_recovery(result, limits={"protected": ["archive"]}, evaluate=check)
+assert narrow["plans"] == [["A", "B"]]
+why = explain_recovery(narrow, ["central"])
+assert why["impact_paths"]["archive"]["via"] == ["registry", "archive"]
+```
+
+Offer IDs, actors, slots and targets are case-sensitive. Use 1–96 characters,
+starting with a word character and continuing with word characters or `.:-`.
+Work takes 1–525600 whole minutes. Use an explicit `affects` list. An empty
+list asserts zero targets. Unknown workload or reach needs more input.
+Every finish time must be after observation and within the horizon. An actor
+works continuously from finish minus effort until finish. Adjacent intervals
+can touch. Overlaps or work before observation are infeasible. Simultaneous
+work by separate actors is allowed. An optional shared `slot` makes offers
+mutually exclusive. No event moves automatically.
+
+The evaluator takes a tuple of IDs ordered by UTC finish and then ID, and
+the UTC readiness timestamp. Return a fresh JSON object with `outcome` set
+to `reachable`, `blocked`, `rejected` or `undetermined`. Include a reason
+or evidence as useful. Keep the check deterministic and read-only.
+The evaluator owns domain requirements, including any check at the horizon,
+expiry, guards, ordering, special closures or effects that depend on other
+actions. A declaration rejected by policy and a physically impossible
+schedule have distinct outcomes. No evaluator is called for resource failures.
+
+### Limits and coverage
+
+`planning` can contain any of the following.
+
+| Key | Meaning |
+|---|---|
+| `not_before` | Earliest readiness. Work may be done earlier. |
+| `deadline` | Latest readiness, inclusive. The horizon also applies. |
+| `max_changes` | Maximum selected offers. |
+| `max_actor_minutes` | Per-person ceiling across the full schedule. |
+| `capacity_minutes` | Map from offered actor ID to additional individual ceiling. |
+| `protected` | Forbidden targets, including indirect reach. |
+| `max_impacts` | Bound on the union of affected targets. |
+| `impact_edges` | Up to 512 directed pairs over at most 256 targets including seeds and protected IDs. |
+
+The search considers 0–32 offers. For `max_checks` use 1–1024, default
+256. One trial is one compatible subset, including the empty set and
+resource failures. Each expansion adds a fixed, positive-effort job.
+No cost decreases and count strictly increases. Every strict superset
+of an already feasible subset is dominated. A resource violation also
+persists under additions. A failed policy replay alone never excludes
+its supersets. The number of compatible subsets can be exponential.
+
+For every search, `compatible_sets = len(trials) + pruned + unchecked`.
+Pruned sets did not run. `minimum` certifies both the entire frontier and
+all minimum-count ties in `plans`, even if some ties lose on other costs.
+Different plans with equal cost vectors remain distinct. `no_solution`
+covers only these offers and checks. With work left, `limited` withholds
+both lists. A completed traversal with an unresolved trial reports
+`undetermined` and also withholds both lists.
+
+`explain_recovery` shows overlapping intervals, busiest actors, release
+wait, a shortest impact path per target, and cost deltas against certified
+alternatives. Untested combinations can have resource estimates, never an
+invented domain verdict. `constrain_recovery` reruns a standalone search
+under additional limits. The impact model stays fixed. Filtering a saved
+frontier alone is unsafe when different actors or targets were involved.
+
+## Approval routes
+
+The [existing restoration example](local-ontology.md#minimum-changes-to-an-approval-route)
+produces all inputs for this snippet.
+
+```python
+from pathlib import Path
+import json
+from sr_adapter.ontology_routes import evaluate_ontology_route
+
+root = Path("restoration-demo/reissued")
+case = json.loads((root / "eight-scenario.json").read_bytes())
+spec = case["proof"]["restoration"]["forward"]
+spec["planning"] = {"max_actor_minutes": 30, "impact_edges": [["X", "file"], ["file", "archive"]]}
+for event in spec["events"]:
+    obj = event["scope"]["object_id"]
+    event["work"] = {"minutes": 20 if obj == "X" else 10, "affects": [obj]}
+proof = evaluate_ontology_route(root / "routes.sqlite", **case)
+search = proof["restoration"]["forward"]
+assert search["minimum_changes"] == 9
+assert search["frontier"][0]["cost"]["impact_count"] == 11
+```
+
+The actor comes from the signer, including a proxy. Offers for the same
+scope and instant share a slot. Counts refer to approval events only.
+Each physically possible trial checks the complete scoped history at
+readiness. A success before the horizon must also pass at the horizon.
+This checks two endpoints. It does not assert uninterrupted availability
+between them. `max_checks` counts subsets even when a subset requires
+two evaluations. Every offered action still needs its original authority.
+No estimate creates a grant, changes a signed record or repairs the past.
+
+Pass the restoration object to `guarded-route --restoration options.json`.
+In a named ontology question the host supplies the same scenarios.
+The model sees up to 16 frontier rows and a count, along with sampled
+trials. Use the full proof to audit all alternatives. The signed declaration
+digest excludes the estimates. The proof and search identifiers cover them.
+
+## Storage and provenance
+
+`write_recovery_archive(path, cases=..., evidence=...)` and
+`read_recovery_archive(path, expected_id=...)` in `sr_adapter.recovery_archive`
+create and verify an independent SQLite file. The destination must be new.
+Each named case contains `search`, a JSON object `inputs` and an `evidence`
+list of keys in the evidence mapping. The report stores the standalone
+search, including its estimates, with relational trial, offer, load, step,
+impact and citation projections. Keep the archive ID separately. Readback
+recomputes costs and pruning from recorded outcomes. To check policy
+decisions, call `verify_recovery(search, evaluate=check)` or replay the
+original ontology scenario against its pinned database. Keep the full
+proof separately when exporting an embedded forward search.
+
+The [public-data examples](../examples/public-recovery/README.md) contain
+source terms, timing assumptions, a Japanese workbook control, English
+notice amendments, a calendar comparison and runnable SQL. The XML reader
+supports selected e-Gov main paragraphs/items, UK primary P2/P3 clauses
+and single-term list definitions. It preserves context and refuses
+unsupported structures such as interleaved UK leads. The working-day
+counter needs explicit coverage through the next working day. Presence
+of all years in a holiday feed cannot establish that every date was supplied.

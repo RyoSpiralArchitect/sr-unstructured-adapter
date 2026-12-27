@@ -1185,6 +1185,16 @@ that second database with a plain route readback. The last column counts
 approval events only under those extra assumptions. The original trial
 database and its X and Y records stay unchanged.
 
+#### Recovery planning with resource constraints
+
+For an explicit four-objective comparison, add `planning` to `forward`
+and include `work` on every proposed event. [Recovery planning](recovery-planning.md)
+describes the exact limits and a runnable example. This mode also checks
+the route at readiness. It reports the nondominated `frontier` alongside
+all minimum-count `plans`. The ordinary count-only search above retains
+its single forward cutoff. Both modes keep hypothetical work out of
+signed declarations.
+
 #### Asking about named scenarios
 
 ```sh
