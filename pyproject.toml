@@ -19,6 +19,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "sentry-sdk>=1.39",
     "tomli>=2; python_version < '3.11'",
+    "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
